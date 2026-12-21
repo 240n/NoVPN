@@ -129,11 +129,11 @@ def preflight(files):
             raise ValueError('Неожиданный тип файла: ' + str(p))
     if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
         raise ValueError('Требуется cgroup v2.')
-    if not system('is-active', '--quiet', 'systemd-resolved.service'):
+    if not system('is-active', '--quiet', 'systemd-resolved.service', check=False):
         raise ValueError('Для прямого DNS нужен работающий systemd-resolved.')
-    if not system('is-active', '--quiet', 'NetworkManager.service'):
+    if not system('is-active', '--quiet', 'NetworkManager.service', check=False):
         raise ValueError('Требуется NetworkManager.')
-    if not system('is-active', '--quiet', 'novpn-dns.service'):
+    if not system('is-active', '--quiet', 'novpn-dns.service', check=False):
         if output('ss', '-Hlnut', 'src 127.0.0.55 and sport = :53'):
             raise ValueError('Адрес прямого DNS уже занят.')
     dns = files[Path('/etc/novpn-dns.conf')][0]
@@ -166,11 +166,11 @@ def apply(files, user):
              f'novpn-mark@{uid}.service', f'novpn-steam@{uid}.service']
     anchor = 'novpn-anchor.service'
     session = ('--user', '-M', user.pw_name + '@')
-    logged = system('is-active', '--quiet', f'user@{uid}.service')
-    active = [u for u in units if system('is-active', '--quiet', u)]
-    enabled = [u for u in units if system('is-enabled', '--quiet', u)]
-    anchored = system('--global', 'is-enabled', '--quiet', anchor)
-    running = logged and system(*session, 'is-active', '--quiet', anchor)
+    logged = system('is-active', '--quiet', f'user@{uid}.service', check=False)
+    active = [u for u in units if system('is-active', '--quiet', u, check=False)]
+    enabled = [u for u in units if system('is-enabled', '--quiet', u, check=False)]
+    anchored = system('--global', 'is-enabled', '--quiet', anchor, check=False)
+    running = logged and system(*session, 'is-active', '--quiet', anchor, check=False)
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if BACKUPS.is_symlink() or BACKUPS.stat().st_uid != os.geteuid() or BACKUPS.stat().st_mode & 0o077:
         raise ValueError('Проверьте владельца и права каталога ' + str(BACKUPS))

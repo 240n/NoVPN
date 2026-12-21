@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Self-contained NoVPN installer. Built by packaging/build.py.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset TAR_OPTIONS GZIP
+version='@@VERSION@@'
+digest='@@SHA256@@'
+title="NoVPN $version"
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+gui=
+if (( EUID != 0 )) && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+    if command -v kdialog >/dev/null; then gui=kdialog
+    elif command -v zenity >/dev/null; then gui=zenity
+    fi
+fi
+
+notice() {
+    printf '%s\n' "$2" >&2
+    case $gui in
+        kdialog) kdialog --title "$title" "--$1" "$2" || true ;;
+        zenity)
+            local kind=info
+            [[ $1 != error ]] || kind=error
+            zenity "--$kind" --no-markup --title="$title" --text="$2" || true ;;
+    esac
+}
+fail() { notice error "$1"; exit 1; }
+ask() {
+    case $gui in
+        kdialog) kdialog --title "$title" --yesno "$1" ;;
+        zenity) zenity --question --no-markup --title="$title" --text="$1" ;;
+        *)
+            local reply
+            [[ -t 0 ]] || return 1
+            read -r -p "$1 [y/N] " reply || return 1
+            [[ $reply =~ ^([Yy]|[Yy][Ee][Ss]|да|Да|д|Д)$ ]] ;;
+    esac
+}
+
+mode=install
+iface=()
+approved=
+while (($#)); do
+    case $1 in
+        -h|--help)
+            printf '%s\n' "$title" 'bash NoVPN-Linux.sh [--check] [--iface ИМЯ]' \
+                '  --check       Проверка без установки' \
+                '  --iface ИМЯ   Выбор физического сетевого интерфейса' \
+                '  --uninstall   Удаление служб NoVPN' \
+                '  --version     Версия установщика'
+            exit 0 ;;
+        --version) echo "$title"; exit 0 ;;
+        --check|--uninstall)
+            [[ $mode == install ]] || fail 'Выберите один режим.'
+            mode=${1#--} ;;
+        --iface)
+            [[ ${2:-} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ]] || fail 'Проверьте имя интерфейса.'
+            iface=(--iface "$2"); shift ;;
+        --approved-packages)
+            [[ $EUID == 0 && $# -ge 2 ]] || fail 'Внутренний параметр установщика.'
+            approved=$2; shift ;;
+        *) fail "Неизвестный параметр. Справка: bash NoVPN-Linux.sh --help" ;;
+    esac
+    shift
+done
+[[ $mode != uninstall || ${#iface[@]} == 0 ]] || fail 'При удалении параметр --iface не нужен.'
+for tool in tar gzip base64 sha256sum mktemp; do
+    command -v "$tool" >/dev/null || fail "Не найдена утилита $tool."
+done
+
+# Use a private directory for each run. The privileged process always unpacks
+# its own copy, never an install.py supplied through an unprivileged temp path.
+tmp=$(mktemp -d /tmp/novpn.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+base64 --decode >"$tmp/package.tar.gz" <<'NOVPN_PAYLOAD'
+@@PAYLOAD@@
+NOVPN_PAYLOAD
+printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status - ||
+    fail 'Архив внутри установщика повреждён. Скачайте файл заново.'
+tar -xzf "$tmp/package.tar.gz" -C "$tmp" || fail 'Не удалось распаковать NoVPN.'
+
+missing=()
+if [[ $mode != uninstall ]]; then
+    for pair in python3:python ip:iproute2 ss:iproute2 nft:nftables dnsmasq:dnsmasq \
+                nmcli:networkmanager systemctl:systemd systemd-run:systemd runuser:util-linux; do
+        if ! command -v "${pair%:*}" >/dev/null; then
+            pkg=${pair#*:}
+            [[ " ${missing[*]} " == *" $pkg "* ]] || missing+=("$pkg")
+        fi
+    done
+fi
+if (( ${#missing[@]} )); then
+    command -v pacman >/dev/null || fail "Установите зависимости и повторите запуск. Нужны пакеты для ${missing[*]}."
+    [[ $mode != check ]] || fail "Не хватает пакетов: ${missing[*]}"
+    if [[ $approved != "${missing[*]}" ]]; then
+        ask "Установить недостающие пакеты через pacman? ${missing[*]}" || exit 1
+        approved=${missing[*]}
+    fi
+fi
+
+if [[ $mode == check ]]; then
+    bash "$tmp/install.sh" --check "${iface[@]}"
+    exit 0
+fi
+
+if (( EUID != 0 )); then
+    args=("${iface[@]}")
+    if [[ $mode == uninstall ]]; then
+        ask 'Удалить службы и программы NoVPN? Перед удалением верните исходные ярлыки с помощью novpn-desktop remove.' || exit 1
+        args+=(--uninstall)
+    else
+        if (( ! ${#missing[@]} )); then
+            if ! report=$(bash "$tmp/install.sh" --check "${iface[@]}" 2>&1); then fail "$report"; fi
+            printf '%s\n' "$report"
+            adapter=$(printf '%s\n' "$report" | sed -n 's/^Интерфейс NoVPN: //p')
+            [[ -n $adapter ]] || fail 'Не удалось определить адаптер.'
+            args=(--iface "$adapter")
+            msg="Выбран интерфейс $adapter."
+        else
+            args+=(--approved-packages "$approved")
+            msg="После установки зависимостей адаптер будет определён автоматически."
+        fi
+        ask "$msg Закройте Steam. Установить или обновить системные службы NoVPN?" || exit 1
+    fi
+    if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v pkexec >/dev/null; then
+        if ! report=$(pkexec --disable-internal-agent /usr/bin/bash "$self" "${args[@]}" 2>&1); then
+            fail "Операция отменена или завершилась ошибкой. $(tail -c 1800 <<<"$report")"
+        fi
+        printf '%s\n' "$report"
+    elif [[ -t 0 ]] && command -v sudo >/dev/null; then
+        sudo /usr/bin/bash "$self" "${args[@]}" || exit 1
+    else
+        fail 'Нужно системное подтверждение прав. Запустите установщик в терминале с sudo.'
+    fi
+    if [[ $mode == uninstall ]]; then
+        notice msgbox 'Системные компоненты NoVPN удалены. Основной конфиг и резервные копии сохранены.'
+    elif [[ -f /usr/share/applications/steam.desktop || -f ${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop ]] &&
+         ask 'NoVPN установлен. Настроить ярлык Steam и его автозапуск, если он есть, для обхода VPN?'; then
+        /usr/local/bin/novpn-desktop add steam || fail 'NoVPN установлен. Ярлык Steam изменить не удалось.'
+        notice msgbox 'Готово. Полностью закройте Steam и запустите его через обычный ярлык.'
+    else
+        notice msgbox 'NoVPN установлен. Для настройки ярлыка Steam выполните novpn-desktop add steam.'
+    fi
+    exit 0
+fi
+
+if [[ $mode == uninstall ]]; then
+    [[ -f /etc/systemd/system/novpn-route.service ]] || fail 'Системная служба NoVPN не найдена.'
+    bash "$tmp/uninstall.sh"
+    exit 0
+fi
+export NOVPN_UID=${PKEXEC_UID:-${SUDO_UID:-${NOVPN_UID:-}}}
+[[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Запустите установщик от обычного пользователя.'
+if (( ${#missing[@]} )); then
+    pacman -S --needed --noconfirm "${missing[@]}"
+fi
+bash "$tmp/install.sh" "${iface[@]}"
