@@ -1,0 +1,18 @@
+# Instance name is the UID. Lives exactly as long as that user's manager:
+# starts after login, stops on logout, so the nft rule always points at the
+# current novpn.slice cgroup.
+[Unit]
+Description=novpn: mark traffic from novpn.slice of UID %i
+Requires=novpn-route.service
+After=novpn-route.service user@%i.service
+BindsTo=user@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=90
+ExecStart=/usr/local/lib/novpn/novpn-route mark-on %i
+ExecStop=-/usr/local/lib/novpn/novpn-route mark-off %i
+
+[Install]
+WantedBy=user@%i.service

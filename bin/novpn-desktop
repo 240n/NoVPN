@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# novpn-desktop — make menu and autostart entries launch an app through novpn.
+#
+#   novpn-desktop add <name|file.desktop>      patch the entry (and its autostart entry)
+#   novpn-desktop remove <name|file.desktop>   undo
+#   novpn-desktop list                         show patched entries
+#
+# "add" copies the system .desktop file into ~/.local/share/applications
+# (which takes precedence), prefixes every Exec= with novpn and drops
+# DBusActivatable= so the launcher really runs Exec. A user's own local
+# entry is patched in place with a backup next to it.
+
+set -euo pipefail
+
+NOVPN_BIN=/usr/local/bin/novpn
+APPS_LOCAL=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+AUTOSTART=${XDG_CONFIG_HOME:-$HOME/.config}/autostart
+MARK_LINE=X-Novpn=true
+BAK=.novpn-bak
+
+usage() {
+    sed -n '4,6s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+}
+
+app_dirs() {
+    printf '%s\n' "$APPS_LOCAL"
+    local d
+    local IFS=:
+    for d in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+        printf '%s\n' "$d/applications"
+    done
+}
+
+is_patched() { grep -qx "$MARK_LINE" "$1" 2>/dev/null; }
+
+# Print matching .desktop files, one per basename, highest-precedence first.
+# Exact basename match wins; otherwise substring match on basename or Name=.
+find_entries() {
+    local q=${1%.desktop} d f b
+    local -A seen=()
+    local exact=() fuzzy=()
+    q=${q,,}
+    while read -r d; do
+        [[ -d $d ]] || continue
+        for f in "$d"/*.desktop; do
+            [[ -f $f ]] || continue
+            b=${f##*/}
+            [[ -n ${seen[$b]:-} ]] && continue
+            seen[$b]=1
+            if [[ ${b,,} == "$q.desktop" ]]; then
+                exact+=("$f")
+            elif [[ ${b,,} == *"$q"* ]] || grep -qi "^Name=.*$q" "$f"; then
+                fuzzy+=("$f")
+            fi
+        done
+    done < <(app_dirs)
+    if ((${#exact[@]})); then
+        printf '%s\n' "${exact[@]}"
+    elif ((${#fuzzy[@]})); then
+        printf '%s\n' "${fuzzy[@]}"
+    fi
+}
+
+pick_one() {
+    local q=$1
+    if [[ -f $q ]]; then
+        realpath "$q"
+        return
+    fi
+    local matches=()
+    mapfile -t matches < <(find_entries "$q")
+    case ${#matches[@]} in
+        0) echo "novpn-desktop: no .desktop entry matches '$q'" >&2; exit 1 ;;
+        1) printf '%s\n' "${matches[0]}" ;;
+        *)
+            echo "novpn-desktop: '$q' matches several entries, use the exact file name:" >&2
+            printf '  %s\n' "${matches[@]##*/}" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Prefix Exec= lines with novpn, drop DBusActivatable=, add the marker line.
+patch_file() {
+    local f=$1 tmp
+    tmp=$(mktemp "$f.tmp.XXXXXX")
+    awk -v bin="$NOVPN_BIN" -v mark="$MARK_LINE" '
+        /^DBusActivatable[ \t]*=/ { next }
+        /^Exec[ \t]*=/ {
+            cmd = $0
+            sub(/^Exec[ \t]*=[ \t]*/, "", cmd)
+            if (index(cmd, bin " ") != 1) $0 = "Exec=" bin " " cmd
+        }
+        { print }
+        /^\[Desktop Entry\][ \t]*$/ && !done { print mark; done = 1 }
+    ' "$f" >"$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$f"
+}
+
+patch_with_backup() {
+    local f=$1
+    [[ -e $f$BAK ]] || cp -p "$f" "$f$BAK"
+    patch_file "$f"
+}
+
+refresh_menus() {
+    command -v update-desktop-database >/dev/null && update-desktop-database -q "$APPS_LOCAL" 2>/dev/null || true
+    if command -v kbuildsycoca6 >/dev/null; then
+        kbuildsycoca6 >/dev/null 2>&1 || true
+    elif command -v kbuildsycoca5 >/dev/null; then
+        kbuildsycoca5 >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_add() {
+    local src base dst q=$1 f
+    src=$(pick_one "$q")
+    base=${src##*/}
+    dst=$APPS_LOCAL/$base
+    mkdir -p "$APPS_LOCAL"
+
+    if is_patched "$dst"; then
+        echo "already patched: $dst"
+    elif [[ $src == "$dst" || -f $dst ]]; then
+        patch_with_backup "$dst"
+        echo "patched in place: $dst (backup: $base$BAK)"
+    else
+        cp "$src" "$dst"
+        patch_file "$dst"
+        echo "patched copy: $dst (from $src)"
+    fi
+
+    # Autostart entries with the same name, or matching the query.
+    if [[ -d $AUTOSTART ]]; then
+        local qq=${q##*/}
+        qq=${qq%.desktop}
+        qq=${qq,,}
+        for f in "$AUTOSTART"/*.desktop; do
+            [[ -f $f ]] || continue
+            local fb=${f##*/}
+            if [[ $fb == "$base" || ${fb,,} == *"$qq"* ]]; then
+                if is_patched "$f"; then
+                    echo "already patched: $f"
+                else
+                    patch_with_backup "$f"
+                    echo "patched autostart: $f"
+                fi
+            fi
+        done
+    fi
+    refresh_menus
+    echo "Close the app completely (tray included) and start it again."
+}
+
+cmd_remove() {
+    local q=${1%.desktop} dir f b found=0
+    q=${q##*/}
+    q=${q,,}
+    for dir in "$APPS_LOCAL" "$AUTOSTART"; do
+        [[ -d $dir ]] || continue
+        for f in "$dir"/*.desktop; do
+            [[ -f $f ]] || continue
+            is_patched "$f" || continue
+            b=${f##*/}
+            [[ ${b,,} == *"$q"* ]] || continue
+            found=1
+            if [[ -f $f$BAK ]]; then
+                mv -f "$f$BAK" "$f"
+                echo "restored: $f"
+            else
+                rm -f "$f"
+                echo "removed: $f"
+            fi
+        done
+    done
+    ((found)) || { echo "novpn-desktop: nothing patched matches '$1'" >&2; exit 1; }
+    refresh_menus
+}
+
+cmd_list() {
+    local dir f
+    for dir in "$APPS_LOCAL" "$AUTOSTART"; do
+        [[ -d $dir ]] || continue
+        for f in "$dir"/*.desktop; do
+            [[ -f $f ]] && is_patched "$f" && echo "$f"
+        done
+    done
+    return 0
+}
+
+case ${1:-} in
+    add) [[ -n ${2:-} ]] || usage; cmd_add "$2" ;;
+    remove) [[ -n ${2:-} ]] || usage; cmd_remove "$2" ;;
+    list) cmd_list ;;
+    *) usage ;;
+esac

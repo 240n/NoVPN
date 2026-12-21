@@ -1,0 +1,9 @@
+#!/bin/sh
+# Steam Runtime exposes the host system under /run/host.
+for helper in /run/host/usr/local/lib/novpn/novpn-steam-shell /usr/local/lib/novpn/novpn-steam-shell; do
+    if [ -x "$helper" ]; then exec "$helper" "$@"; fi
+done
+# Keep Steam functional if the system service package is rolled back.
+[ "${NOVPN_ROUTE:-}" != direct ] || export STEAM_LAUNCH_WRAPPER_SCOPE=0
+if [ "$#" -eq 1 ]; then exec /bin/sh -c "$1"; fi
+exec /bin/sh "$@"

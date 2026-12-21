@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# viavpn — run a command through the VPN even if its parent bypasses it.
+# The opposite of novpn: the command is moved into a new scope under the
+# regular app.slice, so its traffic is not marked. Child processes follow.
+#
+#   Steam (when Steam itself runs via novpn), game launch options:
+#     viavpn %command%
+
+set -euo pipefail
+
+if [[ $# -eq 0 || $1 == -h || $1 == --help ]]; then
+    echo "usage: viavpn <command> [args...]" >&2
+    exit 2
+fi
+
+# Marker for novpn-steam-watch: Steam moves games into its own scope
+# (app-steam-app*.scope); this variable tells the watcher to leave it in the VPN.
+export NOVPN_ROUTE=vpn
+unset SYSTEMD_NSS_RESOLVE_INTERFACE
+
+exec systemd-run --user --scope --quiet --collect \
+    --unit="viavpn-$$" --slice=app.slice --description="viavpn: ${1##*/}" -- "$@"

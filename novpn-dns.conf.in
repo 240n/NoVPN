@@ -1,0 +1,14 @@
+# Only used by novpn-dns.service. Never read the system resolv.conf here.
+listen-address=127.0.0.55
+bind-interfaces
+port=53
+no-resolv
+no-poll
+cache-size=512
+edns-packet-max=1232
+# Bind outgoing DNS requests to the direct network interface.
+server=1.1.1.1@{{IFACE}}
+server=1.0.0.1@{{IFACE}}
+# Delegate local names and reverse zones to the original, unmarked system stub.
+server=//127.0.0.53
+server=/local/localhost/lan/home.arpa/ts.net/in-addr.arpa/ip6.arpa/127.0.0.53

@@ -1,0 +1,20 @@
+#!/bin/sh
+# NetworkManager dispatcher hook: keep the novpn direct table's gateway
+# in sync with the physical interface (DHCP renew, cable replug, etc.).
+
+iface=$1
+action=$2
+
+NOVPN_IFACE=
+# shellcheck source=/dev/null
+[ -r /etc/novpn.conf ] && . /etc/novpn.conf
+
+[ "$iface" = "$NOVPN_IFACE" ] || exit 0
+systemctl is-active --quiet novpn-route.service || exit 0
+
+case $action in
+    up | down | dhcp4-change | reapply)
+        exec /usr/local/lib/novpn/novpn-route sync-gw
+        ;;
+esac
+exit 0

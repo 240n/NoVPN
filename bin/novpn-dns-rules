@@ -1,0 +1,45 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin
+. /etc/novpn.conf
+[[ $NOVPN_IFACE =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$ ]]
+[[ $NOVPN_MARK =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]
+# Wait for both DNS transports. Do not redirect to a socket owned by another process.
+[[ ${MAINPID:-} =~ ^[1-9][0-9]*$ ]]
+ok=0
+for i in {1..40}; do
+    sockets=$(ss -Hlnutp 'src 127.0.0.55 and sport = :53')
+    if grep -E "^udp .*pid=$MAINPID," <<<"$sockets" >/dev/null && grep -E "^tcp .*pid=$MAINPID," <<<"$sockets" >/dev/null; then
+        ok=1
+        break
+    fi
+    sleep 0.05
+done
+((ok)) || { echo 'NoVPN DNS listeners not ready' >&2; exit 1; }
+uid=$(awk '/^Uid:/ {print $2}' "/proc/$MAINPID/status")
+[[ $uid =~ ^[1-9][0-9]*$ ]]
+# novpn marks packets in the output chain at -160. This rule runs later,
+# before systemd-resolved receives the local DNS request. Leave all other
+# DNS and applications untouched, including the viavpn scope.
+nft -f - <<RULES
+table ip novpn_dns
+delete table ip novpn_dns
+table ip novpn_dns {
+    chain intercept {
+        type nat hook output priority dstnat - 5; policy accept;
+        meta mark $NOVPN_MARK ct mark $NOVPN_MARK ip daddr 127.0.0.53 udp dport 53 counter dnat to 127.0.0.55:53
+        meta mark $NOVPN_MARK ct mark $NOVPN_MARK ip daddr 127.0.0.53 tcp dport 53 counter dnat to 127.0.0.55:53
+    }
+    chain guard {
+        type filter hook output priority filter; policy accept;
+        meta skuid $uid ip daddr { 1.1.1.1, 1.0.0.1 } meta l4proto { udp, tcp } th dport 53 oifname != "$NOVPN_IFACE" counter reject
+        meta skuid $uid ip daddr { 1.1.1.1, 1.0.0.1 } udp dport 53 oifname "$NOVPN_IFACE" counter
+        meta skuid $uid ip daddr { 1.1.1.1, 1.0.0.1 } tcp dport 53 oifname "$NOVPN_IFACE" counter
+    }
+    chain local_only {
+        type filter hook input priority filter - 5; policy accept;
+        ip daddr 127.0.0.55 meta l4proto { udp, tcp } th dport 53 iifname != "lo" drop
+        ip daddr 127.0.0.55 meta l4proto { udp, tcp } th dport 53 ct mark != $NOVPN_MARK drop
+    }
+}
+RULES

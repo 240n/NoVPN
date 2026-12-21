@@ -1,0 +1,17 @@
+# Instance name is the UID. Since the Steam update of 2026-11-11 every game runs
+# in its own app-steam-app<AppID>-<pid>.scope; this watcher gives those scopes
+# the same bypass as novpn.slice when Steam itself runs through novpn.
+[Unit]
+Description=novpn: Steam games of UID %i follow Steam's VPN bypass
+Requires=novpn-route.service
+After=novpn-route.service novpn-mark@%i.service user@%i.service
+BindsTo=user@%i.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/novpn/novpn-steam-watch %i
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=user@%i.service

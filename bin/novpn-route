@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# novpn-route — policy routing that lets processes in a systemd user slice
+# (novpn.slice) bypass a VPN that took over the default route.
+#
+#   start          load the nft table and ip rules, fill the direct table
+#   stop           remove everything start added
+#   sync-gw        copy the current gateway of NOVPN_IFACE into the direct table
+#   mark-on UID    mark traffic from UID's novpn.slice (waits for the slice)
+#   mark-off UID   stop marking traffic from UID's novpn.slice
+#   status         show rules, the direct table and the nft table
+#
+# How it works:
+#   1. A cgroup BPF program (novpn-bpf) sets SO_MARK on every socket created
+#      in novpn.slice, so the kernel routes it via the bypass table and picks
+#      the real source address right away. Turning the VPN on or off later
+#      does not change the source address of those sockets.
+#   2. nft also marks packets whose socket belongs to novpn.slice (cgroup v2
+#      match) and remembers the mark in conntrack. This covers sockets that
+#      existed before the BPF program was attached.
+#   0. NOVPN_VIA_VPN: ip rule at NOVPN_PRIO-1 sends marked traffic to the listed
+#      networks to the plain "main" table, i.e. through the VPN's default route
+#      (for hosts the provider can't reach directly, e.g. some Akamai nodes).
+#   3. ip rule: marked packets look up "main" with default routes suppressed
+#      (so LAN, docker etc. still work), then fall through to NOVPN_TABLE,
+#      which holds "default via <router> dev NOVPN_IFACE".
+#   4. Packets marked only by nft got their source address from the tun route,
+#      so marked packets leaving NOVPN_IFACE are masqueraded.
+#
+# The default mark 0x2024 is sing-box's auto_redirect_output_mark: sing-box
+# skips traffic carrying it in all of its auto_redirect nft chains, so with
+# sing-box TUN + auto_redirect our traffic is treated like sing-box's own.
+# The output chain runs at mangle - 10, before sing-box's chains (mangle).
+
+set -euo pipefail
+
+CONF=${NOVPN_CONF:-/etc/novpn.conf}
+
+NOVPN_IFACE=
+NOVPN_MARK=0x2024
+NOVPN_TABLE=100
+NOVPN_PRIO=1000
+NOVPN_SLICE=novpn.slice
+NOVPN_WAIT=60
+NOVPN_BPF=1
+NOVPN_VIA_VPN=""
+# shellcheck source=/dev/null
+[[ -r $CONF ]] && . "$CONF"
+
+: "${NOVPN_IFACE:?No network interface configured. Run install.sh again.}"
+NFT_TABLE=novpn
+CGROUP_ROOT=/sys/fs/cgroup
+BPF_FS=${NOVPN_BPF_FS:-/sys/fs/bpf}
+BPF_HELPER=${NOVPN_BPF_HELPER:-$(dirname "$(readlink -f "$0")")/novpn-bpf}
+
+log() { echo "novpn: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+need_uid() {
+    [[ ${1:-} =~ ^[0-9]+$ ]] || die "expected a numeric UID, got '${1:-}'"
+}
+
+# Path of the user's slice, relative to the cgroup v2 root.
+slice_path() {
+    echo "user.slice/user-$1.slice/user@$1.service/$NOVPN_SLICE"
+}
+
+has_ipv6() { [[ -e /proc/sys/net/ipv6 ]]; }
+
+# Address families we manage: always IPv4, IPv6 unless the kernel has it disabled.
+families() {
+    echo -4
+    if has_ipv6; then echo -6; fi
+}
+
+rules_del() {
+    local p fam
+    for fam in $(families); do
+        for p in "$((NOVPN_PRIO - 1))" "$NOVPN_PRIO" "$((NOVPN_PRIO + 1))"; do
+            while ip "$fam" rule del priority "$p" fwmark "$NOVPN_MARK" 2>/dev/null; do :; done
+        done
+    done
+}
+
+# Gateway of the default route via NOVPN_IFACE in the main table ("" if none).
+iface_gw() {
+    ip "$1" route show default dev "$NOVPN_IFACE" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'
+}
+
+cmd_sync_gw() {
+    local gw
+    gw=$(iface_gw -4)
+    if [[ -n $gw ]]; then
+        ip -4 route replace default via "$gw" dev "$NOVPN_IFACE" table "$NOVPN_TABLE"
+        log "table $NOVPN_TABLE: default via $gw dev $NOVPN_IFACE"
+    else
+        ip -4 route flush table "$NOVPN_TABLE" 2>/dev/null || true
+        log "no gateway on $NOVPN_IFACE; bypass traffic falls back to the main table"
+    fi
+
+    # IPv6: direct if the interface has native IPv6, otherwise unreachable.
+    # Never let bypass IPv6 fall through to the VPN's IPv6 route: apps would
+    # use it for dual-stack sites (YouTube, Google, Steam CDN) and skip the
+    # bypass. With "unreachable" they get ENETUNREACH at once and use IPv4.
+    has_ipv6 || return 0
+    gw=$(iface_gw -6)
+    ip -6 route flush table "$NOVPN_TABLE" 2>/dev/null || true
+    if [[ -n $gw ]]; then
+        ip -6 route add default via "$gw" dev "$NOVPN_IFACE" table "$NOVPN_TABLE"
+        log "table $NOVPN_TABLE (IPv6): default via $gw dev $NOVPN_IFACE"
+    else
+        ip -6 route add unreachable default table "$NOVPN_TABLE"
+        log "table $NOVPN_TABLE (IPv6): no IPv6 on $NOVPN_IFACE, bypass IPv6 is unreachable (apps use IPv4)"
+    fi
+}
+
+cmd_start() {
+    nft -f - <<EOF
+table inet $NFT_TABLE
+delete table inet $NFT_TABLE
+table inet $NFT_TABLE {
+    chain output {
+        type route hook output priority mangle - 10; policy accept;
+        ct mark $NOVPN_MARK meta mark set ct mark return
+        jump session
+    }
+
+    # Filled per user by "mark-on UID" (one jump + one chain per user).
+    chain session {
+    }
+
+    chain nat_post {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$NOVPN_IFACE" meta mark $NOVPN_MARK masquerade
+    }
+
+    chain mss_post {
+        type filter hook postrouting priority mangle; policy accept;
+        oifname "$NOVPN_IFACE" meta mark $NOVPN_MARK tcp flags syn tcp option maxseg size set rt mtu
+    }
+}
+EOF
+    local fam
+    rules_del
+    for fam in $(families); do
+        ip "$fam" rule add fwmark "$NOVPN_MARK" lookup main suppress_prefixlength 1 priority "$NOVPN_PRIO"
+        ip "$fam" rule add fwmark "$NOVPN_MARK" lookup "$NOVPN_TABLE" priority "$((NOVPN_PRIO + 1))"
+    done
+    via_vpn_add
+    cmd_sync_gw
+    log "started (iface $NOVPN_IFACE, mark $NOVPN_MARK, table $NOVPN_TABLE)"
+}
+
+# Networks from NOVPN_VIA_VPN: bypass traffic to them uses the full main table,
+# so it follows the VPN's default route (Happ Xray TUN puts it into main).
+# With the VPN off, main's default is the router, so they go direct as usual.
+via_vpn_add() {
+    local net fam
+    for net in $NOVPN_VIA_VPN; do
+        if [[ $net == *:* ]]; then
+            has_ipv6 || continue
+            fam=-6
+        else
+            fam=-4
+        fi
+        if ip "$fam" rule add fwmark "$NOVPN_MARK" to "$net" lookup main priority "$((NOVPN_PRIO - 1))"; then
+            log "via VPN: $net"
+        else
+            log "warning: bad network in NOVPN_VIA_VPN: '$net'"
+        fi
+    done
+}
+
+cmd_stop() {
+    local pin
+    for pin in "$BPF_FS"/novpn-*; do
+        [[ -e $pin && -x $BPF_HELPER ]] || continue
+        "$BPF_HELPER" detach "$CGROUP_ROOT/$(slice_path "${pin##*/novpn-}")" "$pin" || true
+    done
+    rules_del
+    local fam
+    for fam in $(families); do
+        ip "$fam" route flush table "$NOVPN_TABLE" 2>/dev/null || true
+    done
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    log "stopped"
+}
+
+cmd_mark_on() {
+    local uid=${1:-} rel dir level chain i
+    need_uid "$uid"
+    rel=$(slice_path "$uid")
+    dir=$CGROUP_ROOT/$rel
+    chain=u$uid
+
+    for ((i = 0; i < NOVPN_WAIT; i++)); do
+        [[ -d $dir ]] && break
+        sleep 1
+    done
+    [[ -d $dir ]] || die "$dir did not appear within ${NOVPN_WAIT}s (is novpn-anchor.service enabled for this user?)"
+
+    nft list chain inet "$NFT_TABLE" session >/dev/null 2>&1 ||
+        die "nft table inet $NFT_TABLE is missing (is novpn-route.service running?)"
+
+    level=$(awk -F/ '{ print NF }' <<<"$rel")
+    nft -f - <<EOF
+add chain inet $NFT_TABLE $chain
+flush chain inet $NFT_TABLE $chain
+add rule inet $NFT_TABLE $chain socket cgroupv2 level $level "$rel" meta mark set $NOVPN_MARK ct mark set $NOVPN_MARK
+EOF
+    if ! nft list chain inet "$NFT_TABLE" session | grep -qw "jump $chain"; then
+        nft add rule inet "$NFT_TABLE" session jump "$chain"
+    fi
+    log "marking traffic from $rel"
+
+    if bpf_ready; then
+        if "$BPF_HELPER" attach "$dir" "$NOVPN_MARK" "$(bpf_pin "$uid")"; then
+            log "marking sockets created in $rel (BPF)"
+        else
+            log "warning: BPF socket mark failed; UDP sessions opened while the VPN is off may break when it turns on"
+        fi
+    fi
+}
+
+cmd_mark_off() {
+    local uid=${1:-}
+    need_uid "$uid"
+    nft flush chain inet "$NFT_TABLE" "u$uid" 2>/dev/null || true
+    if [[ -e $(bpf_pin "$uid") && -x $BPF_HELPER ]]; then
+        "$BPF_HELPER" detach "$CGROUP_ROOT/$(slice_path "$uid")" "$(bpf_pin "$uid")" || true
+    fi
+    log "stopped marking traffic for uid $uid"
+}
+
+bpf_pin() { echo "$BPF_FS/novpn-$1"; }
+
+# True when the socket-mark BPF program can be used; logs why not otherwise.
+bpf_ready() {
+    [[ $NOVPN_BPF == 1 ]] || return 1
+    if ! command -v python3 >/dev/null || [[ ! -x $BPF_HELPER ]]; then
+        log "warning: python3 or $BPF_HELPER missing; socket marking (BPF) disabled"
+        return 1
+    fi
+    if [[ $(stat -f -c %T "$BPF_FS" 2>/dev/null) != bpf_fs ]]; then
+        mkdir -p "$BPF_FS" 2>/dev/null
+        if ! mount -t bpf bpf "$BPF_FS" 2>/dev/null; then
+            log "warning: no bpf filesystem at $BPF_FS; socket marking (BPF) disabled"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+cmd_status() {
+    local pin uid
+    local fam
+    for fam in $(families); do
+        echo "== ip $fam rules"
+        ip "$fam" rule show | grep -E "^($((NOVPN_PRIO - 1))|$NOVPN_PRIO|$((NOVPN_PRIO + 1))):" || echo "(none)"
+        echo "== ip $fam table $NOVPN_TABLE"
+        ip "$fam" route show table "$NOVPN_TABLE" 2>/dev/null || true
+    done
+    echo "== socket mark (BPF)"
+    shopt -s nullglob
+    local pins=("$BPF_FS"/novpn-*)
+    shopt -u nullglob
+    if ((${#pins[@]} == 0)); then
+        echo "(none)"
+    fi
+    for pin in "${pins[@]}"; do
+        uid=${pin##*/novpn-}
+        printf 'uid %s: ' "$uid"
+        "$BPF_HELPER" status "$CGROUP_ROOT/$(slice_path "$uid")" "$pin" || true
+    done
+    echo "== Steam games (novpn-steam-watch)"
+    shopt -s nullglob
+    local sp=("$BPF_FS"/nvsteam/*) st
+    shopt -u nullglob
+    for st in /run/novpn/steam-*; do
+        [[ -e $st ]] || continue
+        echo "${st##*/}:"
+        sed 's/^/  /' "$st"
+    done
+    echo "BPF pins: ${#sp[@]}"
+    echo "== nft table inet $NFT_TABLE"
+    nft list table inet "$NFT_TABLE" 2>/dev/null || echo "(not loaded)"
+}
+
+case ${1:-} in
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    sync-gw) cmd_sync_gw ;;
+    mark-on) cmd_mark_on "${2:-}" ;;
+    mark-off) cmd_mark_off "${2:-}" ;;
+    status) cmd_status ;;
+    *)
+        echo "usage: ${0##*/} {start|stop|sync-gw|mark-on UID|mark-off UID|status}" >&2
+        exit 2
+        ;;
+esac

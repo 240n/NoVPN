@@ -1,0 +1,11 @@
+# Keeps novpn.slice active from login to logout, so its cgroup exists
+# before any app is started and is not recreated in between.
+[Unit]
+Description=novpn: keep novpn.slice alive
+
+[Service]
+Slice=novpn.slice
+ExecStart=/usr/bin/sleep infinity
+
+[Install]
+WantedBy=default.target
