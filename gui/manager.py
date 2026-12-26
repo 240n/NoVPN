@@ -455,6 +455,8 @@ class Manager(QObject):
         def run():
             try:
                 result = callback()
+            except updates.SignatureError as exc:
+                result = {"error": str(exc), "proofError": True}
             except Exception as exc:
                 result = {"error": str(exc)[:550] or "Не удалось завершить действие."}
             self.completed.emit(kind, result)
@@ -482,7 +484,7 @@ class Manager(QObject):
             return
         if result is None:
             return
-        if kind in ("release", "periodic", "download", "install"):
+        if kind in ("release", "periodic", "download", "signature", "install"):
             self.sync_installation()
         if kind in ("release", "periodic") and not result.get("error"):
             try:
@@ -490,16 +492,23 @@ class Manager(QObject):
                 result = updates.for_installation(VERSION, result)
             except ValueError as exc:
                 result = {"error": str(exc)}
-        if kind == "download" and self.release and not self.release["newer"]:
+        if kind == "download" and (not self.release or not self.release["newer"]):
+            return
+        if kind == "signature" and (not self.release or not self.release.get("canVerify")):
             return
         if result.get("error"):
+            if result.get("proofError") and self.release and kind in ("signature", "download", "install"):
+                account = self.release["account"]
+                self.release = None
+                self.emit("release", account=account, proofError=result["error"])
+                return
             if kind in ("apply", "configure", "install"):
                 self.refresh_library()
-            if kind not in ("meter", "watch", "release", "periodic", "download"):
+            if kind not in ("meter", "watch", "release", "periodic", "download", "signature"):
                 self.library.event(result["error"])
-            if kind not in ("meter", "periodic", "release", "download"):
+            if kind not in ("meter", "periodic", "release", "download", "signature"):
                 self.message(result["error"], True)
-            if kind in ("release", "periodic", "download", "install"):
+            if kind in ("release", "periodic", "download", "signature", "install"):
                 self.release = None
                 self.emit("release", error=result["error"])
             return
@@ -621,7 +630,9 @@ class Manager(QObject):
                 self.notify.emit(msg)
 
     def github_busy(self):
-        return self.login is not None or not self.jobs.isdisjoint({"install", "release", "periodic", "download"})
+        return self.login is not None or not self.jobs.isdisjoint(
+            {"install", "release", "periodic", "download", "signature"}
+        )
 
     def apply(self, changes):
         if not os.access(NOVPN, os.X_OK):
@@ -840,17 +851,24 @@ class Manager(QObject):
                 self.message("Копия сохранена в " + str(dest))
         elif kind == "restore":
             self.restore(args.get("key", ""))
-        elif kind in ("install", "download"):
+        elif kind in ("install", "download", "signature"):
             if self.github_busy():
                 return
             self.sync_installation()
             release = self.release
             local = kind == "install" and args.get("local")
-            if not local and release and not release["newer"]:
+            if not local and kind != "signature" and release and not release["newer"]:
                 return
             if not local and (not release or release["tag"] != args.get("tag")
                               or release["accountId"] != args.get("accountId")):
                 raise ValueError("Аккаунт или релиз изменился. Повторите проверку.")
+            if kind == "signature":
+                def check_signature():
+                    updates.checked_installer(VERSION, release, check_only=True)
+                    return {"tag": release["tag"], "accountId": release["accountId"]}
+
+                self.work(kind, check_signature)
+                return
             if kind == "download":
                 location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
                 if not location or not Path(location).is_absolute():

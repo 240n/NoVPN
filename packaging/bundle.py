@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "gui"))
 import updates
 
 
-def bundle(build, package):
+def bundle(build, package, require_signature=False):
     version = (ROOT / "VERSION").read_text().strip()
     updates.version(version)
     base = f"NoVPN-{version}-linux-x86_64"
@@ -32,6 +32,10 @@ def bundle(build, package):
             with (Path(work) / name).open("wb") as stream:
                 subprocess.run(["bsdtar", "-xOf", package, src], stdout=stream, check=True)
             files["support/" + name] = updates.support_file(Path(work), name)
+    signature = build / (updates.ASSET + ".sig")
+    if require_signature or signature.exists() or signature.is_symlink():
+        updates.verify_signature(files[updates.ASSET], signature, version)
+        files[signature.name] = signature.read_bytes()
     target = build / (base + ".zip")
     with zipfile.ZipFile(target, "w") as archive:
         for name, data in files.items():
@@ -49,5 +53,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="Signed github-cli 2.108.0-1 x86_64 Arch package")
     parser.add_argument("--build", type=Path, default=ROOT / "dist")
+    parser.add_argument("--require-signature", action="store_true", help="Require a verified installer signature")
     args = parser.parse_args()
-    print(bundle(args.build, args.package))
+    print(bundle(args.build, args.package, args.require_signature))

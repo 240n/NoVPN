@@ -70,9 +70,10 @@ ApplicationWindow {
     property bool systemEvents: false
     property var release: ({})
     property var savedZip: ({})
+    property bool signatureOk: false
     property var login: ({active:false,code:""})
     readonly property bool checking: !!(tasks.release || tasks.periodic)
-    readonly property bool githubBusy: checking || login.active || !!tasks.download || busy
+    readonly property bool githubBusy: checking || login.active || !!tasks.download || !!tasks.signature || busy
     property bool gh: false
     property bool localInstaller: false
     property var meter: ({items:[],history:[],source:"",rx:"—",tx:"—"})
@@ -218,6 +219,7 @@ ApplicationWindow {
         target: backend
         function onCloseRequested() { win.requestExit(false) }
         function onJob(kind,started) {
+            if (started && (kind==="signature" || kind==="install" || kind==="release")) signatureOk=false
             let jobs=Object.assign({},tasks); jobs[kind]=started; tasks=jobs
         }
         function onDelivered(kind,data) {
@@ -251,7 +253,10 @@ ApplicationWindow {
                 case "prefs": prefs=data.prefs; break
                 case "browsers": browserRows=data.rows; browserUnavailable=!!data.unavailable; break
                 case "release":
-                    if (release.accountId!==data.accountId || release.tag!==data.tag || !data.newer) savedZip=({})
+                    signatureOk=false
+                    if (release.accountId!==data.accountId || release.releaseId!==data.releaseId ||
+                        release.tag!==data.tag || !data.newer || !data.archive ||
+                        !release.archive || release.archive.digest!==data.archive.digest) savedZip=({})
                     if (!data.newer && install.visible) install.close()
                     release=data
                     break
@@ -259,7 +264,10 @@ ApplicationWindow {
                     savedZip=data
                     if (page!==7) announce("ZIP проверен и сохранён в папке загрузок.",false)
                     break
-                case "install": release=({}); savedZip=({}); break
+                case "signature":
+                    signatureOk=!!release.canVerify && release.tag===data.tag && release.accountId===data.accountId
+                    break
+                case "install": release=({}); savedZip=({}); signatureOk=false; break
                 case "login":
                     login=data
                     if (login.active && page===7) note=""
@@ -457,13 +465,13 @@ ApplicationWindow {
         id: localSetup
         title: installed ? "Обновить службы NoVPN?" : "Установить NoVPN?"
         action: installed ? "Обновить" : "Установить"
-        description: "Закройте Steam и игры. NoVPN проверит локальный файл NoVPN-Linux.sh для версии "+version+" и сохранит копию настроек. Установщик запросит права администратора. Сетевые подключения могут прерваться."
+        description: "Закройте Steam и игры. NoVPN проверит подпись локального установщика "+version+" и сохранит копию настроек. Установщик запросит права администратора. Сетевые подключения могут прерваться."
         onAccepted: send("install",{local:true})
     }
     Confirm {
         id: install; title: "Обновить NoVPN?"; action: "Проверить и установить"
         property var requested: ({})
-        description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит происхождение "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора и перезапустит службы. Подключение может прерваться."
+        description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит подпись установщика "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора и перезапустит службы. Подключение может прерваться."
         onAccepted: send("install",requested)
     }
     Confirm {
@@ -1209,7 +1217,7 @@ ApplicationWindow {
                 Box {
                     visible: localInstaller
                     Heading { text: "Локальная сборка   "+version }
-                    Body { text: "Рядом с приложением найден NoVPN-Linux.sh. Контрольная сумма совпадает с этой сборкой. Для установки вход в GitHub не требуется." }
+                    Body { text: "Контрольная сумма локального установщика совпадает. Перед запуском NoVPN проверит подпись из архива. Вход в GitHub не требуется." }
                     Btn { objectName: "localInstall"; text: installed ? "Обновить службы" : "Установить службы"; primary: true
                         enabled: !githubBusy && !pending && !dirty; onClicked: localSetup.open() }
                 }
@@ -1266,6 +1274,11 @@ ApplicationWindow {
                         caution: true; message: release.error || ""
                     }
                 }
+                Alert {
+                    objectName: "signatureError"; visible: !!release.proofError && !checking
+                    caution: true
+                    message: (release.proofError || "")+" Повторите проверку релиза кнопкой «Проверить»."
+                }
                 Box {
                     visible: !!release.tag && !login.active
                     Heading {
@@ -1276,11 +1289,13 @@ ApplicationWindow {
                     }
                     Body {
                         visible: !!release.newer
-                        text: tasks.download ? "Проверяю доступ и загружаю ZIP…" :
+                        color: savedZip.path ? win.mint : !release.archive ? win.warning : win.sub
+                        text: tasks.download ? "Загружаю ZIP и проверяю подпись…" :
                               tasks.install ? "Проверяю установщик. Дождитесь системного окна." :
-                              savedZip.path ? "Контрольная сумма SHA-256 совпала. Установка не запускалась." :
-                              !release.archive ? "Для этой версии нет подходящего ZIP с контрольной суммой." :
-                              "Архив сохранится в папке загрузок. NoVPN сверит SHA-256 и не запустит установку."
+                              savedZip.path ? "Подпись ZIP и SHA-256 проверены. Архив сохранён без установки." :
+                              !release.zipSigned ? "Нет подписи ZIP. Сохранение архива недоступно." :
+                              !release.archive ? "Нет подходящего ZIP с контрольной суммой." :
+                              "Перед сохранением ZIP в загрузках NoVPN проверит подпись архива и SHA-256."
                     }
                     RowLayout {
                         visible: !!release.newer
@@ -1309,9 +1324,25 @@ ApplicationWindow {
                         objectName: "savedArchive"; visible: !!release.newer && !!savedZip.path && !tasks.download; color: win.mint
                         text: savedZip.path || ""
                     }
-                    Body {
-                        visible: !!release.newer && !!release.available
-                        text: "Установка из окна требует подписи издателя или подтверждения сборки GitHub."
+                    RowLayout {
+                        visible: !!release.newer || !!release.canVerify
+                        spacing: 12
+                        Body {
+                            objectName: "signatureStatus"
+                            color: !release.canVerify ? win.warning : signatureOk ? win.mint : win.sub
+                            text: !release.signed ? "Установщик без подписи. Установка заблокирована." :
+                                  !release.canVerify ? "Файлы для установки неполные." :
+                                  tasks.signature ? "Загружаю установщик для проверки без запуска…" :
+                                  signatureOk ? "Подпись установщика "+release.tag+" подтверждена. Установка не запускалась." :
+                                  !release.newer ? "Можно проверить подпись установщика этой версии на GitHub без переустановки." :
+                                  "Подпись установщика можно проверить отдельно. При установке NoVPN проверит её снова."
+                        }
+                        Btn {
+                            objectName: "verifyInstaller"; visible: !!release.canVerify
+                            text: tasks.signature ? "Проверка…" : "Проверить подпись"
+                            enabled: !githubBusy
+                            onClicked: send("signature",{tag:release.tag,accountId:release.accountId})
+                        }
                     }
                     Btn {
                         id: showNotes; visible: !!release.notes; checkable: true; flatStyle: true

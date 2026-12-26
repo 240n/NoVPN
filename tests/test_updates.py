@@ -21,6 +21,39 @@ import updates as u
 
 
 class UpdateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        private = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(private.cleanup)
+        cls.key = Path(private.name) / "test-publisher"
+        if shutil.which("ssh-keygen"):
+            sp.run([u.KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", cls.key], check=True)
+
+    def sign(self, data, archive=False):
+        if not self.key.exists():
+            self.skipTest("OpenSSH unavailable")
+        key = self.key.with_suffix(".pub").read_bytes()
+        self.enterContext(patch.object(u, "PUBLISHER", b" ".join(key.split()[:2])))
+        namespace = "novpn-linux-" + self.tag + ("-zip" if archive else "")
+        return sp.check_output(
+            [u.KEYGEN, "-q", "-Y", "sign", "-f", self.key, "-n", namespace], input=data
+        )
+
+    def sign_installer(self):
+        self.signature.write_bytes(self.sign(self.payload))
+
+    def mock_installer(self, handler):
+        self.sign_installer()
+        run = sp.run
+
+        def commands(argv, **kwargs):
+            if argv[0] == u.KEYGEN:
+                return run(argv, **kwargs)
+            self.assertEqual(argv[0], "/usr/bin/bash")
+            return handler(argv, **kwargs)
+
+        return patch.object(u.sp, "run", side_effect=commands)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -31,6 +64,7 @@ class UpdateTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.tag = "v2.0.0"
         self.asset = self.root / u.ASSET
+        self.signature = self.root / (u.ASSET + ".sig")
         self.payload = b"#!/usr/bin/bash\nversion='v2.0.0'\nexit 99\n"
         self.asset.write_bytes(self.payload)
         self.digest = hashlib.sha256(self.payload).hexdigest()
@@ -54,6 +88,7 @@ class UpdateTests(unittest.TestCase):
             "accountId": self.viewer["id"],
             "releaseId": self.release["id"],
             "archive": None,
+            "proofs": [*self.release["releaseAssets"]["nodes"], None],
         }
 
     @property
@@ -71,7 +106,10 @@ class UpdateTests(unittest.TestCase):
             "size": len(self.zipped),
             "digest": "sha256:" + hashlib.sha256(self.zipped).hexdigest(),
         }
-        self.release["releaseAssets"]["nodes"].append(self.archive)
+        self.zip_signature = self.sign(self.zipped, archive=True)
+        proof = {"name": self.archive["name"] + ".sig", "size": len(self.zip_signature), "id": "zip-proof"}
+        self.release["releaseAssets"]["nodes"].extend([proof, self.archive])
+        self.expected["proofs"][-1] = proof.copy()
         self.expected["archive"] = self.archive.copy()
         self.folder = self.root / "Загрузки 1"
 
@@ -83,6 +121,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(args[args.index("--pattern") + 1], self.archive["name"])
         dest = Path(args[args.index("--dir") + 1])
         (dest / self.archive["name"]).write_bytes(self.zipped)
+        self.assertIn(self.archive["name"] + ".sig", args)
+        (dest / (self.archive["name"] + ".sig")).write_bytes(self.zip_signature)
         return ""
 
     def test_numeric_versions(self):
@@ -167,9 +207,8 @@ class UpdateTests(unittest.TestCase):
             u.download_archive("v1.0.0", self.expected, self.folder)
         self.assertEqual(list(self.folder.iterdir()), [])
         u.INSTALLED.write_text("v1.0.0")
-        with patch.object(u.sp, "run") as call, self.assertRaisesRegex(ValueError, "уже обновлена"):
+        with self.mock_installer(self.fail), self.assertRaisesRegex(ValueError, "уже обновлена"):
             u.install_local(self.asset, self.digest, self.tag, lambda: u.INSTALLED.write_text(self.tag))
-        call.assert_not_called()
 
     def test_unknown_installed_version_cannot_trigger_an_offer(self):
         self.add_zip()
@@ -210,20 +249,20 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Неполный комплект"):
             u.verify(self.root, self.tag)
 
-    def test_github_provenance(self):
-        with patch.object(u, "gh", return_value="") as gh:
+    def test_embedded_key_without_system_policy_and_no_fallback(self):
+        with patch.object(u, "gh") as gh:
+            with self.assertRaisesRegex(ValueError, "Нет подписи"):
+                u.verify(self.root, self.tag)
+            self.sign_installer()
             self.assertEqual(u.verify(self.root, self.tag), self.digest)
-            args = gh.call_args.args
-            self.assertIn("--deny-self-hosted-runners", args)
-            self.assertIn("refs/tags/" + self.tag, args)
-            self.assertIn(u.REPO + "/.github/workflows/release.yml", args)
-            with self.assertRaisesRegex(ValueError, "Версия установщика"):
+            with self.assertRaisesRegex(ValueError, "Подпись"):
                 u.verify(self.root, "v2.0.1")
-        with (
-            patch.object(u, "gh", side_effect=ValueError("not verified")),
-            self.assertRaisesRegex(ValueError, "происхождение"),
-        ):
-            u.verify(self.root, self.tag)
+            self.asset.write_bytes(self.payload + b"# changed")
+            altered = hashlib.sha256(self.asset.read_bytes()).hexdigest()
+            self.sums.write_text(altered + "  " + u.ASSET + "\n")
+            with self.assertRaisesRegex(ValueError, "Подпись"):
+                u.verify(self.root, self.tag)
+            gh.assert_not_called()
 
     def test_no_downgrade_to_untrusted_signer(self):
         u.SIGNERS.write_text("invalid")
@@ -231,6 +270,121 @@ class UpdateTests(unittest.TestCase):
         with patch.object(u, "gh") as gh, self.assertRaisesRegex(ValueError, "владельца"):
             u.verify(self.root, self.tag)
         gh.assert_not_called()
+
+    def test_existing_admin_policy_never_falls_back_to_embedded_key(self):
+        self.sign_installer()
+        self.assertEqual(u.verify(self.root, self.tag), self.digest)
+        u.SIGNERS.symlink_to(self.root / "missing")
+        with self.assertRaisesRegex(ValueError, "владельца"):
+            u.verify(self.root, self.tag)
+        u.SIGNERS.unlink()
+        u.SIGNERS.write_text("# No publishers are trusted\n")
+        lstat = Path.lstat
+
+        def admin(path):
+            return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644) if path == u.SIGNERS else lstat(path)
+
+        with patch.object(Path, "lstat", admin), self.assertRaisesRegex(ValueError, "Подпись"):
+            u.verify(self.root, self.tag)
+
+    def test_no_signature_no_update_buttons(self):
+        self.add_zip()
+        for size in (0, True, u.MAX_SIGNATURE + 1):
+            for item in self.release["releaseAssets"]["nodes"]:
+                if item["name"].endswith(".sig"):
+                    item["size"] = size
+            with patch.object(u, "gh", return_value=self.reply):
+                result = u.check("v1.0.0")
+            self.assertTrue(result["newer"])
+            self.assertFalse(result["archive"] or result["signed"] or result["zipSigned"] or result["available"])
+
+    def test_signing_tool_errors_and_untrusted_signatures_block_local_install(self):
+        self.sign_installer()
+        good = self.signature.read_bytes()
+        with patch.object(u, "run_installer") as install:
+            for content in [b"", b"x" * (u.MAX_SIGNATURE + 1), good[:-10]]:
+                self.signature.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    u.install_local(self.asset, self.digest, self.tag, self.fail)
+            self.signature.unlink()
+            self.signature.symlink_to(self.sums)
+            with self.assertRaises(ValueError):
+                u.install_local(self.asset, self.digest, self.tag, self.fail)
+            self.signature.unlink()
+            self.signature.write_bytes(good)
+            for exc in (FileNotFoundError(), sp.TimeoutExpired("ssh-keygen", 20)):
+                with patch.object(u.sp, "run", side_effect=exc), self.assertRaisesRegex(ValueError, "OpenSSH"):
+                    u.install_local(self.asset, self.digest, self.tag, self.fail)
+            install.assert_not_called()
+
+    def test_compromised_zip_checksum_and_wrong_namespace_do_not_publish(self):
+        self.add_zip()
+        self.zipped += b"modified"
+        self.archive["size"] = len(self.zipped)
+        self.archive["digest"] = "sha256:" + hashlib.sha256(self.zipped).hexdigest()
+        self.expected["archive"] = self.archive.copy()
+        for proof in (self.zip_signature, self.sign(self.zipped, archive=False)):
+            self.zip_signature = proof
+            with patch.object(u, "gh", side_effect=self.transfer), self.assertRaisesRegex(ValueError, "Подпись ZIP"):
+                u.download_archive("v1.0.0", self.expected, self.folder)
+            self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_updated_signature_identity_invalidates_a_queued_action(self):
+        self.add_zip()
+        self.release["releaseAssets"]["nodes"][-2]["id"] = "changed"
+        with patch.object(u, "gh", return_value=self.reply) as cli, self.assertRaisesRegex(ValueError, "изменился"):
+            u.download_archive("v1.0.0", self.expected, self.folder)
+        self.assertEqual(cli.call_count, 1)
+        self.assertFalse(self.folder.exists())
+
+    def test_manual_check_never_launches_and_install_repeats_verification(self):
+        self.sign_installer()
+
+        def transfer(*args, **kwargs):
+            if args[0] == "api":
+                return self.reply
+            self.assertIn(self.signature.name, args)
+            dest = Path(args[args.index("--dir") + 1])
+            for file in (self.asset, self.sums, self.signature):
+                shutil.copyfile(file, dest / file.name)
+            return ""
+
+        with patch.object(u, "gh", side_effect=transfer), patch.object(u, "run_installer") as launch:
+            self.assertEqual(u.checked_installer("v1.0.0", self.expected), self.payload)
+            launch.assert_not_called()
+            self.signature.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "Подпись"):
+                u.install_release("v1.0.0", self.expected, self.fail)
+            launch.assert_not_called()
+            self.sign_installer()
+            u.install_release("v1.0.0", self.expected, self.fail)
+            launch.assert_called_once_with(self.payload, self.tag, self.fail)
+            launch.reset_mock()
+            u.INSTALLED.write_text(self.tag)
+            current = u.check(self.tag)
+            self.assertTrue(current["canVerify"])
+            self.assertFalse(current["newer"] or current["available"] or current["archive"])
+            self.assertEqual(u.checked_installer(self.tag, current, check_only=True), self.payload)
+            with self.assertRaisesRegex(ValueError, "уже установлена"):
+                u.install_release(self.tag, current, self.fail)
+            launch.assert_not_called()
+            u.INSTALLED.write_text("v2.0.1")
+            with self.assertRaisesRegex(ValueError, "уже установлена"):
+                u.checked_installer(self.tag, current, check_only=True)
+
+    def test_publisher_signs_complete_zip_with_separate_namespace(self):
+        self.sign_installer()
+        archive = self.root / f"NoVPN-{self.tag}-linux-x86_64.zip"
+        with zipfile.ZipFile(archive, "w") as kit:
+            for file in (self.asset, self.signature):
+                kit.write(file, archive.stem + "/" + file.name)
+        cmd = [sys.executable, "-IB", ROOT / "packaging/sign_release.py", archive, "--key", self.key]
+        sp.run(cmd, check=True, capture_output=True)
+        proof = archive.with_suffix(".zip.sig")
+        u.verify_signature(archive.read_bytes(), proof, self.tag, archive=True)
+        with self.assertRaisesRegex(ValueError, "Подпись"):
+            u.verify_signature(archive.read_bytes(), proof, self.tag)
+        self.assertNotEqual(sp.run(cmd, capture_output=True).returncode, 0)
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH unavailable")
     def test_real_openssh_signature_and_wrong_context(self):
@@ -293,12 +447,12 @@ class UpdateTests(unittest.TestCase):
             u.INSTALLED.write_text(self.tag)
             return SimpleNamespace(returncode=0)
 
-        with patch.object(u.sp, "run", side_effect=installer):
+        with self.mock_installer(installer):
             self.assertEqual(u.install_local(self.asset, self.digest, self.tag, backup), self.tag)
 
     def test_cancelled_install_is_not_success(self):
         with (
-            patch.object(u.sp, "run", return_value=SimpleNamespace(returncode=1)),
+            self.mock_installer(lambda *a, **k: SimpleNamespace(returncode=1)),
             self.assertRaisesRegex(ValueError, "отменена"),
         ):
             u.install_local(self.asset, self.digest, self.tag, lambda: None)
@@ -317,7 +471,7 @@ class UpdateTests(unittest.TestCase):
         with (
             patch.object(u, "gh", side_effect=github),
             patch.object(u.sp, "run") as launch,
-            self.assertRaisesRegex(ValueError, "происхождение"),
+            self.assertRaisesRegex(ValueError, "Нет подписи"),
         ):
             u.install_release("v1.0.0", self.expected, self.fail)
         launch.assert_not_called()
@@ -445,7 +599,7 @@ class UpdateTests(unittest.TestCase):
         self.viewer["login"] = "renamed-account"
         existing = self.folder / self.archive["name"]
         existing.symlink_to(self.asset)
-        with patch.object(u, "gh", side_effect=self.transfer), patch.object(u.sp, "run") as run:
+        with patch.object(u, "gh", side_effect=self.transfer), patch.object(u.sp, "run", wraps=sp.run) as run:
             saved = u.download_archive("v1.0.0", self.expected, self.folder)
             self.assertEqual(saved.name, existing.stem + " (1).zip")
             self.assertEqual(saved.read_bytes(), self.zipped)
@@ -453,7 +607,8 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(existing.is_symlink())
             self.assertEqual(self.asset.read_bytes(), self.payload)
             self.assertEqual(len(list(self.folder.iterdir())), 2)
-            run.assert_not_called()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:3], [u.KEYGEN, "-Y", "verify"])
 
     def test_no_inherited_token_override_or_cli_debug_output(self):
         with patch.dict(
@@ -525,7 +680,7 @@ class UpdateTests(unittest.TestCase):
 
         with (
             patch.object(u, "SUPPORT", {"gh": (len(self.payload), self.digest)}),
-            patch.object(u.sp, "run", side_effect=installer),
+            self.mock_installer(installer),
         ):
             self.assertEqual(u.install_local(self.asset, self.digest, self.tag, lambda: None), self.tag)
 

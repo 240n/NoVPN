@@ -1,6 +1,7 @@
-"""GitHub release client. Never runs code from unsigned or older downloads."""
+"""Authenticated release client with a pinned NoVPN publisher key."""
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -29,6 +30,11 @@ query {
 """
 ASSET = "NoVPN-Linux.sh"
 SIGNERS = Path("/etc/novpn-release-signers")
+# Trust is established by the client, never by a key from the download.
+# SHA256:p8VAkuymi1jmoAvuXHWwI47dSLQNM9qxGJ/rWmGXWqg
+PUBLISHER = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOK2l4rvlK7E77PW79OgylSicDHQ3JT3P2uiB1mcp3qM"
+KEYGEN = "/usr/bin/ssh-keygen"
+MAX_SIGNATURE = 65536
 INSTALLED = Path("/usr/local/lib/novpn/VERSION")
 PRIVATE_GH = INSTALLED.with_name("gh")
 # github-cli 2.108.0-1 x86_64 from the signed Arch Linux package.
@@ -38,6 +44,10 @@ SUPPORT = {
 }
 MAX_SIZE = 32 * 1024 * 1024
 TAG = re.compile(r"v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})(?:-rc\.([1-9][0-9]{0,6}))?")
+
+
+class SignatureError(ValueError):
+    """Publisher or file verification failed, independently of GitHub login."""
 
 
 def version(tag):
@@ -68,7 +78,9 @@ def for_installation(desktop, release):
     """Revalidate a queued result against the live system, including external installs."""
     core = checked_core()
     newer = version(release["tag"]) > max(version(desktop), version(core or desktop))
-    result = dict(release, newer=newer, core=core)
+    current = core == release["tag"] and version(core) >= version(desktop)
+    complete = release.get("complete", release["available"])
+    result = dict(release, newer=newer, core=core, canVerify=complete and (newer or current))
     if not newer:
         result.update(archive=None, available=False)
     return result
@@ -148,7 +160,7 @@ def gh(*args, timeout=120):
     env = environment()
     # Setting GH_HOST on an empty profile makes gh assume it has credentials.
     # Login and the identity query use explicit --hostname instead.
-    if args[0] in ("release", "attestation"):
+    if args[0] == "release":
         env["GH_HOST"] = "github.com"
     try:
         result = sp.run(
@@ -224,35 +236,45 @@ def check(desktop):
         return type(size) is int and 0 < size <= limit
 
     filename = f"NoVPN-{tag}-linux-x86_64.zip"
+    signed = usable(ASSET + ".sig", MAX_SIGNATURE)
+    zip_signed = usable(filename + ".sig", MAX_SIGNATURE)
     archive = assets.get(filename)
     if not (
-        usable(filename, MAX_SIZE)
+        zip_signed
+        and usable(filename, MAX_SIZE)
         and isinstance(archive.get("id"), str)
         and archive["id"]
         and isinstance(archive.get("digest"), str)
         and re.fullmatch(r"sha256:[0-9a-f]{64}", archive["digest"])
     ):
         archive = None
+    complete = signed and usable(ASSET, MAX_SIZE) and usable("SHA256SUMS", 65536)
     release = dict(
         account=viewer["login"],
         accountId=viewer["id"],
         releaseId=info["id"],
         tag=tag,
         notes=(info.get("description") or "")[:5000],
-        available=usable(ASSET, MAX_SIZE) and usable("SHA256SUMS", 65536),
-        signed=usable(ASSET + ".sig", 65536),
+        available=complete,
+        complete=complete,
+        signed=signed,
+        zipSigned=zip_signed,
+        # A GitHub asset being present is not proof of authenticity. Retain
+        # the file identities so a replacement also invalidates a queued action.
+        proofs=[assets.get(n) for n in (ASSET, "SHA256SUMS", ASSET + ".sig", filename + ".sig")],
         archive=archive,
     )
     return for_installation(desktop, release)
 
 
-def recheck(desktop, expected):
+def recheck(desktop, expected, *, check_only=False):
     release = check(desktop)
     if release["accountId"] != expected["accountId"]:
         raise ValueError("Аккаунт GitHub изменился. Проверьте доступ заново.")
-    if not release["newer"]:
+    same = check_only and expected.get("newer") is False and release["canVerify"]
+    if not release["newer"] and not same:
         raise ValueError("Эта или более новая версия уже установлена.")
-    if any(release[k] != expected[k] for k in ("releaseId", "tag", "archive")):
+    if any(release[k] != expected.get(k) for k in ("releaseId", "tag", "archive", "proofs")):
         raise ValueError("Релиз изменился. Повторите проверку.")
     return release
 
@@ -262,7 +284,7 @@ def download_archive(desktop, expected, directory):
     release = recheck(desktop, expected)
     archive = release["archive"]
     if not archive:
-        raise ValueError("У релиза нет подходящего ZIP с контрольной суммой.")
+        raise ValueError("У релиза нет подходящего ZIP с контрольной суммой и подписью.")
     filename = archive["name"]
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -276,26 +298,32 @@ def download_archive(desktop, expected, directory):
                 REPO,
                 "--pattern",
                 filename,
+                "--pattern",
+                filename + ".sig",
                 "--dir",
                 temp,
                 timeout=240,
             )
-            if (
-                source.is_symlink()
-                or not source.is_file()
-                or source.stat().st_size != archive["size"]
-                or "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest() != archive["digest"]
-                or not zipfile.is_zipfile(source)
-            ):
-                raise ValueError("ZIP не прошёл проверку целостности. Файл не сохранён.")
+            if source.is_symlink() or not source.is_file() or source.stat().st_size != archive["size"]:
+                raise SignatureError("ZIP не прошёл проверку целостности. Файл не сохранён.")
+            data = source.read_bytes()
+            if len(data) != archive["size"] or "sha256:" + hashlib.sha256(data).hexdigest() != archive["digest"]:
+                raise SignatureError("ZIP не прошёл проверку целостности. Файл не сохранён.")
+            if not zipfile.is_zipfile(io.BytesIO(data)):
+                raise SignatureError("ZIP не прошёл проверку целостности. Файл не сохранён.")
+            verify_signature(data, source.with_name(filename + ".sig"), release["tag"], archive=True)
             # gh may be switched externally, or access revoked, during a transfer.
             recheck(desktop, release)
-            source.chmod(0o600)
+            # Publish the bytes verified above, never the download path after a network wait.
+            with tempfile.NamedTemporaryFile(dir=temp, delete=False) as stream:
+                stream.write(data)
+                verified = Path(stream.name)
+            require_upgrade(release["tag"])
             # Publish atomically and never replace a file or follow an existing symlink.
             for suffix in range(100):
                 target = directory / (filename if not suffix else f"{source.stem} ({suffix}).zip")
                 try:
-                    os.link(source, target)
+                    os.link(verified, target)
                     return target
                 except FileExistsError:
                     continue
@@ -304,64 +332,75 @@ def download_archive(desktop, expected, directory):
         raise ValueError("Не удалось сохранить ZIP. Проверьте папку загрузок и свободное место.") from exc
 
 
+def trusted_signers(directory):
+    """An explicit administrator policy always takes precedence, even when broken."""
+    try:
+        details = SIGNERS.lstat()
+    except FileNotFoundError:
+        allowed = directory / "publisher"
+        allowed.write_bytes(b'novpn namespaces="novpn-linux-v*" ' + PUBLISHER + b"\n")
+        return allowed
+    except OSError as exc:
+        raise SignatureError("Не удалось прочитать список доверенных издателей NoVPN.") from exc
+    if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or details.st_mode & 0o022:
+        raise SignatureError("Проверьте владельца и права /etc/novpn-release-signers.")
+    return SIGNERS
+
+
+def verify_signature(data, signature, tag, *, archive=False):
+    """Verify exact bytes with OpenSSH. Never accept a key delivered with a release."""
+    version(tag)
+    namespace = "novpn-linux-" + tag + ("-zip" if archive else "")
+    target = "ZIP" if archive else "установщика"
+    with tempfile.TemporaryDirectory(prefix="novpn-verify-") as name:
+        work = Path(name)
+        allowed = trusted_signers(work)
+        # Snapshot the small detached signature, including for a local portable kit.
+        try:
+            fd = os.open(signature, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_SIGNATURE:
+                    raise SignatureError(f"Некорректный файл подписи {target}.")
+                blob = stream.read(MAX_SIGNATURE + 1)
+        except OSError as exc:
+            raise SignatureError(f"Нет подписи доверенного издателя для {target}.") from exc
+        if not blob or len(blob) > MAX_SIGNATURE:
+            raise SignatureError(f"Некорректный файл подписи {target}.")
+        proof = work / "signature"
+        proof.write_bytes(blob)
+        try:
+            proc = sp.run(
+                [KEYGEN, "-Y", "verify", "-f", str(allowed), "-I", "novpn", "-n", namespace, "-s", str(proof)],
+                input=data,
+                capture_output=True,
+                timeout=20,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            )
+        except FileNotFoundError as exc:
+            raise SignatureError("Для проверки подписи NoVPN установите OpenSSH (ssh-keygen).") from exc
+        except (OSError, sp.TimeoutExpired) as exc:
+            raise SignatureError("Не удалось завершить проверку подписи через OpenSSH.") from exc
+        if proc.returncode:
+            raise SignatureError(f"Подпись {target} не подтверждена.")
+
+
 def verify(directory, tag):
     version(tag)
     asset = directory / ASSET
     sums = directory / "SHA256SUMS"
     for path, limit in [(asset, MAX_SIZE), (sums, 65536)]:
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit:
-            raise ValueError("Неполный комплект файлов релиза.")
+            raise SignatureError("Неполный комплект файлов релиза.")
     data = asset.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     matches = re.findall(r"(?m)^([a-fA-F0-9]{64}) [ *]NoVPN-Linux\.sh$", sums.read_text())
     if [m.lower() for m in matches] != [digest]:
-        raise ValueError("Контрольная сумма установщика не совпадает. Запуск отменён.")
-    if SIGNERS.exists() or SIGNERS.is_symlink():
-        details = SIGNERS.lstat()
-        signature = directory / (ASSET + ".sig")
-        if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or details.st_mode & 0o022:
-            raise ValueError("Проверьте владельца и права /etc/novpn-release-signers.")
-        if signature.is_symlink() or not signature.is_file() or signature.stat().st_size > 65536:
-            raise ValueError("Нет подписи доверенного издателя. Обновление не запущено.")
-        proc = sp.run(
-            [
-                "/usr/bin/ssh-keygen",
-                "-Y",
-                "verify",
-                "-f",
-                str(SIGNERS),
-                "-I",
-                "novpn",
-                "-n",
-                "novpn-linux-" + tag,
-                "-s",
-                str(signature),
-            ],
-            input=data,
-            capture_output=True,
-            timeout=15,
-        )
-        if proc.returncode:
-            raise ValueError("Подпись установщика не подтверждена. Обновление не запущено.")
-    else:
-        try:
-            gh(
-                "attestation",
-                "verify",
-                str(asset),
-                "--repo",
-                REPO,
-                "--signer-workflow",
-                REPO + "/.github/workflows/release.yml",
-                "--source-ref",
-                "refs/tags/" + tag,
-                "--deny-self-hosted-runners",
-            )
-        except ValueError as exc:
-            raise ValueError("Не подтверждено происхождение сборки GitHub. Автоустановка отменена.") from exc
+        raise SignatureError("Контрольная сумма установщика не совпадает. Запуск отменён.")
+    verify_signature(data, directory / (ASSET + ".sig"), tag)
     # Match the tag to the installer without executing its --version handler.
     if not re.search(rb"(?m)^version='" + re.escape(tag.encode()) + rb"'$", data[:4096]):
-        raise ValueError("Версия установщика отличается от версии релиза.")
+        raise SignatureError("Версия установщика отличается от версии релиза.")
     return digest
 
 
@@ -399,7 +438,7 @@ def run_installer(data, expected, backup, support=None):
                 (dest / component).write_bytes(support_file(support, component))
         backup()
         if script.read_bytes() != data:
-            raise ValueError("Установщик изменён после проверки.")
+            raise SignatureError("Установщик изменён после проверки.")
         require_upgrade(expected)
         result = sp.run(["/usr/bin/bash", str(script)], stdin=sp.DEVNULL)
         if result.returncode or installed() != expected:
@@ -409,15 +448,18 @@ def run_installer(data, expected, backup, support=None):
 
 def install_local(path, digest, tag, backup):
     data = linked_installer(path, digest, tag)
+    verify_signature(data, path.with_name(ASSET + ".sig"), tag)
     support = path.parent / "support"
     return run_installer(data, tag, backup, support if (support / "gh").exists() else None)
 
 
-def install_release(desktop, expected, backup):
-    """The normal installer still requires its own state check and administrator confirmation."""
-    release = recheck(desktop, expected)
-    if not release["available"]:
-        raise ValueError("Релиз изменился или уже установлен. Повторите проверку.")
+def checked_installer(desktop, expected, *, check_only=False):
+    """Fetch and verify in a worker. No installer is executed or persisted here."""
+    release = recheck(desktop, expected, check_only=check_only)
+    if not release["signed"]:
+        raise SignatureError("Нет подписи издателя. Установка заблокирована.")
+    if not release["canVerify"]:
+        raise SignatureError("Неполный комплект файлов релиза.")
     tag = release["tag"]
     with tempfile.TemporaryDirectory(prefix="novpn-update-") as name:
         dest = Path(name)
@@ -433,15 +475,21 @@ def install_release(desktop, expected, backup):
             ASSET,
             "--pattern",
             "SHA256SUMS",
+            "--pattern",
+            ASSET + ".sig",
         ]
-        if release["signed"] and SIGNERS.exists():
-            args.extend(["--pattern", ASSET + ".sig"])
         gh(*args, timeout=240)
         digest = verify(dest, tag)
         data = (dest / ASSET).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("Установщик изменён после проверки.")
-        current = recheck(desktop, release)
-        if not current["available"]:
-            raise ValueError("Релиз изменился или уже установлен. Повторите проверку.")
-        return run_installer(data, tag, backup)
+            raise SignatureError("Установщик изменён после проверки.")
+        current = recheck(desktop, release, check_only=check_only)
+        if not current["canVerify"]:
+            raise ValueError("Релиз изменился. Повторите проверку.")
+        return data
+
+
+def install_release(desktop, expected, backup):
+    """Always verify a fresh copy, even if a manual signature check just succeeded."""
+    data = checked_installer(desktop, expected)
+    return run_installer(data, expected["tag"], backup)

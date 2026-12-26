@@ -52,7 +52,7 @@ while (($#)); do
                 '  --check       Проверка без установки' \
                 '  --reinstall   Восстановить файлы той же версии' \
                 '  --iface ИМЯ   Выбор физического сетевого интерфейса' \
-                '  --with-desktop  Проверить зависимости Qt 6 и PySide6' \
+            '  --with-desktop  Проверить зависимости Qt 6, PySide6 и OpenSSH' \
                 '  --with-github   Проверить GitHub CLI и OpenSSH' \
                 '  --uninstall   Удаление служб NoVPN' \
                 '  --version     Версия установщика'
@@ -164,6 +164,8 @@ if [[ $mode != uninstall ]]; then
     fi
     if (( github )); then
         command -v gh >/dev/null || [[ -n ${NOVPN_GITHUB_SUPPORT:-} || -x /usr/local/lib/novpn/gh ]] || missing+=(github-cli)
+    fi
+    if (( github || desktop )); then
         command -v ssh-keygen >/dev/null || missing+=(openssh)
     fi
 fi

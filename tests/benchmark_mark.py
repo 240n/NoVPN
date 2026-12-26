@@ -3,7 +3,7 @@
 
 Use trusted NoVPN-Linux.sh archives (2.0.0-rc.1, 2.1.0-rc.2, rc.3 and rc.4).
 With --chains use only rc.3 and rc.4, which support unlabelled descendants.
-With --first-socket pass two versions from 2.1 rc.4 to 2.2.3 in ascending order.
+With --first-socket pass two versions from 2.1 rc.4 to 2.2.4 in ascending order.
 No installer runs on the host. A guest with no NIC or disks runs one observer
 at a time. KVM is required for measurement. TCG is for smoke testing only.
 """
@@ -30,7 +30,7 @@ sys.path.insert(0, str(HERE))
 import isolated_kernel as lab  # noqa: E402
 
 VERSIONS = ("v2.0.0-rc.1", "v2.1.0-rc.2", "v2.1.0-rc.3", "v2.1.0-rc.4")
-NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3")
+NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3", "v2.2.4")
 FIRST = ("v2.1.0-rc.4", "v2.1.0-rc.5", "v2.1.0-rc.6", "v2.1.0-rc.7", "v2.1.0-rc.8", *NATIVE_CORE)
 FIRST_CASES = ("pre_marked", "standard", "new_service", "at_commit", "via")
 EXTRA = "dirname stat rm mktemp mv head tr".split()
@@ -241,7 +241,7 @@ def main():
     modes.add_argument(
         "--first-socket",
         action="store_true",
-        help="compare two versions (2.1 rc.4 through 2.2.3) through Steam launch hooks",
+        help="compare two versions (2.1 rc.4 through 2.2.4) through Steam launch hooks",
     )
     modes.add_argument(
         "--chains", action="store_true", help="compare untagged descendant chains on rc.3 and rc.4"
@@ -275,7 +275,7 @@ def main():
     if args.chains and len(args.installers) != 2:
         parser.error("--chains requires the rc.3 and rc.4 installers, in order")
     if args.first_socket and len(args.installers) != 2:
-        parser.error("--first-socket requires two releases from 2.1 rc.4 through 2.2.3, in order")
+        parser.error("--first-socket requires two releases from 2.1 rc.4 through 2.2.4, in order")
     if args.no_race and not args.first_socket:
         parser.error("--no-race requires --first-socket")
     if not (args.chains or args.first_socket) and len(args.installers) not in (3, 4):

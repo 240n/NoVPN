@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess as sp
 import sys
 import zipfile
 from pathlib import Path
@@ -38,18 +39,34 @@ elif args[:2] == ["api","graphql"]:
     if state=="denied":
         sys.exit(1)
 elif args[:2] == ["release","download"]:
-    path=Path(args[args.index("--dir")+1]) / args[args.index("--pattern")+1]
-    assert path.is_relative_to(home)
-    shutil.copyfile(home/"sample.zip", path)
+    dest=Path(args[args.index("--dir")+1])
+    assert dest.is_relative_to(home) or (dest.name.startswith("novpn-update-") and dest.stat().st_uid==os.getuid())
+    for i,flag in enumerate(args):
+        if flag=="--pattern":
+            name=args[i+1]
+            assert Path(name).name==name
+            shutil.copyfile(home/"kit"/name, dest/name)
 else:
     sys.exit(1)
 """)
 fake.chmod(0o700)
 os.environ.update(PATH=str(home) + os.pathsep + os.environ["PATH"], GH_TOKEN="fake", GITHUB_TOKEN="fake")
-sample = home / "sample.zip"
-with zipfile.ZipFile(sample, "w") as archive:
-    archive.writestr("NoVPN-Linux.sh", b"never execute")
+kit = home / "kit"
+kit.mkdir()
 filename = "NoVPN-v99.0.0-linux-x86_64.zip"
+sample = kit / filename
+key = home / "test-key"
+sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key], check=True)
+ui.manager.updates.SIGNERS = home / "no-system-signers"
+ui.manager.updates.PUBLISHER = b" ".join(key.with_suffix(".pub").read_bytes().split()[:2])
+script = kit / "NoVPN-Linux.sh"
+script.write_bytes(b"#!/bin/bash\nversion='v99.0.0'\nexit 99\n")
+(kit / "SHA256SUMS").write_text(hashlib.sha256(script.read_bytes()).hexdigest() + "  NoVPN-Linux.sh\n")
+with zipfile.ZipFile(sample, "w") as archive:
+    archive.writestr(script.name, script.read_bytes())
+for entry, suffix in [(sample, "-zip"), (script, "")]:
+    sp.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key, "-n", "novpn-linux-v99.0.0" + suffix, entry],
+           check=True, capture_output=True)
 asset = {
     "name": filename,
     "id": "asset",
@@ -63,7 +80,7 @@ release = {
     "isPrerelease": False,
     "description": "Тестовый релиз",
     "releaseAssets": {
-        "nodes": [asset, {"name": "NoVPN-Linux.sh", "size": 20}, {"name": "SHA256SUMS", "size": 90}]
+        "nodes": [asset] + [{"name": p.name, "size": p.stat().st_size} for p in kit.iterdir() if p != sample]
     },
 }
 repository = {
@@ -77,6 +94,10 @@ for key in ("denied", "member", "other"):
     (home / (key + ".json")).write_text(
         json.dumps({"data": data, "errors": [{"type": "NOT_FOUND"}] if denied else []})
     )
+unsigned = json.loads((home / "member.json").read_text())
+assets = unsigned["data"]["repository"]["latestRelease"]["releaseAssets"]
+assets["nodes"] = [node for node in assets["nodes"] if not node["name"].endswith(".sig")]
+(home / "unsigned.json").write_text(json.dumps(unsigned))
 
 
 def exercise(w):
@@ -113,6 +134,30 @@ def exercise(w):
     mode.write_text("member")
     ui.wait(lambda: item("downloadZip"))
     assert "@member" in item("githubAccount").property("text") and not prop("login")["code"]
+    assert not prop("signatureOk") and "подтверждена" not in item("signatureStatus").property("text")
+    click("verifyInstaller")
+    ui.wait(lambda: prop("signatureOk") or item("releaseError") or item("signatureError"))
+    assert prop("signatureOk"), prop("release").get("error")
+    assert "подтверждена" in item("signatureStatus").property("text")
+    assert not item("dialogAction") and not prop("savedZip")
+    proof = kit / (script.name + ".sig")
+    good = proof.read_bytes()
+    proof.write_bytes(b"invalid")
+    click("verifyInstaller")
+    ui.wait(lambda: item("signatureError"))
+    assert "Подпись" in prop("release")["proofError"] and not prop("signatureOk")
+    assert "@member" in item("githubAccount").property("text") and not item("releaseError")
+    assert not item("installRelease") and not item("dialogAction")
+    proof.write_bytes(good)
+    mode.write_text("unsigned")
+    click("checkRelease")
+    ui.wait(lambda: item("signatureStatus") and not prop("checking"))
+    assert not item("verifyInstaller") and not item("installRelease") and not item("downloadZip")
+    assert "заблокирована" in item("signatureStatus").property("text")
+    print("PASS signed installer checked without launching, invalid proof rejected, unsigned actions hidden")
+    mode.write_text("member")
+    click("checkRelease")
+    ui.wait(lambda: item("downloadZip"))
     click("downloadZip")
     ui.wait(lambda: prop("savedZip").get("path"))
     path = Path(prop("savedZip")["path"])
@@ -121,7 +166,7 @@ def exercise(w):
     click("downloadZip")
     ui.wait(lambda: item("releaseError"))
     assert "Аккаунт" in prop("release")["error"] and not item("downloadZip")
-    assert not prop("savedZip") and len(list(path.parent.iterdir())) == 1
+    assert not prop("savedZip") and not prop("signatureOk") and len(list(path.parent.iterdir())) == 1
     click("checkRelease")
     ui.wait(lambda: prop("release").get("account") == "other")
     assert item("installRelease") and item("downloadZip")
@@ -144,10 +189,17 @@ def exercise(w):
     click("checkRelease")
     ui.wait(lambda: not prop("checking"))
     assert not item("downloadZip") and not item("installRelease") and not prop("release")["newer"]
+    assert item("verifyInstaller")
+    click("verifyInstaller")
+    ui.wait(lambda: prop("signatureOk"))
+    assert not item("dialogAction") and not item("downloadZip") and not item("installRelease")
+    assert not notices
+    print("PASS current release signature check without install action or notification")
     temp.write_text("v99.0.1\n")
     temp.replace(version)
     ui.wait(lambda: prop("core") == "v99.0.1")
     assert item("releaseStatus").property("text") == "Обновлений нет"
+    assert not item("verifyInstaller") and not prop("signatureOk")
     version.write_text("v99.0.0-rc.2\n")
     ui.wait(lambda: prop("core") == "v99.0.0-rc.2")
     click("checkRelease")
