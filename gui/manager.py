@@ -326,6 +326,7 @@ class Manager(QObject):
         self.pool.setMaxThreadCount(4)
         self.completed.connect(self.finish)
         self.login = None
+        self.release = None
         self.notified = ""
         self.periodic = QTimer(self)
         self.periodic.setInterval(6 * 3600 * 1000)
@@ -383,7 +384,7 @@ class Manager(QObject):
             version=VERSION,
             core=updates.installed(),
             localInstaller=local_available(),
-            gh=bool(shutil.which("gh")),
+            gh=bool(updates.github_path()),
             prefs=self.library.preferences(),
         )
         self.refresh_library()
@@ -423,13 +424,18 @@ class Manager(QObject):
         if result.get("error"):
             if kind in ("apply", "configure", "install"):
                 self.refresh_library()
-            if kind not in ("meter", "watch"):
+            if kind not in ("meter", "watch", "release", "periodic", "download"):
                 self.library.event(result["error"])
-            if kind != "meter" and kind != "periodic":
+            if kind not in ("meter", "periodic", "release", "download"):
                 self.message(result["error"], True)
-            if kind in ("release", "periodic"):
+            if kind in ("release", "periodic", "download", "install"):
+                self.release = None
                 self.emit("release", error=result["error"])
             return
+        if kind in ("release", "periodic"):
+            self.release = result
+        elif kind == "install":
+            self.release = None
         if kind == "torrentCheck":
             self.message(result["message"])
             return
@@ -499,10 +505,11 @@ class Manager(QObject):
             self.message(msg, True)
 
     def check_periodic(self):
-        if self.library.preferences().get("updates", False) and not self.jobs.intersection(
-            {"install", "release"}
-        ):
+        if self.library.preferences().get("updates", False) and not self.github_busy():
             self.work("periodic", lambda: updates.check(VERSION))
+
+    def github_busy(self):
+        return self.login is not None or not self.jobs.isdisjoint({"install", "release", "periodic", "download"})
 
     def apply(self, changes):
         if not os.access(NOVPN, os.X_OK):
@@ -556,20 +563,24 @@ class Manager(QObject):
         self.emit("stage", changes=changes, skipped=skipped, restore=True, name="Восстановление копии")
 
     def login_github(self):
-        if self.login:
+        if self.github_busy():
             return
         program = updates.github()
+        self.release = None
+        self.emit("release")
         proc = QProcess(self)
         self.login = proc
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("NO_COLOR", "1")
-        env.insert("GH_HOST", "github.com")
+        env = QProcessEnvironment()
+        for key, value in updates.environment(login=True).items():
+            env.insert(key, value)
         proc.setProcessEnvironment(env)
         buffer = ""
 
         def read_code():
             nonlocal buffer
+            if self.login is not proc or proc.property("cancelled"):
+                return
             buffer = (buffer + bytes(proc.readAllStandardOutput()).decode(errors="replace"))[-2000:]
             code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b", buffer)
             if code:
@@ -581,8 +592,9 @@ class Manager(QObject):
             self.login = None
             self.emit("login", code="", active=False)
             proc.deleteLater()
-            if code == 0:
-                self.message("Авторизация GitHub завершена.")
+            if proc.property("cancelled"):
+                self.message("Вход в GitHub отменён.")
+            elif code == 0:
                 self.work("release", lambda: updates.check(VERSION))
             else:
                 self.message("Вход через GitHub не завершён.", True)
@@ -646,12 +658,13 @@ class Manager(QObject):
         elif kind == "journal":
             self.work(kind, lambda: dict(rows=diag.journal(), events=self.library.events()))
         elif kind == "release":
-            if "periodic" not in self.jobs:
+            if not self.github_busy():
                 self.work(kind, lambda: updates.check(VERSION))
         elif kind == "login":
             self.login_github()
         elif kind == "cancel-login":
             if self.login:
+                self.login.setProperty("cancelled", True)
                 self.login.terminate()
         elif kind == "preference":
             self.library.preferences_set(args["key"], args["value"])
@@ -711,16 +724,34 @@ class Manager(QObject):
                 self.message("Копия сохранена в " + str(dest))
         elif kind == "restore":
             self.restore(args.get("key", ""))
-        elif kind == "install":
+        elif kind in ("install", "download"):
+            if self.github_busy():
+                return
+            release = self.release
+            local = kind == "install" and args.get("local")
+            if not local and (not release or release["tag"] != args.get("tag")
+                              or release["accountId"] != args.get("accountId")):
+                raise ValueError("Аккаунт или релиз изменился. Повторите проверку.")
+            if kind == "download":
+                location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+                if not location or not Path(location).is_absolute():
+                    raise ValueError("Не удалось определить папку загрузок.")
+
+                def download():
+                    path = updates.download_archive(VERSION, release, Path(location))
+                    return {"path": str(path), "folder": path.parent.as_uri()}
+
+                self.work(kind, download)
+                return
 
             def update():
                 def backup():
                     self.library.backup(self.rules.entries)
 
-                if args.get("local"):
+                if local:
                     tag = updates.install_local(INSTALLER, PIN, VERSION, backup)
                 else:
-                    tag = updates.install_release(VERSION, args["tag"], backup)
+                    tag = updates.install_release(VERSION, release, backup)
                 return dict(message="Установлена версия " + tag + ". Перезапустите NoVPN из меню.")
 
             self.work(kind, update)

@@ -319,7 +319,7 @@ def game_alerts():
     print("Steam mismatch, explicit overrides, transient startup and notification deduplication passed")
 
 
-def main():
+def main(exercise_window=exercise):
     game_alerts()
     directory = home / "shared/applications"
     directory.mkdir(parents=True)
@@ -345,7 +345,7 @@ def main():
         window = None
         try:
             window = next(w for w in QGuiApplication.topLevelWindows() if w.title().startswith("NoVPN"))
-            exercise(window)
+            exercise_window(window)
             outcome.append(True)
         except Exception as exc:
             print("UI TEST ERROR", repr(exc), flush=True)

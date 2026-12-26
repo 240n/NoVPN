@@ -114,7 +114,12 @@ confirm_install() {
 }
 
 missing=()
+unset NOVPN_GITHUB_SUPPORT
 if [[ $mode != uninstall ]]; then
+    support="$(dirname -- "$self")/support"
+    if [[ -f "$support/gh" || -f "$support/GitHub-CLI-LICENSE.txt" ]]; then
+        export NOVPN_GITHUB_SUPPORT="$support"
+    fi
     for pair in python3:python ip:iproute2 ss:iproute2 nft:nftables dnsmasq:dnsmasq \
                 nmcli:networkmanager systemctl:systemd systemd-run:systemd runuser:util-linux; do
         if ! command -v "${pair%:*}" >/dev/null; then
@@ -137,7 +142,7 @@ if [[ $mode != uninstall ]]; then
         fi
     fi
     if (( github )); then
-        command -v gh >/dev/null || missing+=(github-cli)
+        command -v gh >/dev/null || [[ -n ${NOVPN_GITHUB_SUPPORT:-} || -x /usr/local/lib/novpn/gh ]] || missing+=(github-cli)
         command -v ssh-keygen >/dev/null || missing+=(openssh)
     fi
 fi

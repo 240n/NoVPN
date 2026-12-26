@@ -69,7 +69,10 @@ ApplicationWindow {
     property var systemLog: []
     property bool systemEvents: false
     property var release: ({})
+    property var savedZip: ({})
     property var login: ({active:false,code:""})
+    readonly property bool checking: !!(tasks.release || tasks.periodic)
+    readonly property bool githubBusy: checking || login.active || !!tasks.download || busy
     property bool gh: false
     property bool localInstaller: false
     property var meter: ({items:[],history:[],source:"",rx:"—",tx:"—"})
@@ -179,6 +182,13 @@ ApplicationWindow {
     }
     onCollectTrafficChanged: send("meter",{active:collectTraffic})
     function requestExit(discardChanges) {
+        if (tasks.download) {
+            win.showNormal()
+            win.raise()
+            win.requestActivate()
+            announce("Дождитесь завершения загрузки ZIP.",true)
+            return false
+        }
         if (busy || (!discardChanges && (pending || dirty))) {
             win.showNormal()
             win.raise()
@@ -229,9 +239,19 @@ ApplicationWindow {
                     break
                 }
                 case "prefs": prefs=data.prefs; break
-                case "release": release=data; break
-                case "install": release=({}); break
-                case "login": login=data; break
+                case "release":
+                    if (release.accountId!==data.accountId || release.tag!==data.tag || !!data.error) savedZip=({})
+                    release=data
+                    break
+                case "download":
+                    savedZip=data
+                    if (page!==7) announce("ZIP проверен и сохранён в папке загрузок.",false)
+                    break
+                case "install": release=({}); savedZip=({}); break
+                case "login":
+                    login=data
+                    if (login.active && page===7) note=""
+                    break
                 case "library": profiles=data.profiles; copies=data.backups; break
                 case "journal": systemLog=data.rows; entries=data.events; break
                 case "group": {
@@ -429,13 +449,14 @@ ApplicationWindow {
         onAccepted: send("install",{local:true})
     }
     Confirm {
-        id: install; title: "Обновить NoVPN?"; action: "Обновить"
-        description: "Закройте игры и Steam. NoVPN загрузит "+(release.tag || "")+", проверит подпись и сохранит настройки. Установщик запросит права администратора и перезапустит службы. Подключение может прерваться."
-        onAccepted: send("install",{tag:release.tag})
+        id: install; title: "Обновить NoVPN?"; action: "Проверить и установить"
+        property var requested: ({})
+        description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит происхождение "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора и перезапустит службы. Подключение может прерваться."
+        onAccepted: send("install",requested)
     }
     Confirm {
         id: auth; title: "Войти через GitHub?"; action: "Открыть вход"
-        description: "GitHub CLI откроет страницу входа. На ней проверьте аккаунт и запрашиваемые разрешения. Если нет системного хранилища учётных данных, gh может записать токен в открытом виде в свой файл настроек."
+        description: "В браузере выберите аккаунт с доступом к 240n/NoVPN и проверьте разрешения. GitHub CLI запомнит активный аккаунт. Если системное хранилище недоступно, gh может сохранить токен в открытом виде в своём файле настроек."
         onAccepted: send("login")
     }
     Dialog {
@@ -974,7 +995,7 @@ ApplicationWindow {
                 visible: page===4
                 Alert { visible: !advanced; caution: true; message: "Для переключения адаптера и правил доменов обновите службы NoVPN." }
                 Btn { visible: localInstaller; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                    enabled: !busy && !pending && !dirty; onClicked: localSetup.open() }
+                    enabled: !githubBusy && !pending && !dirty; onClicked: localSetup.open() }
                 Box {
                     Heading { text: "Выход в интернет" }
                     Body { text: "NoVPN выбирает Ethernet или Wi-Fi с наименьшей метрикой. При равенстве сохраняется доступный текущий адаптер." }
@@ -1113,7 +1134,7 @@ ApplicationWindow {
                     Heading { text: "Локальная сборка   "+version }
                     Body { text: "Рядом с приложением найден NoVPN-Linux.sh. Контрольная сумма совпадает с этой сборкой. Для установки вход в GitHub не требуется." }
                     Btn { objectName: "localInstall"; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                        enabled: !busy && !pending && !dirty; onClicked: localSetup.open() }
+                        enabled: !githubBusy && !pending && !dirty; onClicked: localSetup.open() }
                 }
                 Box {
                     RowLayout {
@@ -1124,37 +1145,97 @@ ApplicationWindow {
                             Heading { text: "NoVPN Desktop   "+version }
                             Body { text: "Системные компоненты   ·   "+(core || (installed ? "Установлены без номера версии" : "Не установлены")) }
                         }
-                        Btn { text: tasks.release || tasks.periodic ? "Проверка…" : "Проверить"; primary: true
-                            enabled: gh && !tasks.release && !tasks.periodic && !login.active && !busy; onClicked: send("release") }
+                        Btn {
+                            objectName: "checkRelease"; text: checking ? "Проверка…" : "Проверить"
+                            primary: !release.archive; enabled: gh && !githubBusy
+                            onClicked: send("release")
+                        }
                     }
                     Divider {}
-                    Body { text: "Обновление запускается после вашего подтверждения. Проверяются SHA-256 и подпись издателя или подтверждение сборки GitHub. Непроверенные файлы не запускаются." }
-                    Alert {
-                        visible: !!release.tag || !!release.error || !!tasks.install; caution: !!release.error
-                        message: tasks.install ? "Проверка установщика. Дождитесь системного окна." : release.error ||
-                                 (release.newer ? "Доступно обновление "+release.tag : "Последний релиз — "+release.tag+". Более свежей стабильной версии нет.")
+                    Heading { text: "Доступ к GitHub" }
+                    Body {
+                        objectName: "githubAccount"
+                        visible: !release.error || checking
+                        color: release.account && !checking ? win.mint : win.sub
+                        text: checking ? "Проверяю аккаунт и доступ к 240n/NoVPN…" :
+                              login.active ? "Подтвердите вход в браузере. NoVPN сам проверит доступ." :
+                              release.account ? "@"+release.account+"   ·   Доступ к 240n/NoVPN подтверждён" :
+                              gh ? "Войдите через браузер. Если вы уже вошли через GitHub CLI, нажмите «Проверить»." :
+                              "Для входа нужен пакет github-cli. После установки нажмите F5. Также можно открыть релизы в браузере."
                     }
-                    Body { visible: !!release.tag && !!release.notes; text: release.notes || ""; maximumLineCount: 30 }
-                    Btn {
-                        visible: !!release.newer; primary: true; text: "Обновить NoVPN"
-                        enabled: !!release.available && !busy && !pending && !dirty
-                        onClicked: install.open()
+                    RowLayout {
+                        Btn {
+                            objectName: "githubLogin"
+                            text: login.active ? "Отменить вход" : release.account ? "Сменить аккаунт" : "Войти через GitHub"
+                            enabled: login.active || (gh && !githubBusy)
+                            onClicked: login.active ? send("cancel-login") : auth.open()
+                        }
+                        Btn {
+                            visible: !login.active
+                            text: "Открыть релизы"; flatStyle: true
+                            onClicked: Qt.openUrlExternally("https://github.com/240n/NoVPN/releases/latest")
+                        }
+                        Btn {
+                            visible: login.active; text: "Страница входа"
+                            onClicked: Qt.openUrlExternally("https://github.com/login/device")
+                        }
+                    }
+                    Alert {
+                        visible: login.active && !!login.code
+                        message: "Введите код на github.com/login/device   "+(login.code || "")
+                    }
+                    Alert {
+                        objectName: "releaseError"; visible: !!release.error && !checking
+                        caution: true; message: release.error || ""
                     }
                 }
                 Box {
-                    Heading { text: "Доступ к GitHub" }
-                    Body { text: gh ? "Для закрытого репозитория нужен аккаунт с доступом. Если вы уже вошли через GitHub CLI, повторный вход не нужен." :
-                        "Для проверки из окна установите пакет github-cli. Страницу релизов можно открыть в браузере." }
-                    RowLayout {
-                        Btn { text: login.active ? "Отменить вход" : "Войти через GitHub"; enabled: gh && !busy
-                            onClicked: login.active ? send("cancel-login") : auth.open() }
-                        Btn { text: "Открыть релизы"; onClicked: Qt.openUrlExternally("https://github.com/240n/NoVPN/releases/latest") }
+                    visible: !!release.tag && !login.active
+                    Heading {
+                        text: release.newer ? "Доступна версия "+release.tag : "Последняя стабильная версия   "+(release.tag || "")
+                    }
+                    Body {
+                        text: tasks.download ? "Проверяю доступ и загружаю ZIP…" :
+                              tasks.install ? "Проверяю установщик. Дождитесь системного окна." :
+                              savedZip.path ? "Контрольная сумма SHA-256 совпала. Установка не запускалась." :
+                              !release.archive ? "Для этой версии нет подходящего ZIP с контрольной суммой." :
+                              "Архив сохранится в папке загрузок. NoVPN сверит SHA-256 и не запустит установку."
                     }
                     RowLayout {
-                        visible: login.active
-                        Body { text: login.code ? "Введите код на странице GitHub: "+login.code : "Ожидаю подтверждения в браузере…"; font.weight: Font.DemiBold }
-                        Btn { text: "Страница входа"; onClicked: Qt.openUrlExternally("https://github.com/login/device") }
+                        Btn {
+                            objectName: "downloadZip"; visible: !!release.archive
+                            text: tasks.download ? "Загрузка…" : savedZip.path ? "Скачать ещё раз" : "Скачать ZIP"
+                            primary: !savedZip.path
+                            enabled: !githubBusy
+                            onClicked: send("download",{tag:release.tag,accountId:release.accountId})
+                        }
+                        Btn {
+                            visible: !!savedZip.folder && !tasks.download; text: "Открыть папку"; primary: true
+                            onClicked: Qt.openUrlExternally(savedZip.folder)
+                        }
+                        Btn {
+                            objectName: "installRelease"
+                            visible: !!release.newer && !!release.available
+                            text: "Проверить и установить"; enabled: !githubBusy && !pending && !dirty
+                            onClicked: {
+                                install.requested={tag:release.tag,accountId:release.accountId}
+                                install.open()
+                            }
+                        }
                     }
+                    Body {
+                        objectName: "savedArchive"; visible: !!savedZip.path && !tasks.download; color: win.mint
+                        text: savedZip.path || ""
+                    }
+                    Body {
+                        visible: !!release.newer && !!release.available
+                        text: "Установка из окна требует подписи издателя или подтверждения сборки GitHub."
+                    }
+                    Btn {
+                        id: showNotes; visible: !!release.notes; checkable: true; flatStyle: true
+                        text: checked ? "Скрыть описание" : "Что изменилось"
+                    }
+                    Body { visible: showNotes.checked && !!release.notes; text: release.notes || "" }
                 }
                 Box {
                     Heading { text: "Уведомления" }
@@ -1190,7 +1271,7 @@ ApplicationWindow {
                 }
                 Btn { visible: !!note && !busy; symbol: cross; flatStyle: true; Accessible.name: "Закрыть сообщение"; onClicked: note="" }
                 Btn { visible: localInstaller && page===0 && !pending && !note && !dirty; text: installed ? "Обновить службы" : "Установить службы"
-                    enabled: !busy; onClicked: localSetup.open() }
+                    enabled: !githubBusy; onClicked: localSetup.open() }
                 Btn { objectName: "cancelButton"; visible: pending; text: "Отменить"; enabled: !busy; onClicked: clearPending() }
                 Btn { objectName: "applyButton"; visible: rulePage || pending; text: "Применить"; enabled: pending && !busy; primary: true; onClicked: confirm.open() }
             }

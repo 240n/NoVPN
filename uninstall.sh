@@ -54,6 +54,7 @@ for unit in novpn-route.service novpn-dns.service; do
 done
 echo ":: removing files"
 rm -f /usr/local/lib/novpn/{rules.py,VERSION} /usr/local/bin/novpn-manager \
+    /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} \
     /usr/local/share/applications/novpn-manager.desktop /usr/local/share/icons/hicolor/scalable/apps/novpn-manager.svg
 rm -f /etc/systemd/system/novpn-torrent@.{service,socket} /usr/local/lib/novpn/torrent.py
 rm -f /etc/systemd/system/novpn-traffic@.{service,socket} /usr/local/lib/novpn/traffic.py /usr/local/lib/novpn/game_state.py

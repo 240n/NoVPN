@@ -1,13 +1,16 @@
 """Black-box checks of the release client, with no network or administrator access."""
 
 import hashlib
+import io
 import json
+import os
 import shutil
 import stat
 import subprocess as sp
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -33,13 +36,54 @@ class UpdateTests(unittest.TestCase):
         self.digest = hashlib.sha256(self.payload).hexdigest()
         self.sums = self.root / "SHA256SUMS"
         self.sums.write_text(self.digest + "  " + u.ASSET + "\n")
-        self.reply = json.dumps(
-            {
-                "tagName": self.tag,
-                "body": "changes",
-                "assets": [{"name": k, "size": 256} for k in (u.ASSET, "SHA256SUMS", u.ASSET + ".sig")],
-            }
-        )
+        self.viewer = {"id": "test-actor", "login": "test-user"}
+        self.release = {
+            "id": "test-release",
+            "tagName": self.tag,
+            "description": "changes",
+            "isDraft": False,
+            "isPrerelease": False,
+            "releaseAssets": {
+                "nodes": [{"name": k, "size": 256} for k in (u.ASSET, "SHA256SUMS", u.ASSET + ".sig")]
+            },
+        }
+        self.repo = {"nameWithOwner": u.REPO, "databaseId": u.REPO_ID, "latestRelease": self.release}
+        self.response = {"data": {"viewer": self.viewer, "repository": self.repo}}
+        self.expected = {
+            "tag": self.tag,
+            "accountId": self.viewer["id"],
+            "releaseId": self.release["id"],
+            "archive": None,
+        }
+
+    @property
+    def reply(self):
+        return json.dumps(self.response)
+
+    def add_zip(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr(u.ASSET, self.payload)
+        self.zipped = payload.getvalue()
+        self.archive = {
+            "id": "zip-id",
+            "name": f"NoVPN-{self.tag}-linux-x86_64.zip",
+            "size": len(self.zipped),
+            "digest": "sha256:" + hashlib.sha256(self.zipped).hexdigest(),
+        }
+        self.release["releaseAssets"]["nodes"].append(self.archive)
+        self.expected["archive"] = self.archive.copy()
+        self.folder = self.root / "Загрузки 1"
+
+    def transfer(self, *args, **kwargs):
+        if args[:2] == ("api", "graphql"):
+            return self.reply
+        self.assertEqual(args[:3], ("release", "download", self.tag))
+        self.assertEqual(args[args.index("--repo") + 1], u.REPO)
+        self.assertEqual(args[args.index("--pattern") + 1], self.archive["name"])
+        dest = Path(args[args.index("--dir") + 1])
+        (dest / self.archive["name"]).write_bytes(self.zipped)
+        return ""
 
     def test_numeric_versions(self):
         tags = ["v1.9.9", "v1.10.0", "v2.0.0-rc.2", "v2.0.0-rc.10", "v2.0.0", "v2.0.1-rc.1"]
@@ -57,18 +101,19 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse(u.check("v3.0.0")["newer"])
 
     def test_stable_replaces_its_candidate_once(self):
-        release = json.loads(self.reply)
-        release.update(tagName="v2.2.0", isDraft=False, isPrerelease=False)
-        with patch.object(u, "gh", return_value=json.dumps(release)):
+        self.release.update(tagName="v2.2.0", isDraft=False, isPrerelease=False)
+        with patch.object(u, "gh", return_value=self.reply):
             for installed in ("v1.0.0", "v2.2.0-rc.1"):
                 u.INSTALLED.write_text(installed)
                 self.assertTrue(u.check(installed)["newer"])
             u.INSTALLED.write_text("v2.2.0")
             self.assertFalse(u.check("v2.2.0-rc.1")["newer"])
         for flag in ("isDraft", "isPrerelease"):
+            self.release.update(isDraft=False, isPrerelease=False)
+            self.release[flag] = True
             with (
                 self.subTest(flag=flag),
-                patch.object(u, "gh", return_value=json.dumps({**release, flag: True})),
+                patch.object(u, "gh", return_value=self.reply),
                 self.assertRaises(ValueError),
             ):
                 u.check("v2.2.0-rc.1")
@@ -85,7 +130,7 @@ class UpdateTests(unittest.TestCase):
             patch.object(u, "gh", return_value=self.reply) as cli,
             self.assertRaisesRegex(ValueError, "изменился"),
         ):
-            u.install_release("v1.0.0", "v1.1.0", self.fail)
+            u.install_release("v1.0.0", {**self.expected, "tag": "v1.1.0"}, self.fail)
         self.assertEqual(cli.call_count, 1)
 
     def test_reject_modified_ambiguous_or_symlink(self):
@@ -153,9 +198,7 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Подпись"):
                 u.verify(self.root, "v2.0.1")
             self.asset.write_bytes(self.payload + b"#modified")
-            self.sums.write_text(
-                hashlib.sha256(self.asset.read_bytes()).hexdigest() + "  " + u.ASSET + "\n"
-            )
+            self.sums.write_text(hashlib.sha256(self.asset.read_bytes()).hexdigest() + "  " + u.ASSET + "\n")
             with self.assertRaisesRegex(ValueError, "Подпись"):
                 u.verify(self.root, self.tag)
             (self.root / (u.ASSET + ".sig")).unlink()
@@ -198,7 +241,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_unsigned_download_does_not_run(self):
         def github(*args, **kwargs):
-            if args[:2] == ("release", "view"):
+            if args[:2] == ("api", "graphql"):
                 return self.reply
             if args[:2] == ("release", "download"):
                 name = Path(args[args.index("--dir") + 1])
@@ -212,7 +255,7 @@ class UpdateTests(unittest.TestCase):
             patch.object(u.sp, "run") as launch,
             self.assertRaisesRegex(ValueError, "происхождение"),
         ):
-            u.install_release("v1.0.0", self.tag, self.fail)
+            u.install_release("v1.0.0", self.expected, self.fail)
         launch.assert_not_called()
 
     def test_cli_errors_do_not_echo_environment(self):
@@ -224,3 +267,219 @@ class UpdateTests(unittest.TestCase):
         ):
             u.gh("release", "view")
         self.assertNotIn("not-for-display", str(err.exception))
+
+    def test_selected_user_and_private_release_are_checked_together(self):
+        self.add_zip()
+        with patch.object(u, "gh", return_value=self.reply) as cli:
+            found = u.check("v1.0.0")
+            cli.assert_called_once()
+            self.assertEqual(cli.call_args.args[:4], ("api", "graphql", "--hostname", "github.com"))
+            self.assertIn("viewer", cli.call_args.args[-1])
+            self.assertIn("latestRelease", cli.call_args.args[-1])
+            self.assertEqual(found["account"], "test-user")
+            self.assertEqual(found["archive"], self.archive)
+            self.assertEqual(found["notes"], "changes")
+            self.assertIsNone(u.check("v3.0.0")["archive"])
+
+    def test_no_access_or_partial_answers_are_rejected(self):
+        data = self.response["data"]
+        for reply in (
+            {"data": {**data, "viewer": None}},
+            {"data": {**data, "repository": None}},
+            {"data": {**data, "repository": {**self.repo, "databaseId": 1}}},
+            {"data": {**data, "repository": {**self.repo, "nameWithOwner": "other/NoVPN"}}},
+            {"data": {**data, "repository": {**self.repo, "latestRelease": None}}},
+            {"data": data, "errors": [{"type": "FORBIDDEN", "message": "DO NOT DISPLAY"}]},
+            {"data": None},
+            {},
+        ):
+            with (
+                patch.object(u, "gh", return_value=json.dumps(reply)) as cli,
+                self.assertRaises(ValueError) as err,
+            ):
+                u.download_archive("v1.0.0", self.expected, self.root)
+            cli.assert_called_once()
+            self.assertNotIn("DO NOT DISPLAY", str(err.exception))
+
+    def test_invalid_or_missing_zip_cannot_be_requested(self):
+        self.add_zip()
+        for changes in (
+            {"size": 0},
+            {"size": u.MAX_SIZE + 1},
+            {"size": True},
+            {"size": "999"},
+            {"id": None},
+            {"digest": None},
+            {"digest": "sha256:abc"},
+            {"name": "../foo.zip"},
+        ):
+            self.release["releaseAssets"]["nodes"][-1] = {**self.archive, **changes}
+            with patch.object(u, "gh", return_value=self.reply) as cli:
+                self.assertIsNone(u.check("v1.0.0")["archive"])
+                with self.assertRaises(ValueError):
+                    u.download_archive("v1.0.0", self.expected, self.folder)
+                self.assertTrue(all(c.args[:2] == ("api", "graphql") for c in cli.call_args_list))
+        self.assertFalse(self.folder.exists())
+
+    def test_switch_before_download_blocks_both_paths(self):
+        self.add_zip()
+        self.viewer["id"] = "different-id-same-login"
+        with patch.object(u, "gh", return_value=self.reply) as cli:
+            with self.assertRaisesRegex(ValueError, "Аккаунт"):
+                u.download_archive("v1.0.0", self.expected, self.folder)
+            with self.assertRaisesRegex(ValueError, "Аккаунт"):
+                u.install_release("v1.0.0", self.expected, self.fail)
+            self.assertEqual(cli.call_count, 2)
+            self.assertTrue(all(c.args[:2] == ("api", "graphql") for c in cli.call_args_list))
+        self.assertFalse(self.folder.exists())
+
+    def test_account_or_release_changed_while_downloading(self):
+        self.add_zip()
+        orig = self.reply
+        for change in ("access", "actor", "zip", "release"):
+            altered = json.loads(orig)
+            data = altered["data"]
+            if change == "access":
+                data["repository"] = None
+            elif change == "actor":
+                data["viewer"]["id"] = "other"
+            elif change == "zip":
+                data["repository"]["latestRelease"]["releaseAssets"]["nodes"][-1]["id"] = "new-asset"
+            else:
+                data["repository"]["latestRelease"]["id"] = "new-release"
+            answers = iter((orig, json.dumps(altered)))
+
+            def serve(*args, answers=answers, **kwargs):
+                return next(answers) if args[0] == "api" else self.transfer(*args, **kwargs)
+
+            with (
+                self.subTest(change=change),
+                patch.object(u, "gh", side_effect=serve),
+                self.assertRaises(ValueError),
+            ):
+                u.download_archive("v1.0.0", self.expected, self.folder)
+            self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_zip_corruption_invalid_format_and_cleanup(self):
+        self.add_zip()
+        original = self.zipped
+        with patch.object(u, "gh", side_effect=self.transfer):
+            for content in (original[:-1], original[:-1] + b"!", b"not an archive"):
+                self.zipped = content
+                if content == b"not an archive":
+                    self.archive.update(
+                        size=len(content), digest="sha256:" + hashlib.sha256(content).hexdigest()
+                    )
+                    self.expected["archive"] = self.archive.copy()
+                with self.assertRaisesRegex(ValueError, "целостности"):
+                    u.download_archive("v1.0.0", self.expected, self.folder)
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_save_only_does_not_overwrite_or_run_anything(self):
+        self.add_zip()
+        self.folder.mkdir()
+        self.viewer["login"] = "renamed-account"
+        existing = self.folder / self.archive["name"]
+        existing.symlink_to(self.asset)
+        with patch.object(u, "gh", side_effect=self.transfer), patch.object(u.sp, "run") as run:
+            saved = u.download_archive("v1.0.0", self.expected, self.folder)
+            self.assertEqual(saved.name, existing.stem + " (1).zip")
+            self.assertEqual(saved.read_bytes(), self.zipped)
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+            self.assertTrue(existing.is_symlink())
+            self.assertEqual(self.asset.read_bytes(), self.payload)
+            self.assertEqual(len(list(self.folder.iterdir())), 2)
+            run.assert_not_called()
+
+    def test_no_inherited_token_override_or_cli_debug_output(self):
+        with patch.dict(
+            os.environ, GH_TOKEN="private", GITHUB_TOKEN="private", GH_DEBUG="api", GH_HOST="example.org"
+        ):
+            for login in (True, False):
+                env = u.environment(login=login)
+                self.assertNotIn("GH_TOKEN", env)
+                self.assertNotIn("GITHUB_TOKEN", env)
+                self.assertNotIn("GH_DEBUG", env)
+                self.assertNotIn("GH_HOST", env)
+                self.assertEqual("GH_PROMPT_DISABLED" in env, not login)
+            self.assertEqual(os.environ["GH_TOKEN"], "private")
+
+    def test_empty_profile_not_confused_with_rate_limit(self):
+        for code, text, hint in ((4, "", "Войдите"), (1, "API rate limit exceeded (HTTP 403)", "лимит")):
+            proc = sp.CompletedProcess([], code, stdout="", stderr=text)
+            with (
+                patch.object(u, "github", return_value="gh"),
+                patch.object(u.sp, "run", return_value=proc) as call,
+                patch.dict(os.environ, GH_HOST="github.com"),
+                self.assertRaisesRegex(ValueError, hint),
+            ):
+                u.check("v1.0.0")
+            self.assertNotIn("GH_HOST", call.call_args.kwargs["env"])
+            self.assertIn("github.com", call.call_args.args[0])
+
+    def test_pinned_cli_selection_and_invalid_sidecar(self):
+        private = self.root / "private" / "gh"
+        private.parent.mkdir()
+        support = self.root / "support"
+        support.mkdir()
+        portable = support / "gh"
+        portable.write_bytes(self.payload)
+        portable.chmod(0o755)
+        fixture = {"gh": (len(self.payload), self.digest)}
+        with (
+            patch.object(u, "SUPPORT", fixture),
+            patch.object(u, "PRIVATE_GH", private),
+            patch.object(u.sys, "argv", [str(self.root / "NoVPN-Desktop.sh")]),
+            patch.object(u.shutil, "which", return_value=None),
+        ):
+            self.assertEqual(u.github(), str(portable))
+            private.write_bytes(self.payload)
+            private.chmod(0o755)
+            self.assertEqual(u.github(), str(private))
+            private.write_bytes(b"X" + self.payload[1:])
+            with self.assertRaisesRegex(ValueError, "Контрольная сумма"):
+                u.github()
+            private.unlink()
+            portable.unlink()
+            portable.symlink_to(self.asset)
+            self.assertIsNone(u.github_path())
+            with self.assertRaises(ValueError):
+                u.support_file(support, "gh")
+
+    def test_local_setup_copies_only_pinned_cli_files(self):
+        support = self.root / "support"
+        support.mkdir()
+        (support / "gh").write_bytes(self.payload)
+        (support / "unrelated").write_bytes(b"external")
+
+        def installer(args, **kwargs):
+            folder = Path(args[1]).parent / "support"
+            self.assertEqual(list(folder.iterdir()), [folder / "gh"])
+            self.assertEqual((folder / "gh").read_bytes(), self.payload)
+            u.INSTALLED.write_text(self.tag)
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.object(u, "SUPPORT", {"gh": (len(self.payload), self.digest)}),
+            patch.object(u.sp, "run", side_effect=installer),
+        ):
+            self.assertEqual(u.install_local(self.asset, self.digest, self.tag, lambda: None), self.tag)
+
+    def test_gh_errors_show_safe_account_or_login_prompt(self):
+        err = json.dumps(
+            {"data": {"viewer": self.viewer, "repository": None}, "errors": [{"message": "sensitive"}]}
+        )
+        for output, stderr, hint in (
+            (err, "sensitive", "@test-user"),
+            ("", "HTTP 401 sensitive", "Войдите"),
+            ("", "gh auth login sensitive", "Войдите"),
+            ("", "HTTP 404 sensitive", "доступ"),
+        ):
+            proc = sp.CompletedProcess([], 1, stdout=output, stderr=stderr)
+            with (
+                patch.object(u, "github", return_value="gh"),
+                patch.object(u.sp, "run", return_value=proc),
+                self.assertRaisesRegex(ValueError, hint) as exc,
+            ):
+                u.check("v1.0.0")
+            self.assertNotIn("sensitive", str(exc.exception))

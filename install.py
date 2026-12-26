@@ -25,8 +25,10 @@ RETIRED = tuple(
 # Source checkout and extracted installer both carry the same selector.
 sys.path.insert(0, str(SRC / "lib"))
 sys.path.insert(0, str(SRC / "packaging"))
+sys.path.insert(0, str(SRC / "gui"))
 import build_gui
 import build_native
+import updates
 from network import (
     DNS,
     NAME,
@@ -85,6 +87,11 @@ def payload(name, existing=None, manual=False, existing_dns=None):
     files[Path("/usr/local/lib/novpn/VERSION")] = ((version + "\n").encode(), 0o644)
     files[Path("/usr/local/lib/novpn/rules.py")] = ((SRC / "gui/rules.py").read_bytes(), 0o644)
     files[Path("/usr/local/bin/novpn-manager")] = (build_gui.package(version), 0o755)
+    support = os.environ.get("NOVPN_GITHUB_SUPPORT")
+    if support:
+        for component in updates.SUPPORT:
+            dest = Path("/usr/local/lib/novpn") / component
+            files[dest] = (updates.support_file(Path(support), component), 0o755 if component == "gh" else 0o644)
     files[Path("/usr/local/share/applications/novpn-manager.desktop")] = (
         (SRC / "gui/novpn-manager.desktop").read_bytes(),
         0o644,
