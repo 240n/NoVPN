@@ -29,6 +29,9 @@ class MonitorTests(unittest.TestCase):
     def test_scopes_are_limited_to_invoking_user(self):
         names = [
             "novpn.slice/novpn-1.scope",
+            "novpn.slice/app-org.chromium.Chromium-325.scope",
+            "novpn.slice/novpn-systemdns.slice/app-com.google.Chrome-339.scope",
+            "novpn.slice/novpn-torrent.slice/app-org.example.Test-31.scope",
             "novpn.slice/novpn-torrent-70123456789a9bcd.scope",
             "novpn.slice/novpn-systemdns.slice/novpn-2.scope",
             "app.slice/viavpn-3.scope",
@@ -40,6 +43,11 @@ class MonitorTests(unittest.TestCase):
                 "app.slice/novpn-4.scope",
                 "novpn.slice/viavpn-2.scope",
                 "app.slice/other.scope",
+                "app.slice/app-com.google.Chrome-312.scope",
+                "novpn.slice/app-com.example-0002.scope",
+                "novpn.slice/app-com.example-4294967296.scope",
+                "novpn.slice/app-com..example-12.scope",
+                "novpn.slice/novpn-torrent.slice/novpn-123.scope",
             ]:
                 (base / path).mkdir(parents=True)
         (base / "app.slice/viavpn-10.scope").symlink_to(base / "app.slice/viavpn-3.scope")
@@ -48,6 +56,112 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(all("user-42.slice/" in name for name, ino in paths.values()))
         with self.assertRaises(ValueError):
             traffic.scopes("../1", self.tmp)
+
+    def test_chromium_route_uses_parent_slice(self):
+        base = "user.slice/user-42.slice/user@42.service/"
+        session = base + "novpn.slice/"
+        normal = "app-com.google.Chrome-111.scope"
+        strict = "app-org.example.Browser-222.scope"
+        groups = {
+            normal: (session + "novpn-systemdns.slice/" + normal, 9),
+            strict: (session + "novpn-torrent.slice/" + strict, 10),
+        }
+        for i, (path, _) in enumerate(groups.values(), 1):
+            (self.tmp / path).mkdir(parents=True)
+            (self.tmp / path / "cgroup.procs").write_text(str(i))
+            (self.tmp / str(i)).mkdir()
+            (self.tmp / str(i) / "comm").write_text("browser")
+        with (
+            patch.object(traffic, "CGROUP", self.tmp),
+            patch.object(ui.game_state, "PROC", self.tmp),
+            patch.object(traffic, "scopes", return_value=groups),
+        ):
+            rows, _ = ui.session_rows(42, {"rows": []})
+        self.assertEqual(rows[normal]["mode"], "direct")
+        self.assertTrue(rows[normal]["systemDns"])
+        self.assertEqual(rows[strict]["mode"], "direct")
+        self.assertFalse(rows[strict]["systemDns"])
+        self.assertTrue(rows[strict]["torrent"])
+        self.assertFalse(rows[normal]["torrent"])
+        for name, (path, _) in groups.items():
+            self.assertEqual(ui.game_state.scope_key(path.removeprefix(base)), name)
+        self.assertTrue(rows[strict]["title"].startswith("Торренты"))
+
+    def browser(self, **overrides):
+        return {
+            "pid": 42,
+            "start": "123",
+            "scope": self.scope,
+            "file": "file1",
+            "name": "browser",
+            "chrome": "150.0.7871.250",
+            "electron": "43.8.7",
+            "escaped": 0,
+            "strict": False,
+            **overrides,
+        }
+
+    def test_browser_process_warning_is_confirmed_and_deduplicated(self):
+        alerts = ui.BrowserAlerts()
+        alerts.update([self.browser(escaped=42)], 1)
+        alerts.update([self.browser(escaped=42)], 1.1)
+        self.assertFalse(list(alerts.messages()))
+        alerts.update([self.browser()], 2)
+        self.assertFalse(list(alerts.messages()))
+        record = self.browser(escaped=71, chrome="", electron="")
+        alerts.update([record], 3)
+        self.assertFalse(list(alerts.messages()))
+        alerts.update([record], 4)
+        (first,) = alerts.messages()
+        self.assertIn("Сетевой процесс (PID 71)", first)
+        self.assertIn("Electron 43.8.7", first)
+        self.assertIn("Chromium 150.0.7871.250", first)
+        alerts.update([record], 5)
+        self.assertFalse(list(alerts.messages()))
+        alerts.update([self.browser()], 6)
+        self.assertFalse(next(iter(alerts.rows.values()))["warning"])
+        later = self.browser(file="file2", chrome="", electron="", start="124", strict=True)
+        alerts.update([later], 7)
+        self.assertFalse(list(alerts.messages()))
+        later["escaped"] = 42
+        alerts.update([later], 8)
+        alerts.update([later], 9)
+        (second,) = alerts.messages()
+        self.assertIn("Основной процесс", second)
+        self.assertIn("Версия движка неизвестна", second)
+        self.assertIn("Отдельный DNS", second)
+        alerts.update([], 10)
+        self.assertFalse(alerts.rows or alerts.notified or alerts.pending)
+
+    def test_tunnel_warning_requires_real_final_egress_for_this_scope(self):
+        alerts = ui.BrowserAlerts()
+        alerts.update([self.browser()], 0)
+        dev = self.tmp / "unusual"
+        dev.mkdir()
+        sample = dict(iface="lan", devices=["tun0", "unusual"], generation="one")
+
+        def traffic_sample(stamp, virtual, tunnel):
+            values = dict(rx=0, tx=stamp * 1024, wan=stamp * 256, dev0_=virtual, dev1_=tunnel)
+            return self.meter.update(dict(sample, time=stamp, values={self.scope: values}))
+
+        with patch.object(ui, "NET_DEVICES", self.tmp):
+            self.assertFalse(alerts.traffic(traffic_sample(1, 200, 200)))
+            self.assertFalse(alerts.traffic(traffic_sample(2, 400, 400)))
+            (dev / "tun_flags").write_text("0x1001")
+            self.assertFalse(alerts.traffic(traffic_sample(3, 500, 400)))
+            result = traffic_sample(4, 600, 800)
+            self.assertFalse(alerts.traffic({**result, "finalDevices": False}))
+            (item,) = result["items"]
+            for change in ({"scope": "other"}, {"mode": "vpn"}, {"measured": False}):
+                self.assertFalse(alerts.traffic({**result, "items": [{**item, **change}]}))
+            self.assertTrue(alerts.traffic(result))
+            (warning,) = alerts.messages()
+            self.assertIn("туннель unusual", warning)
+            self.assertIn("выбран lan", warning)
+            self.assertFalse(alerts.traffic(traffic_sample(5, 800, 900)))
+            self.assertFalse(list(alerts.messages()))
+            sample["generation"] = "reset"
+            self.assertFalse(alerts.traffic(traffic_sample(6, 880, 1200)))
 
     def test_socket_inode_not_counted_twice(self):
         lines = "pid=500,pid=501 ino:50 bytes_sent:33 bytes_received:100\npid=500 ino:50 bytes_sent:33 bytes_received:100\npid=666 ino:51 bytes_received:9999"

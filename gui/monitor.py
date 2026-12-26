@@ -17,6 +17,110 @@ import traffic
 from rules import read
 
 HISTORY = 60
+NET_DEVICES = Path("/sys/class/net")
+
+
+def tunnel_device(sample, current, previous):
+    """Only final TX counters and kernel tunnel evidence, never a guessed name or IP."""
+    for index, name in enumerate(sample.get("devices", [])[:8]):
+        key = f"dev{index}_"
+        if (
+            name == sample.get("iface")
+            or not traffic.IFACE.fullmatch(name)
+            or key not in previous
+            or current.get(key, 0) <= previous[key]
+        ):
+            continue
+        device = NET_DEVICES / name
+        if (device / "tun_flags").is_file() or "DEVTYPE=wireguard" in read(device / "uevent").splitlines():
+            return name
+    return ""
+
+
+def browser_sample(core, known):
+    """Called on a worker. Pass file identities only, never application arguments."""
+    try:
+        raw = sp.check_output([core, "browsers", *known], stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        return {"rows": json.loads(raw)}
+    except (OSError, sp.SubprocessError, ValueError):
+        return {"unavailable": True}
+
+
+class BrowserAlerts:
+    """Keep process membership separate from measured egress and engine metadata."""
+
+    def __init__(self):
+        self.versions = {}
+        self.rows = {}
+        self.pending = {}
+        self.notified = set()
+
+    def update(self, records, now):
+        rows, pending, versions = {}, {}, {}
+        for record in records:
+            row = record.copy()
+            key = row.pop("file")
+            if key:
+                cached = self.versions.get(key, (row["chrome"], row["electron"]))
+                versions[key] = (row["chrome"], row["electron"]) = cached
+            engine = []
+            if row["electron"]:
+                engine.append("Electron " + row["electron"])
+            if row["chrome"]:
+                engine.append("Chromium " + row["chrome"])
+            row["engine"] = "  ·  ".join(engine) or "Версия движка неизвестна"
+            ident = (row["pid"], row["start"], row["scope"])
+            previous = self.rows.get(ident, {})
+            row["tunnel"] = previous.get("tunnel", "")
+            row["warning"] = ""
+            if row["escaped"]:
+                since = self.pending.get((ident, row["escaped"]), now)
+                pending[ident, row["escaped"]] = since
+                if now - since >= 0.6:
+                    role = "Основной процесс" if row["escaped"] == row["pid"] else "Сетевой процесс"
+                    row["warning"] = (
+                        f"{role} (PID {row['escaped']}) вне группы NoVPN. "
+                        + (
+                            "Отдельный DNS и привязка к адаптеру не гарантированы."
+                            if row["strict"]
+                            else "Новые соединения могут идти через VPN."
+                        )
+                        + " Полностью закройте приложение, включая трей, и запустите через NoVPN."
+                    )
+            rows[ident] = row
+        self.rows, self.pending = rows, pending
+        self.notified.intersection_update(rows)
+        self.versions.update(versions)
+        if len(self.versions) > 64:
+            self.versions = versions
+
+    def traffic(self, sample):
+        if not sample.get("finalDevices"):
+            return False
+        outputs = {
+            item["scope"]: item
+            for item in sample["items"]
+            if item.get("tunnel") and item["mode"] == "direct" and item.get("measured")
+        }
+        changed = False
+        for row in self.rows.values():
+            output = outputs.get(row["scope"])
+            if output:
+                text = (
+                    f"Часть трафика группы прошла через туннель {output['tunnel']}. "
+                    f"Для прямого доступа выбран {output['uplink']}."
+                )
+                if text != row["tunnel"]:
+                    row["tunnel"] = text
+                    changed = True
+        return changed
+
+    def messages(self):
+        for ident, row in self.rows.items():
+            warning = row["warning"] or row["tunnel"]
+            if warning and ident not in self.notified:
+                self.notified.add(ident)
+                yield f"{row['name']} · {row['engine']}. {warning}"
 
 
 def session_rows(uid, snapshot=None):
@@ -41,7 +145,7 @@ def session_rows(uid, snapshot=None):
             continue
         game = re.fullmatch(r"app-steam-app(\d+)-\d+\.scope", scope)
         appid = game[1] if game else ""
-        mode = state.get(scope, "?") if game else ("direct" if scope.startswith("novpn-") else "vpn")
+        mode = state.get(scope, "?") if game else ("direct" if "/novpn.slice/" in rel else "vpn")
         live = by_key.get(scope)
         if live and live["ino"] == inode:
             mode = live["mode"]
@@ -49,10 +153,12 @@ def session_rows(uid, snapshot=None):
         elif scope.startswith("steam/"):
             mode = "?"
         processes = ", ".join(n + (" ×" + str(c) if c > 1 else "") for n, c in names.most_common(6))
+        torrent = scope.startswith("novpn-torrent-") or f"/{traffic.STRICT}/" in rel
         rows[scope] = dict(
             scope=scope,
+            torrent=torrent,
             inode=str(inode),
-            title=("Торренты · " if scope.startswith("novpn-torrent-") else "")
+            title=("Торренты · " if torrent else "")
             + next((n for n in names if n not in ("bwrap", "systemd-run", "python3")), next(iter(names))),
             detail=processes,
             mode=mode,
@@ -212,6 +318,8 @@ class LiveMeter:
                     rx=speed(rx) if valid else "—",
                     tx=speed(tx) if valid else "—",
                     path=path,
+                    tunnel=tunnel_device(sample, current, previous) if path and full else "",
+                    uplink=sample.get("iface", ""),
                     observed=last if age <= 30 else "",
                     age=age if last and age <= 30 else -1,
                     measured=valid,

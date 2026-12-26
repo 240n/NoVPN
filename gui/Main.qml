@@ -79,6 +79,12 @@ ApplicationWindow {
     readonly property bool foreground: visible && visibility!==Window.Minimized
     readonly property bool collectTraffic: foreground && page===2
     property bool launchView: false
+    property bool browserView: false
+    property var browserRows: []
+    property bool browserUnavailable: false
+    readonly property int browserIssues: browserRows.filter(row=>row.warning || row.tunnel).length
+    readonly property var browserProblem: browserRows.find(row=>row.warning || row.tunnel)
+    readonly property bool showProblem: !!browserProblem && !browserView && !note && !pending && !busy && prefs.browserAlerts!==false
     property var launches: []
     property string launchStamp: ""
     readonly property bool observing: meter.observer==="events" || meter.observer==="poll"
@@ -173,7 +179,7 @@ ApplicationWindow {
     property var modified: apps.concat(games).filter(a => changes[a.key] !== undefined)
     property var graph: meter.items.find(item => item.scope === scope) || meter
     onPageChanged: {
-        if (page!==2) launchView=false
+        if (page!==2) { launchView=false; browserView=false }
         search.text = ""; onlyRules = false
         if (page === 3) { send("refresh"); send("advanced") }
         if (page === 4 && !dirty) send("refresh")
@@ -216,13 +222,17 @@ ApplicationWindow {
         }
         function onDelivered(kind,data) {
             switch(kind) {
+                case "installation":
+                    core = data.core; installed = data.installed; localInstaller = data.localInstaller
+                    if (!localInstaller && localSetup.visible) localSetup.close()
+                    break
                 case "list":
-                    apps = data.apps; games = data.games; installed = data.installed
+                    apps = data.apps; games = data.games
                     categories = data.categories || []
                     strictProblem = data.strictProblem || ""
                     if (!categories.some(group=>group.key===category)) category=""
                     support = data.steam; advanced = data.advanced; prefs = data.prefs
-                    version = data.version; core = data.core; gh = data.gh; localInstaller = data.localInstaller
+                    version = data.version; gh = data.gh
                     break
                 case "network": net = data; break
                 case "settings": config = data; if (!dirty) setDraft(data,false); break
@@ -239,8 +249,10 @@ ApplicationWindow {
                     break
                 }
                 case "prefs": prefs=data.prefs; break
+                case "browsers": browserRows=data.rows; browserUnavailable=!!data.unavailable; break
                 case "release":
-                    if (release.accountId!==data.accountId || release.tag!==data.tag || !!data.error) savedZip=({})
+                    if (release.accountId!==data.accountId || release.tag!==data.tag || !data.newer) savedZip=({})
+                    if (!data.newer && install.visible) install.close()
                     release=data
                     break
                 case "download":
@@ -523,7 +535,7 @@ ApplicationWindow {
                             objectName: "nav-"+nav.index; symbol: symbols[nav.index]; text: nav.modelData; selected: page===nav.index
                             flatStyle: true; onClicked: page = nav.index
                             Rectangle {
-                                visible: (nav.index===4 && dirty) || (nav.index===7 && (!!release.newer || localInstaller))
+                                visible: (nav.index===4 && dirty) || (nav.index===7 && (!!release.newer || localInstaller)) || (nav.index===2 && browserIssues>0)
                                 width: 7; height: 7; radius: 4; color: win.blue
                                 anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
                             }
@@ -549,7 +561,7 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
             RowLayout {
                 Layout.fillWidth: true; Layout.margins: 26; Layout.bottomMargin: 7
-                Txt { text: page===2 && launchView ? "Запуски Steam" : names[page]; font.pixelSize: 26; font.weight: Font.Bold; Layout.fillWidth: true }
+                Txt { text: browserView ? "Electron и Chromium" : page===2 && launchView ? "Запуски Steam" : names[page]; font.pixelSize: 26; font.weight: Font.Bold; Layout.fillWidth: true }
                 Btn {
                     objectName: "torrentCheck"
                     visible: page===0 && torrents && strictReady
@@ -567,13 +579,20 @@ ApplicationWindow {
                     enabled: !busy && !pending && !tasks.advanced; onClicked: refresh()
                 }
                 Btn {
+                    objectName: "browserReport"
+                    visible: page===2 && !launchView
+                    text: browserView ? "Графики трафика" : "Electron и Chromium"+(browserIssues ? " · "+browserIssues : "")
+                    fg: browserIssues && !browserView ? win.warning : win.ink
+                    onClicked: { browserView=!browserView; if (browserView) send("browsers") }
+                }
+                Btn {
                     objectName: "steamLaunches"
-                    visible: page===1 || page===2
+                    visible: page===1 || (page===2 && !browserView)
                     text: page===2 && launchView ? "Графики трафика" : "Запуски Steam"
                     symbol: page===2 && launchView ? symbols[2] : symbols[1]
                     onClicked: { page=2; launchView=!launchView }
                 }
-                Btn { visible: page===2 && scope!=="" && !launchView; text: "Все процессы"; onClicked: scope="" }
+                Btn { visible: page===2 && scope!=="" && !launchView && !browserView; text: "Все процессы"; onClicked: scope="" }
             }
             Body {
                 Layout.leftMargin: 27; Layout.rightMargin: 26; Layout.bottomMargin: 18
@@ -582,6 +601,7 @@ ApplicationWindow {
                 text: !installed ? "Установите NoVPN для управления правилами. Доступен только просмотр." :
                       page===1 && !support ? "Для игр нужен обработчик Steam из комплекта NoVPN." :
                       page===1 && !steamDirect ? "Для индивидуальных правил запустите клиент Steam через NoVPN." :
+                      browserView ? "Группа задаёт правило для новых соединений. Выходной интерфейс виден только при передаче данных." :
                       page===2 && launchView ? "Как NoVPN распознал игру, выбрал правило и проверил исходящий трафик." : hints[page]
             }
 
@@ -723,7 +743,7 @@ ApplicationWindow {
 
             // Traffic is collected only while the activity page is visible.
             ColumnLayout {
-                visible: page===2 && !launchView; Layout.fillWidth: true; Layout.fillHeight: true
+                visible: page===2 && !launchView && !browserView; Layout.fillWidth: true; Layout.fillHeight: true
                 Layout.leftMargin: 27; Layout.rightMargin: 27; spacing: 13
                 Box {
                     RowLayout {
@@ -809,16 +829,73 @@ ApplicationWindow {
                             ColumnLayout {
                                 Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 2
                                 Txt { text: modelData.title; font.weight: Font.DemiBold; Layout.fillWidth: true }
-                                Txt { text: modelData.scope.startsWith("novpn-torrent-") ? "Отдельный DNS  ·  1.1.1.1 и 1.0.0.1" : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : ""); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
+                                Txt { text: modelData.torrent ? "Отдельный DNS  ·  1.1.1.1 и 1.0.0.1" : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : ""); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
                             }
                             ColumnLayout {
                                 Layout.preferredWidth: 137; spacing: 2
-                                Txt { text: modelData.scope.startsWith("novpn-torrent-") ? "Только напрямую" : modelData.mode==="direct" ? "Напрямую" : modelData.mode==="vpn" ? "Система" : "Неизвестно"
+                                Txt { text: modelData.torrent ? "Только напрямую" : modelData.mode==="direct" ? "Напрямую" : modelData.mode==="vpn" ? "Система" : "Неизвестно"
                                     color: modelData.mode==="direct" ? win.mint : win.sub }
                                 Txt { text: modelData.path || "Нет измерения"; font.pixelSize: 12; color: win.sub }
                             }
                             Txt { text: "↓  "+modelData.rx; color: win.blue; Layout.preferredWidth: 110 }
                             Txt { text: "↑  "+modelData.tx; color: win.mint; Layout.preferredWidth: 110 }
+                        }
+                    }
+                }
+            }
+
+            PageScroll {
+                visible: page===2 && browserView
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    Body {
+                        text: "Проверка выполняется локально. Версия движка сама по себе не определяет маршрут."
+                    }
+                    Btn {
+                        objectName: "recheckBrowsers"
+                        text: tasks.browsers ? "Проверка…" : "Проверить"
+                        enabled: !tasks.browsers
+                        onClicked: send("browsers")
+                    }
+                }
+                Alert {
+                    visible: browserUnavailable || (!browserRows.length && !tasks.browsers)
+                    caution: browserUnavailable
+                    message: browserUnavailable ? "Проверка недоступна. Проверьте версию служб и права на папку сеанса." :
+                        "Нет отслеживаемых запусков. Полностью закройте приложение, включая трей, и откройте его через ярлык NoVPN."
+                }
+                Repeater {
+                    model: browserView ? browserRows : []
+                    delegate: Box {
+                        id: browserCard
+                        required property var modelData
+                        readonly property var reading: meter.items.find(item=>item.scope===modelData.scope)
+                        objectName: "browser-"+modelData.pid
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 12
+                            Heading { text: browserCard.modelData.name+"   ·   PID "+browserCard.modelData.pid }
+                            Btn {
+                                visible: !!browserCard.reading; text: "График"; flatStyle: true
+                                onClicked: { scope=browserCard.modelData.scope; browserView=false }
+                            }
+                        }
+                        Body { text: browserCard.modelData.engine; color: win.ink }
+                        Body {
+                            text: "Правило «"+(browserCard.modelData.strict ? "Только напрямую" : "Напрямую")+"»   ·   " +
+                                  (browserCard.modelData.warning ? "Обнаружен выход из группы" :
+                                   browserCard.modelData.escaped ? "Повторная проверка…" : "Основной процесс в группе NoVPN")
+                            color: browserCard.modelData.escaped ? win.warning : win.sub
+                        }
+                        Body {
+                            text: browserCard.reading && browserCard.reading.observed ?
+                                "Последний выход группы через "+browserCard.reading.observed+"   ·   "+browserCard.reading.age+" с назад" :
+                                "Выходной интерфейс пока не измерен"
+                        }
+                        Alert {
+                            visible: !!browserCard.modelData.warning || !!browserCard.modelData.tunnel
+                            objectName: "browserWarning-"+browserCard.modelData.pid
+                            caution: true
+                            message: [browserCard.modelData.warning,browserCard.modelData.tunnel].filter(Boolean).join(" ")
                         }
                     }
                 }
@@ -1147,7 +1224,7 @@ ApplicationWindow {
                         }
                         Btn {
                             objectName: "checkRelease"; text: checking ? "Проверка…" : "Проверить"
-                            primary: !release.archive; enabled: gh && !githubBusy
+                            primary: !release.newer || !release.archive; enabled: gh && !githubBusy
                             onClicked: send("release")
                         }
                     }
@@ -1192,9 +1269,13 @@ ApplicationWindow {
                 Box {
                     visible: !!release.tag && !login.active
                     Heading {
-                        text: release.newer ? "Доступна версия "+release.tag : "Последняя стабильная версия   "+(release.tag || "")
+                        objectName: "releaseStatus"
+                        text: release.newer ? "Доступна версия "+release.tag :
+                              release.tag && core===release.tag ? "Установлена последняя версия "+release.tag :
+                              "Обновлений нет"
                     }
                     Body {
+                        visible: !!release.newer
                         text: tasks.download ? "Проверяю доступ и загружаю ZIP…" :
                               tasks.install ? "Проверяю установщик. Дождитесь системного окна." :
                               savedZip.path ? "Контрольная сумма SHA-256 совпала. Установка не запускалась." :
@@ -1202,8 +1283,9 @@ ApplicationWindow {
                               "Архив сохранится в папке загрузок. NoVPN сверит SHA-256 и не запустит установку."
                     }
                     RowLayout {
+                        visible: !!release.newer
                         Btn {
-                            objectName: "downloadZip"; visible: !!release.archive
+                            objectName: "downloadZip"; visible: !!release.newer && !!release.archive
                             text: tasks.download ? "Загрузка…" : savedZip.path ? "Скачать ещё раз" : "Скачать ZIP"
                             primary: !savedZip.path
                             enabled: !githubBusy
@@ -1224,7 +1306,7 @@ ApplicationWindow {
                         }
                     }
                     Body {
-                        objectName: "savedArchive"; visible: !!savedZip.path && !tasks.download; color: win.mint
+                        objectName: "savedArchive"; visible: !!release.newer && !!savedZip.path && !tasks.download; color: win.mint
                         text: savedZip.path || ""
                     }
                     Body {
@@ -1252,6 +1334,14 @@ ApplicationWindow {
                         Switch { checked: prefs.notifications!==false; Accessible.name: "Уведомлять о режиме игры"
                             onClicked: send("preference",{key:"notifications",value:checked}) }
                     }
+                    Divider {}
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Body { text: "Предупреждать, если Electron или Chromium вышел из группы NoVPN или трафик замечен в туннеле" }
+                        Switch { objectName: "browserAlerts"; checked: prefs.browserAlerts!==false
+                            Accessible.name: "Уведомлять об отклонениях от прямого маршрута"
+                            onClicked: send("preference",{key:"browserAlerts",value:checked}) }
+                    }
                 }
             }
 
@@ -1261,14 +1351,16 @@ ApplicationWindow {
                 Body {
                     text: busy ? (tasks.install ? "Дождитесь завершения обновления…" : "Сохраняю изменения…") : note ||
                           (pending ? "Несохранённых изменений: "+count+(restoring ? "   ·   Копия" : "") :
+                          showProblem ? browserProblem.name+" · "+(browserProblem.warning || browserProblem.tunnel) :
                           page===0 ? "Показано "+rows.length+" из "+(category ? members.length : apps.length)+"   ·   Напрямую "+(category ? members : apps).filter(a=>a.mode>0).length :
                           page===1 ? "В библиотеке Steam: "+games.length :
                           page===2 ? "Групп процессов: "+meter.items.length :
                           page===4 && dirty ? "Настройки сети ещё не применены." :
                           !advanced ? "Для всех функций обновите системные службы через NoVPN-Linux.sh." :
                           "Закрытие окна не останавливает службы NoVPN.")
-                    color: note && error ? win.warning : win.sub; font.pixelSize: 13; maximumLineCount: 4
+                    color: (note && error) || showProblem ? win.warning : win.sub; font.pixelSize: 13; maximumLineCount: 4
                 }
+                Btn { visible: showProblem; text: "Подробнее"; onClicked: { page=2; launchView=false; browserView=true; send("browsers") } }
                 Btn { visible: !!note && !busy; symbol: cross; flatStyle: true; Accessible.name: "Закрыть сообщение"; onClicked: note="" }
                 Btn { visible: localInstaller && page===0 && !pending && !note && !dirty; text: installed ? "Обновить службы" : "Установить службы"
                     enabled: !githubBusy; onClicked: localSetup.open() }

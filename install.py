@@ -357,7 +357,7 @@ def apply(files, user):
         raise
 
 
-def confirm_state(expected, check):
+def confirm_state(expected, check, repair=False):
     state = output("bash", str(SRC / "install.sh"), "--state")
     labels = {
         "installed": "Обнаружена установленная версия NoVPN.",
@@ -367,25 +367,35 @@ def confirm_state(expected, check):
     if state not in labels or (expected is not None and state != expected):
         raise ValueError("Состояние NoVPN изменилось. Запустите установщик заново.")
     print(labels[state], flush=True)
+    same = state == "installed" and updates.installed() == (SRC / "VERSION").read_text().strip()
+    if same and not (check or repair):
+        print("Эта версия NoVPN уже установлена. Обновление не требуется.")
+        return False
     if check or expected is not None or state == "fresh":
-        return
+        return True
     question = "Обновить NoVPN?" if state == "installed" else "Установить NoVPN с этими настройками?"
+    if same:
+        question = "Переустановить текущую версию NoVPN?"
     try:
         reply = input(question + " [y/N] ")
     except EOFError:
         reply = ""
     if reply.strip().lower() not in ("y", "yes", "д", "да"):
         raise SystemExit("Отменено. Система не изменена.")
+    return True
 
 
 def main():
     parser = argparse.ArgumentParser(description="Установка или обновление NoVPN")
     parser.add_argument("--check", action="store_true", help="проверить без записи файлов")
+    parser.add_argument("--reinstall", action="store_true", help="восстановить файлы той же версии")
     parser.add_argument("--iface", metavar="NAME", help="явно выбрать физический интерфейс")
     parser.add_argument(
         "--confirmed-state", choices=("fresh", "config", "installed"), help=argparse.SUPPRESS
     )
     args = parser.parse_args()
+    if args.check and args.reinstall:
+        parser.error("Нельзя одновременно проверять и переустанавливать NoVPN.")
     if not args.check and os.geteuid() != 0:
         parser.error("Используйте sudo bash install.sh или bash install.sh --check")
     if args.check:
@@ -396,7 +406,8 @@ def main():
 
 
 def run_install(args):
-    confirm_state(args.confirmed_state, args.check)
+    if not confirm_state(args.confirmed_state, args.check, args.reinstall or bool(args.iface)):
+        return
     for tool in ("ip", "nft", "systemctl", "systemd-run", "ss", "dnsmasq", "runuser", "install", "getent"):
         if not shutil.which(tool):
             raise ValueError("Не найдена команда " + tool)

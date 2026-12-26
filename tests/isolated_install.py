@@ -74,7 +74,7 @@ cp /etc/novpn.conf /tmp/original
 python3 -I -c "print('\n#'+'x'*262144)" >>/etc/novpn.conf
 sha256sum /etc/novpn.conf /usr/local/lib/novpn/novpn-core > /tmp/confirm
 touch /run/read-only
-if bash /installer --confirmed-state installed >/tmp/preflight 2>&1; then exit 1; fi
+if bash /installer --reinstall --confirmed-state installed >/tmp/preflight 2>&1; then exit 1; fi
 grep -q -- '--check-config' /tmp/preflight
 test ! -e /run/unexpected-change
 test -e /run/novpn-network.service
@@ -126,7 +126,13 @@ grep -q 'Exec=/usr/local/bin/novpn --dns=system /usr/bin/true' /home/demo/.local
 echo 'NOVPN_STEAM_FIRST_SOCKET=0' >>/etc/novpn.conf
 sed -i 's/^NOVPN_STEAM_VIA_VPN=.*/NOVPN_STEAM_VIA_VPN="42"/' /etc/novpn.conf
 if bash /installer --confirmed-state fresh ; then exit 1; fi
-if bash /installer </dev/null ; then exit 1; fi
+touch /run/read-only
+bash /installer --with-desktop </dev/null >/tmp/same 2>&1
+grep -q 'Обновление не требуется' /tmp/same
+test ! -e /run/unexpected-change
+mv /run/read-only /tmp/checked-version
+if bash /installer --reinstall </dev/null ; then exit 1; fi
+echo 'PASS same installer exits before approval and service changes, explicit repair can be cancelled'
 [ "$(ls /var/backups/novpn | wc -l)" = 1 ]
 echo 'server=/lab.invalid/127.0.0.53' >> /etc/novpn-dns.conf
 echo 'custom bridge' >/home/demo/.local/bin/novpn-steam-shell
@@ -223,8 +229,8 @@ test ! -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/expected
-grep -Fqx 'v2.2.2' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.2'
+grep -Fqx 'v2.2.3' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.3'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
@@ -280,18 +286,18 @@ test ! -e /run/novpn-maintain.timer
 test ! -e /run/novpn-maintain.timer.enabled
 test -e /run/novpn-network.service
 test -e /run/novpn-network.service.enabled
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.2.2'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.2.3'
 head -1 /usr/local/bin/viavpn | grep -Fx '#!/usr/local/lib/novpn/novpn-first --via'
 /usr/local/bin/viavpn --help 2>&1 | grep -F 'usage: viavpn'
-grep -Fqx 'v2.2.2' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.2'
+grep -Fqx 'v2.2.3' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.3'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
     test ! -e "/usr/local/lib/novpn/$name"
 done
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.2 ('
-/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.2.2'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.3 ('
+/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.2.3'
 test -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 echo "PASS v2.1.0-rc.2 rollback and patch upgrade, preserved torrent shortcut, Steam preference and DNS"
@@ -335,7 +341,7 @@ if [[ $1 == v1.0.0 ]]; then
 else
     sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
 fi
-if [[ $1 == v2.2.1 && -f /support/gh ]]; then
+if [[ ($1 == v2.2.1 || $1 == v2.2.2) && -f /support/gh ]]; then
     sha256sum /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} >>/tmp/old
 fi
 touch /run/fail
@@ -343,7 +349,7 @@ if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; f
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/settings
 sha256sum -c /tmp/old
-if [[ $1 != v2.2.1 || ! -f /support/gh ]]; then
+if [[ ($1 != v2.2.1 && $1 != v2.2.2) || ! -f /support/gh ]]; then
     test ! -e /usr/local/lib/novpn/gh
 fi
 test -e /run/novpn-dns.service
@@ -355,17 +361,17 @@ fi
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/settings
 cmp /tmp/migrated.conf /etc/novpn.conf
-grep -Fxq v2.2.2 /usr/local/lib/novpn/VERSION
-/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.2.2'
-/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.2.2'
-/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.2.2'
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.2.2'
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.2 ('
+grep -Fxq v2.2.3 /usr/local/lib/novpn/VERSION
+/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.2.3'
+/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.2.3'
+/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.2.3'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.2.3'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.3 ('
 test ! -e /usr/local/lib/novpn/novpn-bpf
 test -e /run/novpn-network.service
 test -e /run/novpn-dns.service
 test -e /run/novpn-steam@1000.service
-echo "PASS $1 -> v2.2.2 migration, rollback, retained Steam shortcut, game rule and DNS"
+echo "PASS $1 -> v2.2.3 migration, rollback, retained Steam shortcut, game rule and DNS"
 """
 )
 
@@ -380,6 +386,7 @@ def main():
     parser.add_argument("--candidate", type=Path, help="v2.2.0-rc.1 release installer")
     parser.add_argument("--stable-220", type=Path, help="v2.2.0 release installer")
     parser.add_argument("--stable-221", type=Path, help="v2.2.1 release installer")
+    parser.add_argument("--stable-222", type=Path, help="v2.2.2 release installer")
     opts = parser.parse_args()
     if os.getuid() == 0 or len(opts.legacy) > 7:
         parser.error("Use an ordinary user and up to seven legacy installers")
@@ -455,6 +462,7 @@ def main():
             (opts.candidate, "v2.2.0-rc.1"),
             (opts.stable_220, "v2.2.0"),
             (opts.stable_221, "v2.2.1"),
+            (opts.stable_222, "v2.2.2"),
         ):
             if path:
                 previous = path.resolve(strict=True)

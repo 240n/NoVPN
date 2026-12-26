@@ -40,7 +40,7 @@ import game_state
 import network as routing
 import updates
 from library import Library, difference, load_backup, network_values, pack
-from monitor import LiveMeter
+from monitor import BrowserAlerts, LiveMeter, browser_sample
 from rules import (
     CATEGORIES,
     NOVPN,
@@ -328,6 +328,10 @@ class Manager(QObject):
         self.login = None
         self.release = None
         self.notified = ""
+        self.installation = QFileSystemWatcher(self)
+        self.installation.fileChanged.connect(self.sync_installation)
+        self.installation.directoryChanged.connect(self.sync_installation)
+        self.core_stamp = None
         self.periodic = QTimer(self)
         self.periodic.setInterval(6 * 3600 * 1000)
         self.periodic.timeout.connect(self.check_periodic)
@@ -343,8 +347,21 @@ class Manager(QObject):
         self.watcher.setInterval(30000)
         self.watcher.timeout.connect(self.watch_games)
         self.watcher.start()
+        self.browsers = BrowserAlerts()
+        self.browser_dir = (
+            Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation))
+            / "novpn-browsers"
+        )
+        self.browser_events = QFileSystemWatcher(self)
+        self.browser_events.directoryChanged.connect(self.browser_changed)
+        self.browser_settle = QTimer(self)
+        self.browser_settle.setSingleShot(True)
+        self.browser_settle.timeout.connect(self.check_browsers)
+        self.browser_repeat = False
+        self.watcher.timeout.connect(self.check_browsers)
         QTimer.singleShot(5000, self.check_periodic)
         QTimer.singleShot(1500, self.watch_games)
+        QTimer.singleShot(0, self.check_browsers)
 
     def emit(self, kind, **values):
         self.delivered.emit(kind, values)
@@ -352,7 +369,42 @@ class Manager(QObject):
     def message(self, text, error=False):
         self.emit("message", message=text, error=error)
 
+    def sync_installation(self, *_, force=False):
+        # A ZIP installation replaces VERSION atomically. Watch the directory
+        # as well as the file, and re-arm the file watch after a rename.
+        path = updates.INSTALLED
+        parent = path.parent if path.parent.is_dir() else path.parent.parent
+        if parent.is_dir() and str(parent) not in self.installation.directories():
+            self.installation.addPath(str(parent))
+        if path.is_file() and str(path) not in self.installation.files():
+            self.installation.addPath(str(path))
+        stamp = (updates.installed(), path.exists() or path.is_symlink())
+        if stamp == self.core_stamp and not force:
+            return
+        self.core_stamp = stamp
+        self.emit(
+            "installation",
+            core=stamp[0],
+            installed=os.access(NOVPN, os.X_OK),
+            localInstaller=local_available(),
+        )
+        if self.release:
+            try:
+                updated = updates.for_installation(VERSION, self.release)
+            except ValueError as exc:
+                self.release = None
+                self.emit("release", error=str(exc))
+                return
+            # Never revive an old offer after a rollback without a fresh access check.
+            if updated["newer"] and not self.release["newer"]:
+                self.release = None
+                self.emit("release")
+                return
+            self.release = updated
+            self.emit("release", **updated)
+
     def scan(self):
+        self.sync_installation(force=True)
         apps, games = [], []
         cfg = config()
         exceptions = cfg.get("STEAM_VIA_VPN", "").split()
@@ -378,12 +430,9 @@ class Manager(QObject):
             strictProblem=strict_support(),
             apps=apps,
             games=games,
-            installed=os.access(NOVPN, os.X_OK),
             steam=os.access(STEAM, os.X_OK),
             advanced=available_network(),
             version=VERSION,
-            core=updates.installed(),
-            localInstaller=local_available(),
             gh=bool(updates.github_path()),
             prefs=self.library.preferences(),
         )
@@ -416,10 +465,32 @@ class Manager(QObject):
     def finish(self, kind, result):
         self.jobs.discard(kind)
         self.job.emit(kind, False)
+        if kind == "browsers":
+            if result and "rows" in result:
+                self.browsers.update(result["rows"], time.monotonic())
+                self.show_browsers()
+                pending = any(row["escaped"] and not row["warning"] for row in self.browsers.rows.values())
+                if self.browser_repeat or pending:
+                    self.browser_repeat = False
+                    if not self.browser_settle.isActive():
+                        self.browser_settle.start(1500)
+            else:
+                self.emit("browsers", rows=[], unavailable=True)
+            return
         if kind == "meter" and not self.active:
             self.meter.close()
             return
         if result is None:
+            return
+        if kind in ("release", "periodic", "download", "install"):
+            self.sync_installation()
+        if kind in ("release", "periodic") and not result.get("error"):
+            try:
+                # The worker may have finished just before an external install.
+                result = updates.for_installation(VERSION, result)
+            except ValueError as exc:
+                result = {"error": str(exc)}
+        if kind == "download" and self.release and not self.release["newer"]:
             return
         if result.get("error"):
             if kind in ("apply", "configure", "install"):
@@ -461,6 +532,8 @@ class Manager(QObject):
             self.notified = result["tag"]
             self.notify.emit("Доступно обновление NoVPN " + self.notified)
         if kind == "meter":
+            if self.browsers.traffic(result):
+                self.show_browsers()
             for row in result.get("launches", []):
                 game = self.rules.entries.get(row["appid"], {})
                 row["title"] = game.get("title") or (
@@ -507,6 +580,45 @@ class Manager(QObject):
     def check_periodic(self):
         if self.library.preferences().get("updates", False) and not self.github_busy():
             self.work("periodic", lambda: updates.check(VERSION))
+
+    def browser_changed(self, *_):
+        # A burst of helpers at launch requires only two settling samples.
+        self.browser_repeat = True
+        if not self.browser_settle.isActive():
+            self.browser_settle.start(900)
+
+    def check_browsers(self):
+        if "browsers" in self.jobs:
+            self.browser_repeat = True
+            return
+        try:
+            if not self.browser_dir.is_absolute():
+                return
+            if not self.browser_dir.exists():
+                self.browser_dir.mkdir(mode=0o700, exist_ok=True)
+            details = self.browser_dir.lstat()
+            if self.browser_dir.is_symlink() or details.st_uid != os.getuid() or details.st_mode & 0o077:
+                self.emit("browsers", rows=[], unavailable=True)
+                return
+            if str(self.browser_dir) not in self.browser_events.directories():
+                self.browser_events.addPath(str(self.browser_dir))
+            if not any(self.browser_dir.iterdir()):
+                self.browser_repeat = False
+                self.browsers.update([], time.monotonic())
+                self.show_browsers()
+                return
+        except OSError:
+            self.emit("browsers", rows=[], unavailable=True)
+            return
+        known = tuple(self.browsers.versions)
+        self.work("browsers", lambda: browser_sample(CORE, known))
+
+    def show_browsers(self):
+        self.emit("browsers", rows=list(self.browsers.rows.values()), unavailable=False)
+        if self.browsers.rows and self.library.preferences().get("browserAlerts", True):
+            for msg in self.browsers.messages():
+                self.library.event(msg)
+                self.notify.emit(msg)
 
     def github_busy(self):
         return self.login is not None or not self.jobs.isdisjoint({"install", "release", "periodic", "download"})
@@ -653,8 +765,12 @@ class Manager(QObject):
         elif kind == "compare":
             self.work(kind, lambda: diag.compare(args["action"], args["target"]))
         elif kind == "meter":
+            if args["active"] and not self.active:
+                self.check_browsers()
             self.active = args["active"]
             self.work(kind, self.meter_job)
+        elif kind == "browsers":
+            self.check_browsers()
         elif kind == "journal":
             self.work(kind, lambda: dict(rows=diag.journal(), events=self.library.events()))
         elif kind == "release":
@@ -727,8 +843,11 @@ class Manager(QObject):
         elif kind in ("install", "download"):
             if self.github_busy():
                 return
+            self.sync_installation()
             release = self.release
             local = kind == "install" and args.get("local")
+            if not local and release and not release["newer"]:
+                return
             if not local and (not release or release["tag"] != args.get("tag")
                               or release["accountId"] != args.get("accountId")):
                 raise ValueError("Аккаунт или релиз изменился. Повторите проверку.")
@@ -760,7 +879,7 @@ class Manager(QObject):
 
     def shutdown(self):
         self.active = False
-        for timer in (self.periodic, self.settle, self.watcher):
+        for timer in (self.periodic, self.settle, self.watcher, self.browser_settle):
             timer.stop()
         proc = self.login
         if proc:

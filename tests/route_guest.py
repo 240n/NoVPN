@@ -373,11 +373,42 @@ if __name__ == "__main__":
     raw = ["two words", "", "$literal;*", "${HOME}", "--flag", os.fsdecode("кириллица".encode())]
     if sys.argv[1] == "raw-args":
         # Generate these after the outer test service has finished processing argv.
+        os.environ["NOVPN_ELECTRON_SCOPE"] = "1"
         os.execv(DIRECT, [DIRECT, *CHECK, "via-parent", *raw])
     elif sys.argv[1] == "via-parent":
+        assert os.environ["NOVPN_ELECTRON_HINT"] == "1"
+        assert os.environ["FLATPAK_SANDBOX_DIR"] == ""
         assert sys.argv[2:] == raw, repr(sys.argv[2:])
         with socket.socket() as parent:
             assert mark(parent) == 0x2024
+        rows = json.loads(sp.check_output([DIRECT, "--browsers"]))
+        assert any(r["pid"] == os.getpid() and not r["escaped"] for r in rows), rows
+        # Simulate Chromium moving only NetworkService to its own system scope.
+        # A renderer without this role must not raise the same warning.
+        for role in ("--type=renderer", "--utility-sub-type=network.mojom.NetworkService"):
+            sp.run(
+                [
+                    "systemd-run",
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--slice=app.slice",
+                    "--",
+                    PY,
+                    "-I",
+                    "-c",
+                    """import json, os, subprocess, sys
+rows = json.loads(subprocess.check_output(["/usr/local/bin/novpn", "--browsers"]))
+row = next(r for r in rows if r["pid"] == os.getppid())
+assert row["escaped"] == (os.getpid() if "NetworkService" in sys.argv[1] else 0), row
+""",
+                    role,
+                ],
+                check=True,
+                timeout=6,
+            )
+        print("PASS isolated NetworkService escape detected, renderer-only escape ignored")
         env = dict(
             os.environ,
             SteamAppId="777",
@@ -388,6 +419,12 @@ if __name__ == "__main__":
         )
         os.execve(VIA, [VIA, *CHECK, "via-cli", *raw], env)
     elif sys.argv[1] == "via-cli":
+        rows = json.loads(sp.check_output([DIRECT, "--browsers"]))
+        assert not any(r["pid"] == os.getpid() for r in rows), rows
+        assert not list(Path("/run/user/1000/novpn-browsers").glob(f"{os.getpid()}.*")), rows
+        print("PASS direct launch handed to ViaVPN with the same PID and no stale warning")
+        assert "NOVPN_ELECTRON_HINT" not in os.environ
+        assert "FLATPAK_SANDBOX_DIR" not in os.environ
         assert sys.argv[2:] == raw, repr(sys.argv[2:])
         assert os.environ["NOVPN_GAME_ID"] == "777"
         assert os.environ["NOVPN_GAME_MODE"] == "vpn"

@@ -15,9 +15,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
-const FOLDERS: [&str; 3] = [
+const FOLDERS: [&str; 4] = [
     "novpn.slice",
     "novpn.slice/novpn-systemdns.slice",
+    torrent::BROWSER_SLICE,
     "app.slice",
 ];
 const CGROUP: &str = "/sys/fs/cgroup";
@@ -160,9 +161,10 @@ fn canonical(folder: &str, name: &str) -> bool {
     };
     let short = |prefix| stem.strip_prefix(prefix).and_then(number).is_some();
     match folder {
+        torrent::BROWSER_SLICE => crate::chromium::unit_pid(name).is_some(),
         "app.slice" => short("viavpn-") || legacy_id(name).is_some(),
         "novpn.slice" | "novpn.slice/novpn-systemdns.slice" => {
-            short("novpn-") || torrent::scope(name)
+            short("novpn-") || torrent::scope(name) || crate::chromium::unit_pid(name).is_some()
         }
         _ => false,
     }
@@ -222,7 +224,7 @@ pub fn scopes(user: u32) -> Scopes {
     paths
 }
 
-fn clean(s: &str) -> Option<String> {
+pub(super) fn clean(s: &str) -> Option<String> {
     let s = s
         .trim()
         .chars()
@@ -354,11 +356,16 @@ pub fn list(user: u32) -> io::Result<()> {
             let Some(n) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !safe_path(n) || matches!(n, "novpn-anchor.service" | "novpn-systemdns.slice") {
+            if !safe_path(n)
+                || matches!(
+                    n,
+                    "novpn-anchor.service" | "novpn-systemdns.slice" | "novpn-torrent.slice"
+                )
+            {
                 continue;
             }
             let mode = if folder != "app.slice" {
-                if torrent::scope(n) {
+                if folder == torrent::BROWSER_SLICE || torrent::scope(n) {
                     "torrent"
                 } else {
                     "direct"
@@ -491,6 +498,20 @@ fn roles(s: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_counters_are_scoped_to_our_slices() {
+        let name = "app-org.chromium.Chromium-152.scope";
+        assert!(!canonical("app.slice", name));
+        assert!(!canonical(torrent::BROWSER_SLICE, "novpn-42.scope"));
+        for folder in [
+            "novpn.slice",
+            "novpn.slice/novpn-systemdns.slice",
+            torrent::BROWSER_SLICE,
+        ] {
+            assert_eq!(key(&format!("{folder}/{name}")), name);
+        }
+    }
+
     #[test]
     fn snapshot_validates_ancestry_and_inode() {
         let base = Path::new("/proc");

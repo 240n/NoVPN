@@ -918,7 +918,42 @@ def test_managers():
     proof = Path("/tmp/unauthorized-torrent-start")
     denied = sp.run([*launch, "/usr/bin/touch", str(proof)], capture_output=True, timeout=6)
     assert denied.returncode and not proof.exists(), denied
+    browser = user_command(
+        "/usr/bin/env", "NOVPN_CHROMIUM_APP_ID=org.example.Browser", "/usr/local/bin/novpn", "--torrent"
+    )
+    denied = sp.run([*browser, "/usr/bin/touch", str(proof)], capture_output=True, timeout=12, check=False)
+    assert denied.returncode and not proof.exists(), denied
     service("start", broker)
+    sp.run(
+        [
+            *browser,
+            PY,
+            "-I",
+            "-c",
+            """import os, socket, json, subprocess
+name = f"/novpn.slice/novpn-torrent.slice/app-org.example.Browser-{os.getpid()}.scope"
+assert open("/proc/self/cgroup").read().strip().endswith(name), name
+rows = json.loads(subprocess.check_output(["/usr/local/bin/novpn", "--browsers"]))
+assert any(r["pid"] == os.getpid() and r["strict"] and not r["escaped"] for r in rows), rows
+assert "NOVPN_CHROMIUM_APP_ID" not in os.environ
+assert os.environ["NOVPN_DNS"] == "torrent"
+assert "nameserver 1.1.1.1" in open("/etc/resolv.conf").read()
+assert socket.gethostbyname("seed.example.test") == "198.51.100.40"
+for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as s:
+        assert s.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == 0x2024
+        assert s.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 32).rstrip(bytes(1)) == b"labWan"
+        s.settimeout(4)
+        s.connect(("198.51.100.40",6000))
+        s.sendall(b"browser")
+        assert s.recv(64) == b"browser"
+""",
+        ],
+        check=True,
+        timeout=20,
+    )
+    wait(inactive)
+    print("PASS Chromium final PID, broker fails closed, bound TCP/UDP and private DNS", flush=True)
     # Verify a real client at the end of both scope and sandbox exec chains.
     # Do not let the outer, test-only systemd-run expand the client's argv.
     env_test = user_command(

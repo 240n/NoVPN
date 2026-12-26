@@ -62,6 +62,22 @@ class Networks(unittest.TestCase):
         with self.assertRaises(ValueError):
             inst.select_interface([gateway("lan")], [device("lan")], set())
 
+    def test_installed_version_is_not_offered_again(self):
+        version = (inst.SRC / "VERSION").read_text().strip()
+        with (
+            patch.object(inst, "output", return_value="installed"),
+            patch.object(inst.updates, "installed", return_value=version),
+            patch("builtins.input") as prompt,
+            patch("builtins.print"),
+        ):
+            self.assertFalse(inst.confirm_state(None, False))
+            self.assertFalse(inst.confirm_state("installed", False))
+            self.assertTrue(inst.confirm_state("installed", False, repair=True))
+            self.assertTrue(inst.confirm_state(None, True))
+            prompt.assert_not_called()
+            with self.assertRaises(ValueError):
+                inst.confirm_state("fresh", False)
+
     def test_update(self):
         old = 'NOVPN_IFACE=old\nNOVPN_STEAM_VIA_VPN="123"\nNOVPN_VIA_VPN=""\n'
         cfg = inst.config(old, "wifi")

@@ -8,6 +8,8 @@ RUNTIME = Path("/run/novpn")
 PROC = Path("/proc")
 MAX_BYTES = 2 * 1024 * 1024
 LEGACY = re.compile(r"app-steam-app([1-9][0-9]{0,9})-[1-9][0-9]{0,9}\.scope")
+BROWSER = re.compile(r"app-([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)-([1-9][0-9]{0,9})\.scope")
+STRICT = "novpn.slice/novpn-torrent.slice"
 NAME = re.compile(r"[A-Za-z0-9_.:@-]{1,255}")
 STEP = re.compile(r"([1-9][0-9]{0,9}):([0-9]{1,20}):(steam|launcher|runtime|proton|wine|process)")
 ROUTES = {"direct": "Напрямую", "vpn": "Как в системе", "?": "Не определён"}
@@ -83,8 +85,17 @@ def live_path(base, relative, inode):
         return False
 
 
+def browser_scope(folder, name):
+    if folder not in ("novpn.slice", "novpn.slice/novpn-systemdns.slice", STRICT):
+        return False
+    match = BROWSER.fullmatch(name)
+    return bool(match and len(match[1]) <= 160 and int(match[2]) <= 0xFFFFFFFF)
+
+
 def scope_key(path):
-    name = path.split("/")[-1]
+    folder, _, name = path.rpartition("/")
+    if browser_scope(folder, name):
+        return name
     if (
         path == f"app.slice/{name}"
         and (LEGACY.fullmatch(name) or re.fullmatch(r"viavpn-[0-9]+\.scope", name))

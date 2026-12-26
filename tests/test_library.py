@@ -111,6 +111,10 @@ class ProfileTests(unittest.TestCase):
         self.library.preferences_set("updates", True)
         self.library.preferences_set("notifications", False)
         self.assertEqual(self.library.preferences(), dict(updates=True, notifications=False))
+        self.library.preferences_set("browserAlerts", False)
+        self.assertEqual(
+            self.library.preferences(), dict(updates=True, notifications=False, browserAlerts=False)
+        )
         with self.assertRaises(ValueError):
             self.library.preferences_set("unknown", True)
         self.library.log.write_text("[1,{}]")

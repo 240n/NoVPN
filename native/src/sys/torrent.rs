@@ -2,6 +2,7 @@
 //! The client sends no request payload. Only verified peer credentials are used.
 use crate::{
     assignments::id,
+    chromium::{self, Launch},
     config::{self, Config, Policy, UPLINK},
     euid, invalid,
     policy::Routes,
@@ -46,6 +47,16 @@ pub fn scope(name: &str) -> bool {
                     .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         })
 }
+pub(super) const BROWSER_SLICE: &str = "novpn.slice/novpn-torrent.slice";
+
+fn allowed_name(name: &str) -> bool {
+    scope(name)
+        || name
+            .strip_prefix("novpn-torrent.slice/")
+            .and_then(chromium::unit_pid)
+            .is_some()
+}
+
 fn peer_group(user: u32, pid: u32) -> io::Result<(PathBuf, u64)> {
     group_at(user, pid, Path::new("/proc"), Path::new("/sys/fs/cgroup"))
 }
@@ -68,9 +79,13 @@ fn group_at(user: u32, pid: u32, proc_dir: &Path, cgroups: &Path) -> io::Result<
     let name = raw
         .trim_end_matches('\n')
         .strip_prefix(&format!("0::/{prefix}/"))
-        .filter(|s| scope(s))
+        .filter(|s| allowed_name(s))
         .ok_or_else(|| io::Error::other("Нет отдельной группы NoVPN."))?;
-    let dir = cgroups.join(prefix).join(name);
+    let parent = cgroups.join(prefix);
+    if name.contains('/') && !fs::symlink_metadata(parent.join("novpn-torrent.slice"))?.is_dir() {
+        return Err(invalid());
+    }
+    let dir = parent.join(name);
     let st = fs::symlink_metadata(&dir)?;
     let member = pid.to_string();
     if !st.is_dir()
@@ -96,6 +111,15 @@ fn index(dev: &str) -> io::Result<u32> {
 fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
     let pid = support::peer(conn, user)?;
     let (dir, ino) = peer_group(user, pid)?;
+    if let Some(owner) = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(chromium::unit_pid)
+    {
+        if owner != pid {
+            return Err(invalid());
+        }
+    }
     let cfg = Config::load()?;
     if !cfg.bpf || Policy::saved()?.as_ref() != Some(&cfg.policy) {
         return Err(io::Error::other("Проверьте BPF и маршрутизацию NoVPN."));
@@ -278,15 +302,8 @@ fn check_running_at(executable: &OsStr, proc_dir: &Path, cgroups: &Path) -> io::
     }
     Ok(())
 }
-fn enter(args: &[OsString]) -> io::Result<()> {
-    let program = args.first().ok_or_else(invalid)?;
+fn protect() -> io::Result<[String; 3]> {
     peer_group(uid(), process::id())?;
-    if !Path::new(BWRAP).is_file() {
-        return Err(io::Error::other(
-            "Установите bubblewrap для отдельного DNS.",
-        ));
-    }
-    check_running(program)?;
     let socket = UnixStream::connect(format!("/run/novpn/torrent-{}.sock", uid()))?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut proof = String::new();
@@ -298,6 +315,15 @@ fn enter(args: &[OsString]) -> io::Result<()> {
         ));
     };
     check_sockets(dev, idx, mark)?;
+    Ok([dev.to_string(), idx.to_string(), mark.to_string()])
+}
+
+fn isolate(args: &[OsString], stage: &[&str], launch: &Launch) -> io::Result<()> {
+    if !Path::new(BWRAP).is_file() {
+        return Err(io::Error::other(
+            "Установите bubblewrap для отдельного DNS.",
+        ));
+    }
     let mut cmd = Command::new(BWRAP);
     cmd.args(["--dev-bind", "/", "/"]);
     for dir in ["/run/systemd/resolve", "/run/nscd"] {
@@ -331,10 +357,52 @@ fn enter(args: &[OsString]) -> io::Result<()> {
         files.push(f);
     }
     clean(&mut cmd);
+    launch.configure(&mut cmd);
     Err(cmd
-        .args(["--", CORE, "torrent", "checked", dev, idx, mark])
+        .args(["--", CORE, "torrent"])
+        .args(stage)
         .args(args)
         .exec())
+}
+fn enter(args: &[OsString]) -> io::Result<()> {
+    let program = args.first().ok_or_else(invalid)?;
+    check_running(program)?;
+    let [dev, idx, mark] = protect()?;
+    isolate(args, &["checked", &dev, &idx, &mark], &Launch::Plain)
+}
+
+// bubblewrap forks before exec. Reserve the browser's real PID *inside*
+// its DNS mount namespace. No application runs before the broker confirms
+// the exact cgroup, socket marks and adapter in the final child.
+fn browser_scope(id: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let id = id
+        .to_str()
+        .filter(|s| chromium::valid_id(s))
+        .ok_or_else(invalid)?;
+    if args.is_empty() {
+        return Err(invalid());
+    }
+    check_dns()?;
+    let mut cmd = crate::scope(args);
+    Err(cmd
+        .arg(chromium::unit(id))
+        .args([
+            "--slice=novpn-torrent.slice",
+            "--description=NoVPN · Торренты",
+            "--",
+            CORE,
+            "torrent",
+            "browser-enter",
+        ])
+        .args(args)
+        .exec())
+}
+fn check_dns() -> io::Result<()> {
+    let nsswitch = fs::read_to_string("/etc/nsswitch.conf")?;
+    if fs::read_to_string("/etc/resolv.conf")? != RESOLV || nss(&nsswitch) != nsswitch {
+        return Err(io::Error::other("Изоляция DNS не подтверждена."));
+    }
+    Ok(())
 }
 fn launch(args: &[OsString]) -> io::Result<()> {
     if args.is_empty()
@@ -342,9 +410,15 @@ fn launch(args: &[OsString]) -> io::Result<()> {
     {
         return Err(io::Error::other("Укажите торрент-клиент."));
     }
+    let launch = Launch::for_args(args)?;
+    if let Launch::Browser(id) = &launch {
+        check_running(&args[0])?;
+        return isolate(args, &["browser-scope", id], &launch);
+    }
     let mut nonce = [0u8; 8];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let mut cmd = crate::scope(args);
+    launch.configure(&mut cmd);
     Err(cmd
         .arg(format!(
             "--unit=novpn-torrent-{:016x}",
@@ -372,6 +446,16 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     match (action.to_str(), rest) {
         (Some("launch"), args) => launch(args),
         (Some("enter"), args) => enter(args),
+        (Some("browser-scope"), [id, args @ ..]) => browser_scope(id, args),
+        (Some("browser-enter"), [exe, tail @ ..]) => {
+            check_dns()?;
+            check_running(exe)?;
+            protect()?;
+            check_dns()?;
+            check_running(exe)?;
+            crate::browsers::strict();
+            Err(Command::new(exe).args(tail).exec())
+        }
         (Some("checked"), [dev, idx, mark, exe, tail @ ..]) => {
             peer_group(uid(), process::id())?;
             let device = dev.to_str().ok_or_else(invalid)?;
@@ -380,15 +464,15 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
                 idx.to_str().ok_or_else(invalid)?,
                 mark.to_str().ok_or_else(invalid)?,
             )?;
-            let nsswitch = fs::read_to_string("/etc/nsswitch.conf")?;
-            if fs::read_to_string("/etc/resolv.conf")? != RESOLV || nss(&nsswitch) != nsswitch {
-                return Err(io::Error::other("Изоляция DNS не подтверждена."));
-            }
+            check_dns()?;
             if exe == "--check" && tail.is_empty() {
                 println!("Привязка TCP и UDP подтверждена. Адаптер {device}. DNS 1.1.1.1, 1.0.0.1. Пакеты не отправлялись.");
                 return Ok(());
             }
             check_running(exe)?;
+            if Launch::for_args(&rest[3..]).is_ok_and(|launch| launch != Launch::Plain) {
+                crate::browsers::strict();
+            }
             Err(Command::new(exe).args(tail).exec())
         }
         _ => Err(invalid()),
@@ -472,6 +556,24 @@ mod tests {
         assert!(check("hydralauncher-4.4.3.AppImage").is_err());
         fs::remove_dir_all(&base).unwrap();
     }
+    #[test]
+    fn only_a_dedicated_browser_slice_is_accepted() {
+        assert!(allowed_name(
+            "novpn-torrent.slice/app-org.chromium.Chromium-42.scope"
+        ));
+        for bad in [
+            "app-org.chromium.Chromium-42.scope",
+            "novpn-systemdns.slice/app-org.chromium.Chromium-42.scope",
+            "novpn-torrent.slice/novpn-1.scope",
+            "novpn-torrent.slice/../app-org.example-4.scope",
+            "novpn-torrent.slice/app-A-1.scope/other",
+            "novpn-torrent.slice/app-foo-0.scope",
+            "novpn-torrent.slice/app-steam-app123-1.scope",
+        ] {
+            assert!(!allowed_name(bad), "{bad}");
+        }
+    }
+
     #[test]
     fn no_foreign_interface_or_unverified_guard() {
         for value in ["wg0", "tun0", "lo", "a/b", ""] {

@@ -57,6 +57,23 @@ def installed():
         return ""
 
 
+def checked_core():
+    core = installed()
+    if not core and (INSTALLED.exists() or INSTALLED.is_symlink()):
+        raise ValueError("Установленная версия неизвестна. Проверьте файл VERSION.")
+    return core
+
+
+def for_installation(desktop, release):
+    """Revalidate a queued result against the live system, including external installs."""
+    core = checked_core()
+    newer = version(release["tag"]) > max(version(desktop), version(core or desktop))
+    result = dict(release, newer=newer, core=core)
+    if not newer:
+        result.update(archive=None, available=False)
+    return result
+
+
 def support_file(directory, name):
     """Only these exact bytes can enter the privileged installer payload."""
     size, digest = SUPPORT[name]
@@ -198,13 +215,9 @@ def check(desktop):
             raise ValueError("Некорректные данные релиза GitHub.")
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Не удалось прочитать данные аккаунта и релиза GitHub.") from exc
-    current = version(tag)
+    version(tag)
     if "-rc." in tag:
         raise ValueError("Последняя стабильная версия не найдена.")
-    core = installed()
-    if not core and INSTALLED.exists():
-        raise ValueError("Не удалось определить установленную версию. Проверьте файл VERSION.")
-    floor = max(version(desktop), version(core or desktop))
 
     def usable(name, limit):
         size = assets.get(name, {}).get("size")
@@ -213,31 +226,32 @@ def check(desktop):
     filename = f"NoVPN-{tag}-linux-x86_64.zip"
     archive = assets.get(filename)
     if not (
-        current >= floor
-        and usable(filename, MAX_SIZE)
+        usable(filename, MAX_SIZE)
         and isinstance(archive.get("id"), str)
         and archive["id"]
         and isinstance(archive.get("digest"), str)
         and re.fullmatch(r"sha256:[0-9a-f]{64}", archive["digest"])
     ):
         archive = None
-    return dict(
+    release = dict(
         account=viewer["login"],
         accountId=viewer["id"],
         releaseId=info["id"],
         tag=tag,
         notes=(info.get("description") or "")[:5000],
-        newer=current > floor,
         available=usable(ASSET, MAX_SIZE) and usable("SHA256SUMS", 65536),
         signed=usable(ASSET + ".sig", 65536),
         archive=archive,
     )
+    return for_installation(desktop, release)
 
 
 def recheck(desktop, expected):
     release = check(desktop)
     if release["accountId"] != expected["accountId"]:
         raise ValueError("Аккаунт GitHub изменился. Проверьте доступ заново.")
+    if not release["newer"]:
+        raise ValueError("Эта или более новая версия уже установлена.")
     if any(release[k] != expected[k] for k in ("releaseId", "tag", "archive")):
         raise ValueError("Релиз изменился. Повторите проверку.")
     return release
@@ -362,10 +376,14 @@ def linked_installer(path, digest, tag):
         raise ValueError("Контрольная сумма установщика отличается от ожидаемой. Запуск отменён.")
     if not re.search(rb"(?m)^version='" + re.escape(tag.encode()) + rb"'$", data[:4096]):
         raise ValueError("Установщик и интерфейс собраны для разных версий.")
-    core = installed()
-    if INSTALLED.exists() and (not core or version(core) >= version(tag)):
-        raise ValueError("Установленная версия уже обновлена или её номер неизвестен.")
+    require_upgrade(tag)
     return data
+
+
+def require_upgrade(tag):
+    core = checked_core()
+    if core and version(core) >= version(tag):
+        raise ValueError("Установленная версия уже обновлена.")
 
 
 def run_installer(data, expected, backup, support=None):
@@ -382,6 +400,7 @@ def run_installer(data, expected, backup, support=None):
         backup()
         if script.read_bytes() != data:
             raise ValueError("Установщик изменён после проверки.")
+        require_upgrade(expected)
         result = sp.run(["/usr/bin/bash", str(script)], stdin=sp.DEVNULL)
         if result.returncode or installed() != expected:
             raise ValueError("Установка отменена или не завершена. Проверьте журнал и версию служб.")
@@ -397,7 +416,7 @@ def install_local(path, digest, tag, backup):
 def install_release(desktop, expected, backup):
     """The normal installer still requires its own state check and administrator confirmation."""
     release = recheck(desktop, expected)
-    if not release["newer"] or not release["available"]:
+    if not release["available"]:
         raise ValueError("Релиз изменился или уже установлен. Повторите проверку.")
     tag = release["tag"]
     with tempfile.TemporaryDirectory(prefix="novpn-update-") as name:
@@ -423,6 +442,6 @@ def install_release(desktop, expected, backup):
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("Установщик изменён после проверки.")
         current = recheck(desktop, release)
-        if not current["newer"] or not current["available"]:
+        if not current["available"]:
             raise ValueError("Релиз изменился или уже установлен. Повторите проверку.")
         return run_installer(data, tag, backup)

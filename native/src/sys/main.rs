@@ -2,10 +2,13 @@
 //! Only the independent network and Steam observers run continuously.
 #[path = "../assignments.rs"]
 mod assignments;
+mod browsers;
+mod chromium;
 mod cli;
 mod config;
 mod dns;
 mod domains;
+mod engine;
 mod games;
 #[path = "../groups.rs"]
 mod groups;
@@ -108,6 +111,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     let args = words.as_slice();
     match (cmd, args) {
+        ("browsers", known) => browsers::report(known),
         ("network" | "route", _) => network::run(args),
         ("dispatcher", _) => network::dispatcher(args),
         ("dns", []) => dns::run(),

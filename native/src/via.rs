@@ -2,7 +2,9 @@
 //! parent's mark, DNS settings and existing connections stay untouched.
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Command};
@@ -25,6 +27,14 @@ fn app_id(inputs: impl Iterator<Item = OsString>) -> Option<u32> {
 
 pub(super) fn vpn_scope<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Command {
     let mut cmd = Command::new(RUNNER);
+    cmd.env_remove("NOVPN_CHROMIUM_APP_ID");
+    // Drop only the empty compatibility hint that NoVPN itself supplied.
+    if env::var_os("NOVPN_ELECTRON_HINT").as_deref() == Some(OsStr::new("1")) {
+        cmd.env_remove("NOVPN_ELECTRON_HINT");
+        if env::var_os("FLATPAK_SANDBOX_DIR").is_some_and(|s| s.is_empty()) {
+            cmd.env_remove("FLATPAK_SANDBOX_DIR");
+        }
+    }
     cmd.args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit=viavpn-{}", process::id()))
         .arg("--slice=app.slice");
@@ -61,6 +71,39 @@ fn scope(args: &[OsString], id: Option<u32>) -> Command {
     cmd
 }
 
+// An explicit exec(viavpn) can keep the original browser PID. Retire only
+// that launch, never the parent's record when ViaVPN starts a new child.
+fn leave_direct_launch() -> Option<()> {
+    if env::var_os("NOVPN_ROUTE").as_deref() != Some(OsStr::new("direct")) {
+        return None;
+    }
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    let base = format!("/run/user/{uid}");
+    let dir = Path::new(&base).join("novpn-browsers");
+    for path in [Path::new(&base), dir.as_path()] {
+        let st = path.symlink_metadata().ok()?;
+        if uid == 0 || !st.is_dir() || st.uid() != uid || st.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    let start = stat.rsplit_once(") ")?.1.split_ascii_whitespace().nth(19)?;
+    let prefix = format!("{}.{start}.", process::id());
+    for entry in fs::read_dir(dir).ok()?.take(128).flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with(&prefix) && s.ends_with(".scope"))
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.uid() == uid && m.len() == 0)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Some(())
+}
+
 pub fn run(args: &[OsString]) -> io::Result<()> {
     if args
         .first()
@@ -70,6 +113,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         process::exit(2);
     }
     let id = app_id(APP_IDS.into_iter().filter_map(env::var_os));
+    leave_direct_launch();
     Err(scope(args, id).exec())
 }
 

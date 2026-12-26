@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop_ui as ui
 from PySide6.QtCore import QMetaObject
+from PySide6.QtQml import QQmlEngine
 from PySide6.QtTest import QTest
 
 home = ui.home
@@ -61,7 +62,9 @@ release = {
     "isDraft": False,
     "isPrerelease": False,
     "description": "Тестовый релиз",
-    "releaseAssets": {"nodes": [asset]},
+    "releaseAssets": {
+        "nodes": [asset, {"name": "NoVPN-Linux.sh", "size": 20}, {"name": "SHA256SUMS", "size": 90}]
+    },
 }
 repository = {
     "databaseId": ui.manager.updates.REPO_ID,
@@ -121,6 +124,36 @@ def exercise(w):
     assert not prop("savedZip") and len(list(path.parent.iterdir())) == 1
     click("checkRelease")
     ui.wait(lambda: prop("release").get("account") == "other")
+    assert item("installRelease") and item("downloadZip")
+    backend = QQmlEngine.contextForObject(w).contextProperty("backend")
+    queued = backend.release.copy()
+    notices = []
+    backend.notify.connect(notices.append)
+    click("installRelease")
+    assert item("dialogAction")
+    version = ui.manager.updates.INSTALLED
+    temp = version.with_suffix(".tmp")
+    temp.write_text("v99.0.0\n")
+    temp.replace(version)
+    ui.wait(lambda: prop("core") == "v99.0.0" and not item("downloadZip"))
+    assert not item("installRelease") and not item("dialogAction") and not item("localInstall")
+    assert "Установлена последняя версия" in item("releaseStatus").property("text")
+    backend.notified = ""
+    backend.finish("periodic", queued)
+    assert not notices and not item("downloadZip") and not item("installRelease")
+    click("checkRelease")
+    ui.wait(lambda: not prop("checking"))
+    assert not item("downloadZip") and not item("installRelease") and not prop("release")["newer"]
+    temp.write_text("v99.0.1\n")
+    temp.replace(version)
+    ui.wait(lambda: prop("core") == "v99.0.1")
+    assert item("releaseStatus").property("text") == "Обновлений нет"
+    version.write_text("v99.0.0-rc.2\n")
+    ui.wait(lambda: prop("core") == "v99.0.0-rc.2")
+    click("checkRelease")
+    ui.wait(lambda: item("downloadZip") and item("installRelease"))
+    assert notices == ["Доступно обновление NoVPN v99.0.0"]
+    print("PASS external ZIP install, stale dialog, current, newer, RC to stable")
     mode.write_text("denied")
     click("checkRelease")
     ui.wait(lambda: item("releaseError"))

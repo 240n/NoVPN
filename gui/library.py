@@ -122,13 +122,15 @@ class Library:
             if not isinstance(values, dict):
                 return {}
             return {
-                k: v for k, v in values.items() if k in ("updates", "notifications") and type(v) is bool
+                k: v
+                for k, v in values.items()
+                if k in ("updates", "notifications", "browserAlerts") and type(v) is bool
             }
         except (ValueError, RecursionError):
             return {}
 
     def preferences_set(self, key, flag):
-        if key not in ("updates", "notifications"):
+        if key not in ("updates", "notifications", "browserAlerts"):
             raise ValueError("Неизвестный параметр.")
         write(self.prefs, pack({**self.preferences(), key: bool(flag)}))
 

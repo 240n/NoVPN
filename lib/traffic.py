@@ -11,6 +11,7 @@ import game_state
 CGROUP = Path("/sys/fs/cgroup")
 RUNTIME = Path("/run/novpn")
 SCOPE = re.compile(r"(?:novpn-\d+|novpn-torrent-[0-9a-f]{16}|viavpn-\d+|app-steam-app\d+-\d+)\.scope")
+STRICT = game_state.STRICT
 IFACE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}")
 LIMIT = 128
 
@@ -21,12 +22,17 @@ def scopes(uid, base=None, runtime=None, state=None):
         raise ValueError("invalid UID")
     session = base / f"user.slice/user-{uid}.slice/user@{uid}.service"
     paths = {}
-    for folder in ("novpn.slice", "novpn.slice/novpn-systemdns.slice", "app.slice"):
+    for folder in ("novpn.slice", "novpn.slice/novpn-systemdns.slice", STRICT, "app.slice"):
+        if (session / folder).is_symlink():
+            continue
         for path in (session / folder).glob("*.scope"):
-            if not SCOPE.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+            if path.is_symlink() or not path.is_dir():
                 continue
-            if (folder == "app.slice") == path.name.startswith("novpn-"):
-                continue
+            if not game_state.browser_scope(folder, path.name):
+                if folder == STRICT or not SCOPE.fullmatch(path.name):
+                    continue
+                if (folder == "app.slice") == path.name.startswith("novpn-"):
+                    continue
             try:
                 paths[path.name] = (str(path.relative_to(base)), path.stat().st_ino)
             except FileNotFoundError:

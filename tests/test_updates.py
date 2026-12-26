@@ -118,6 +118,70 @@ class UpdateTests(unittest.TestCase):
             ):
                 u.check("v2.2.0-rc.1")
 
+    def test_only_newer_releases_have_update_actions(self):
+        self.add_zip()
+        with patch.object(u, "gh", return_value=self.reply):
+            for desktop, core in [
+                (self.tag, self.tag),
+                ("v1.0.0", self.tag),
+                (self.tag, "v1.0.0"),
+                ("v1.0.0", "v2.0.1-rc.1"),
+                ("v2.0.1", self.tag),
+                (self.tag, None),
+            ]:
+                with self.subTest(desktop=desktop, core=core):
+                    if core:
+                        u.INSTALLED.write_text(core + "\n")
+                    else:
+                        u.INSTALLED.unlink(missing_ok=True)
+                    result = u.check(desktop)
+                    self.assertFalse(result["newer"] or result["available"] or result["archive"])
+                    self.assertEqual((result["account"], result["notes"]), ("test-user", "changes"))
+            u.INSTALLED.write_text("v2.0.0-rc.10")
+            current = u.check("v1.0.0")
+            self.assertTrue(current["newer"] and current["available"] and current["archive"])
+            u.INSTALLED.write_text(self.tag)
+            self.assertFalse(u.for_installation("v1.0.0", current)["newer"])
+
+    def test_external_install_cancels_pending_actions(self):
+        self.add_zip()
+        u.INSTALLED.write_text(self.tag)
+        with patch.object(u, "gh", return_value=self.reply) as cli:
+            with self.assertRaisesRegex(ValueError, "уже установлена"):
+                u.download_archive("v1.0.0", self.expected, self.folder)
+            with self.assertRaisesRegex(ValueError, "уже установлена"):
+                u.install_release("v1.0.0", self.expected, self.fail)
+            self.assertTrue(all(c.args[:2] == ("api", "graphql") for c in cli.call_args_list))
+        self.assertFalse(self.folder.exists())
+        u.INSTALLED.write_text("v1.0.0")
+
+        def finish_download(*args, **kwargs):
+            if args[0] == "release":
+                u.INSTALLED.write_text(self.tag)
+            return self.transfer(*args, **kwargs)
+
+        with (
+            patch.object(u, "gh", side_effect=finish_download),
+            self.assertRaisesRegex(ValueError, "уже установлена"),
+        ):
+            u.download_archive("v1.0.0", self.expected, self.folder)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        u.INSTALLED.write_text("v1.0.0")
+        with patch.object(u.sp, "run") as call, self.assertRaisesRegex(ValueError, "уже обновлена"):
+            u.install_local(self.asset, self.digest, self.tag, lambda: u.INSTALLED.write_text(self.tag))
+        call.assert_not_called()
+
+    def test_unknown_installed_version_cannot_trigger_an_offer(self):
+        self.add_zip()
+        with patch.object(u, "gh", return_value=self.reply):
+            u.INSTALLED.write_text("corrupt")
+            with self.assertRaisesRegex(ValueError, "VERSION"):
+                u.check("v1.0.0")
+            u.INSTALLED.unlink()
+            u.INSTALLED.symlink_to(self.root / "missing")
+            with self.assertRaisesRegex(ValueError, "VERSION"):
+                u.check("v1.0.0")
+
     def test_prerelease_rejected(self):
         with (
             patch.object(u, "gh", return_value=self.reply.replace("v2.0.0", "v2.0.0-rc.2")),

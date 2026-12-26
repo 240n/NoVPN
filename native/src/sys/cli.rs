@@ -16,6 +16,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         Some("-h" | "--help") => usage(),
         Some("--list" | "-l") => return games::list(uid()),
         Some("--games") => return games::detail(uid()),
+        Some("--browsers") if rest.is_empty() => return crate::browsers::report(&[]),
         Some("--torrent") => {
             if rest.is_empty() {
                 usage()
@@ -43,7 +44,13 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     let mut cmd = scope(args);
     let mut description = OsString::from("--description=novpn: ");
     description.push(name);
-    cmd.arg(format!("--unit=novpn-{}", process::id()))
+    let launch = crate::chromium::Launch::for_args(args)?;
+    launch.configure(&mut cmd);
+    let unit = match &launch {
+        crate::chromium::Launch::Browser(id) => crate::chromium::unit(id),
+        _ => format!("--unit=novpn-{}", process::id()),
+    };
+    cmd.arg(&unit)
         .arg(if system {
             "--slice=novpn-systemdns.slice"
         } else {
@@ -109,10 +116,13 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
             cmd.args(["/usr/local/lib/novpn/novpn-first", "verify", &cfg.mark_text]);
         }
     }
+    if launch != crate::chromium::Launch::Plain {
+        crate::browsers::direct(&unit, system);
+    }
     Err(cmd.args(args).exec())
 }
 fn usage() -> ! {
-    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games");
+    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games | --browsers");
     process::exit(2)
 }
 #[cfg(test)]
