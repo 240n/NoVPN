@@ -110,7 +110,17 @@ CATEGORIES = {
     "tools": "Утилиты",
     "other": "Прочее",
 }
-TORRENT_CLIENTS = {"qbittorrent", "qbittorrent-nox", "transmission-qt", "transmission-gtk", "ktorrent"}
+TORRENT_CLIENTS = {
+    "qbittorrent",
+    "qbittorrent-nox",
+    "transmission-qt",
+    "transmission-gtk",
+    "ktorrent",
+    "hydralauncher",
+    "hydra-launcher",
+    "hydra-neo",
+}
+HYDRA_IMAGE = re.compile(r"hydra(?:-?launcher|-neo)?(?:[-_][0-9][a-z0-9._-]*)?\.appimage")
 STRICT = Path("/usr/local/lib/novpn/torrent.py")
 
 
@@ -157,16 +167,29 @@ def original_command(command):
     return command
 
 
-def executable(command):
+def program_path(command):
     try:
         args = shlex.split(original_command(command.strip()))
     except ValueError:
-        return ""
-    return Path(args[0]).name.lower() if args else ""
+        args = []
+    return Path(args[0].lower() if args else "")
+
+
+def torrent_client(program, fields):
+    if program.name in TORRENT_CLIENTS or HYDRA_IMAGE.fullmatch(program.name):
+        return True
+    # The unrelated CLI /usr/bin/hydra also exists. Require launcher metadata or its install path.
+    return program.name == "hydra" and (
+        program.parent.name in {"hydra", "hydra-neo", "hydra launcher"}
+        or fields.get("Name", "").casefold() == "hydra launcher"
+        or "game" in fields.get("Categories", "").lower().split(";")
+        or "x-scheme-handler/hydralauncher" in fields.get("MimeType", "").lower().split(";")
+    )
 
 
 def category(path, fields):
-    exe = executable(fields.get("Exec", ""))
+    program = program_path(fields.get("Exec", ""))
+    exe = program.name
     names = " ".join((path.stem, exe, fields.get("Name", ""))).casefold()
     compact = re.sub(r"[^a-z0-9]", "", names)
     types = set(fields.get("MimeType", "").lower().split(";"))
@@ -186,8 +209,9 @@ def category(path, fields):
     ):
         return "vpn"
     if (
-        exe in TORRENT_CLIENTS
-        or types & {"application/x-bittorrent", "x-scheme-handler/magnet"}
+        torrent_client(program, fields)
+        or types & {"application/x-bittorrent", "x-scheme-handler/magnet", "x-scheme-handler/hydralauncher"}
+        or fields.get("Name", "").casefold() == "hydra launcher"
         or any(
             n in compact
             for n in (
@@ -237,9 +261,13 @@ def category(path, fields):
     return "other"
 
 
-def supported_torrent(text):
+def supported_torrent(text, fields=None):
+    if fields is None:
+        parser = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",))
+        parser.read_string(text)
+        fields = parser["Desktop Entry"]
     commands = re.findall(r"(?m)^Exec[ \t]*=[ \t]*(.+)$", text)
-    return bool(commands) and all(executable(cmd) in TORRENT_CLIENTS for cmd in commands)
+    return bool(commands) and all(torrent_client(program_path(cmd), fields) for cmd in commands)
 
 
 def category_choices(entries, name, mode):
@@ -268,7 +296,9 @@ def patched(data, mode=1):
         raise ValueError("У ярлыка нет стандартного поля Exec.")
     text = re.sub(r"(?m)^DBusActivatable[ \t]*=.*\n?", "", text)
     if mode == 3 and not supported_torrent(text):
-        raise ValueError("Отдельный режим доступен для нативных qBittorrent, Transmission и KTorrent.")
+        raise ValueError(
+            "Отдельный режим доступен для нативных qBittorrent, Transmission, KTorrent и Hydra Launcher."
+        )
     prefix = NOVPN + {1: " ", 2: " --dns=system ", 3: " --torrent "}[mode]
 
     def wrap(match):
@@ -305,7 +335,7 @@ def desktop_entry(path, include_hidden=False):
         return dict(
             category=group,
             categoryTitle=CATEGORIES[group],
-            strict=group == "torrents" and supported_torrent(raw),
+            strict=group == "torrents" and supported_torrent(raw, fields),
             title=fields.get("Name[ru]") or fields.get("Name") or path.stem,
             icon=fields.get("Icon", ""),
             mode=entry_mode(raw.encode("utf-8")) if direct else 0,
@@ -374,9 +404,7 @@ class Rules:
                     key, title = values.get("appid", ""), values.get("name", "")
                     if not re.fullmatch("[0-9]+", key) or key in found or not title:
                         continue
-                    if title.startswith(
-                        ("Steam Linux Runtime", "Steamworks Common", "Proton ", "Proton -")
-                    ):
+                    if title.startswith(("Steam Linux Runtime", "Steamworks Common", "Proton ", "Proton -")):
                         continue
                     found.add(key)
                     cache = root / "appcache/librarycache"
@@ -555,9 +583,7 @@ def desktop_cli():
         return
     if args.action == "category":
         if args.name not in CATEGORIES or not args.mode:
-            parser.error(
-                "Укажите категорию и --mode. Узнать названия можно через novpn-desktop categories."
-            )
+            parser.error("Укажите категорию и --mode. Узнать названия можно через novpn-desktop categories.")
         client.scan()
         value = {"system": 0, "direct": 1, "system-dns": 2, "torrent": 3}[args.mode]
         choices, skipped = category_choices(client.entries, args.name, value)

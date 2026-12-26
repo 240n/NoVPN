@@ -165,6 +165,49 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.auto.read_bytes(), raw)
         self.assertFalse(self.dest.exists())
 
+    def test_hydra_launcher(self):
+        for cmd in (
+            "/opt/hydra/hydra",
+            "/opt/hydra-neo/hydra",
+            "hydralauncher",
+            "hydra-launcher",
+            '"/home/user/My Apps/hydralauncher-4.4.3.AppImage"',
+            "Hydra-Neo-5.0-abc-x86_64.AppImage",
+        ):
+            with self.subTest(cmd=cmd):
+                raw = (
+                    f"[Desktop Entry]\nType=Application\nName=Hydra\nCategories=Game;\nExec={cmd} %U\n"
+                ).encode()
+                self.src.write_bytes(raw)
+                self.auto.write_bytes(raw)
+                self.r.scan()
+                self.assertEqual(rules.category_choices(self.r.entries, "torrents", 3), ({self.name: 3}, []))
+                self.assertEqual(self.r.entries[self.name]["mode"], 0)
+                self.apply({self.name: 3})
+                self.assertEqual(self.r.entries[self.name]["category"], "torrents")
+                for path in (self.dest, self.auto):
+                    self.assertIn(f"Exec={rules.NOVPN} --torrent {cmd} %U", path.read_text())
+                self.apply({self.name: 0})
+                self.assertEqual(self.auto.read_bytes(), raw)
+                self.assertFalse(self.dest.exists())
+
+    def test_hydra_exclusions(self):
+        for cmd in ("hydra", "/usr/bin/hydra", "hydraulic", "Hydra-Editor.AppImage"):
+            self.src.write_bytes(DESKTOP.replace(b"/example", cmd.encode()))
+            row = rules.desktop_entry(self.src)
+            self.assertNotEqual(row["category"], "torrents")
+            self.assertFalse(row["strict"])
+        for cmd in ("flatpak run io.example.Hydra", "hydralauncher %U\n[Desktop Action Web]\nExec=firefox"):
+            self.src.write_text(
+                "[Desktop Entry]\nType=Application\nName=Hydra\nCategories=Game;\n"
+                f"MimeType=x-scheme-handler/hydralauncher;\nExec={cmd}\n"
+            )
+            row = rules.desktop_entry(self.src)
+            self.assertEqual(row["category"], "torrents")
+            self.assertFalse(row["strict"])
+            with self.assertRaises(ValueError):
+                rules.patched(self.src.read_bytes(), 3)
+
     def test_bulk_category_selection(self):
         for name, cmd in (
             ("t", "transmission-qt"),

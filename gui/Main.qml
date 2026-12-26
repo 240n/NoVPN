@@ -644,7 +644,7 @@ ApplicationWindow {
                             Body {
                                 visible: torrents && (!!strictProblem || members.some(a=>!a.strict))
                                 color: win.warning
-                                text: strictProblem || "Доступно для нативных qBittorrent, Transmission и KTorrent. Остальные ярлыки будут пропущены."
+                                text: strictProblem || "Доступно для нативных qBittorrent, Transmission, KTorrent и Hydra Launcher. Остальные ярлыки будут пропущены."
                             }
                         }
                         Btn {

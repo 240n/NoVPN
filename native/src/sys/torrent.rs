@@ -228,14 +228,30 @@ fn clean(cmd: &mut Command) {
 fn check_running(executable: &OsStr) -> io::Result<()> {
     check_running_at(executable, Path::new("/proc"), Path::new("/sys/fs/cgroup"))
 }
+fn hydra(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["hydra", "hydralauncher", "hydra-launcher", "hydra-neo"]
+        .iter()
+        .any(|base| {
+            name == *base
+                || name.strip_suffix(".appimage").is_some_and(|stem| {
+                    stem == *base
+                        || stem
+                            .strip_prefix(base)
+                            .and_then(|s| s.strip_prefix(['-', '_']))
+                            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                })
+        })
+}
 fn check_running_at(executable: &OsStr, proc_dir: &Path, cgroups: &Path) -> io::Result<()> {
     let Some(name) = Path::new(executable)
         .file_name()
         .and_then(OsStr::to_str)
-        .filter(|n| CLIENTS.contains(n))
+        .filter(|n| n.is_ascii() && (CLIENTS.contains(n) || hydra(n)))
     else {
         return Ok(());
     };
+    let is_hydra = hydra(name);
     let own = read(proc_dir.join("self/cgroup"))?;
     for entry in fs::read_dir(proc_dir)?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(id) else {
@@ -245,7 +261,8 @@ fn check_running_at(executable: &OsStr, proc_dir: &Path, cgroups: &Path) -> io::
             continue;
         }
         let comm = read(entry.path().join("comm")).unwrap_or_default();
-        if comm != name[..name.len().min(15)]
+        if !comm.eq_ignore_ascii_case(&name[..name.len().min(15)])
+            && !(is_hydra && hydra(&comm))
             && !(name.starts_with("deluge")
                 && matches!(comm.as_str(), "deluge" | "deluge-gtk" | "deluged"))
         {
@@ -432,6 +449,27 @@ mod tests {
             assert!(check("/usr/bin/qbittorrent").is_err());
             check("transmission-qt").unwrap();
         }
+        for running in [
+            "hydra",
+            "Hydra",
+            "hydralauncher",
+            "hydra-launcher",
+            "hydra-neo",
+        ] {
+            fs::write(task.join("comm"), running).unwrap();
+            for exe in [
+                "/opt/hydra/hydra",
+                "hydra-launcher",
+                "hydralauncher-4.4.3.AppImage",
+                "Hydra-Neo-5.0-x86_64.AppImage",
+            ] {
+                assert!(check(exe).is_err());
+            }
+            check("hydraulic").unwrap();
+            check("qbittorrent").unwrap();
+        }
+        fs::write(task.join("comm"), "hydralauncher-4").unwrap();
+        assert!(check("hydralauncher-4.4.3.AppImage").is_err());
         fs::remove_dir_all(&base).unwrap();
     }
     #[test]
