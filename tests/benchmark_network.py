@@ -1,4 +1,4 @@
-"""Measure network services and launch costs of a trusted 2.1 rc.6 through 2.2 rc.1 Linux kit in offline KVM.
+"""Measure network services and launch costs of a trusted 2.1 rc.6 through 2.2.0 Linux kit in offline KVM.
 
 Both builds use the same two offline NICs and an active test VPN, with the
 same systemd accounting slice. No installer is executed on the host. A tiny
@@ -21,6 +21,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_kernel as lab
+
+
+NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0")
 
 
 def system_bus(root, units):
@@ -83,15 +86,15 @@ def measure(
             return tar.extractfile(item).read()
 
         version = entry("VERSION").decode().strip()
-        if version not in ("v2.1.0-rc.6", "v2.1.0-rc.7", "v2.1.0-rc.8", "v2.2.0-rc.1"):
-            raise ValueError("expected a 2.1 rc.6 through 2.2 rc.1 kit")
+        if version not in ("v2.1.0-rc.6", "v2.1.0-rc.7", "v2.1.0-rc.8", *NATIVE_CORE):
+            raise ValueError("expected a 2.1 rc.6 through 2.2.0 kit")
         old = version.endswith(".6")
         observer = folder / "novpn-steam-rs"
         observer.write_bytes(entry("native/novpn-steam-rs"))
         lab.image(root, observer, True)
         lib = root / "usr/local/lib/novpn"
         units = root / "etc/systemd/system"
-        worker = "native/novpn-core" if version == "v2.2.0-rc.1" else "lib/network.py"
+        worker = "native/novpn-core" if version in NATIVE_CORE else "lib/network.py"
         for name in ("bin/novpn-route", "bin/novpn-dns-rules", worker):
             dest = lib / Path(name).name
             dest.write_bytes(entry(name))
@@ -113,8 +116,8 @@ def measure(
             (units / name).write_bytes(entry("systemd/system/" + name))
         if whole:
             system_bus(root, units)
-            if version not in ("v2.1.0-rc.8", "v2.2.0-rc.1"):
-                raise ValueError("Whole-service bench needs 2.1 rc.8 or 2.2 rc.1")
+            if version not in ("v2.1.0-rc.8", *NATIVE_CORE):
+                raise ValueError("Whole-service bench needs 2.1 rc.8, 2.2 rc.1 or 2.2.0")
             for name in ("novpn-steam@.service", "novpn-traffic@.service", "novpn-traffic@.socket"):
                 (units / name).write_bytes(entry("systemd/system/" + name))
             for name in ("novpn-steam-watch", "steam-bridge", "novpn-steam-shell"):

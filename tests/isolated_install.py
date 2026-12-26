@@ -1,8 +1,8 @@
 """Black-box installer tests in a disposable, offline Bubblewrap filesystem."""
 
+import argparse
 import os
 import subprocess as sp
-import sys
 import tempfile
 from pathlib import Path
 
@@ -218,8 +218,8 @@ test ! -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/expected
-grep -qx 'v2.2.0-rc.1' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -qx 'NoVPN First v2.2.0-rc.1'
+grep -Fqx 'v2.2.0' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.0'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
@@ -275,18 +275,18 @@ test ! -e /run/novpn-maintain.timer
 test ! -e /run/novpn-maintain.timer.enabled
 test -e /run/novpn-network.service
 test -e /run/novpn-network.service.enabled
-/usr/local/lib/novpn/novpn-net-watch --version | grep -qx 'NoVPN Network v2.2.0-rc.1'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.2.0'
 head -1 /usr/local/bin/viavpn | grep -Fx '#!/usr/local/lib/novpn/novpn-first --via'
 /usr/local/bin/viavpn --help 2>&1 | grep -F 'usage: viavpn'
-grep -qx 'v2.2.0-rc.1' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -qx 'NoVPN First v2.2.0-rc.1'
+grep -Fqx 'v2.2.0' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.0'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
     test ! -e "/usr/local/lib/novpn/$name"
 done
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -q 'v2.2.0-rc.1'
-/usr/local/bin/novpn-manager --version | grep -q 'v2.2.0-rc.1'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.0 ('
+/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.2.0'
 test -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 echo "PASS v2.1.0-rc.2 rollback and patch upgrade, preserved torrent shortcut, Steam preference and DNS"
@@ -294,12 +294,83 @@ echo "PASS v2.1.0-rc.2 rollback and patch upgrade, preserved torrent shortcut, S
 )
 
 
+# The previous stable installer predates VERSION and the Qt manager.
+PROMOTION = (
+    CHECK.split("bash /installer --check")[0]
+    + r"""
+bash /previous --confirmed-state fresh
+if [[ $1 == v1.0.0 ]]; then
+    test ! -e /usr/local/lib/novpn/VERSION
+    test ! -e /usr/local/bin/novpn-manager
+    test -x /usr/local/lib/novpn/novpn-bpf
+else
+    grep -Fxq "$1" /usr/local/lib/novpn/VERSION
+    /usr/local/bin/novpn-manager --version | grep -Fx "NoVPN Desktop $1"
+fi
+mkdir -p /home/demo/.local/share/novpn/steam /usr/local/share/applications
+printf 'vpn\n' >/home/demo/.local/share/novpn/steam/570
+printf 'server=/lab.invalid/127.0.0.53\n' >>/etc/novpn-dns.conf
+cat >/usr/local/share/applications/steam.desktop <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Steam
+Exec=steam %U
+Categories=Game;
+ENTRY
+/usr/local/bin/novpn-desktop add steam
+sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf >/tmp/settings
+cp /etc/novpn.conf /tmp/migrated.conf
+if [[ $1 == v1.0.0 ]]; then
+    # The 1.0 file lacks exactly these two defaults. Existing values must not change.
+    printf 'NOVPN_AUTO_IFACE=1\nNOVPN_VIA_VPN_DOMAINS=""\n' >>/tmp/migrated.conf
+fi
+sha256sum /etc/novpn.conf /usr/local/bin/{novpn,viavpn} /usr/local/lib/novpn/novpn-steam-watch >/tmp/old
+if [[ $1 == v1.0.0 ]]; then
+    sha256sum /usr/local/lib/novpn/novpn-bpf >>/tmp/old
+else
+    sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
+fi
+touch /run/fail
+if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; fi
+grep -q 'Возвращаю предыдущие' /tmp/failed
+sha256sum -c /tmp/settings
+sha256sum -c /tmp/old
+test -e /run/novpn-dns.service
+if [[ $1 == v1.0.0 ]]; then
+    test ! -e /usr/local/lib/novpn/VERSION
+    test ! -e /usr/local/lib/novpn/novpn-core
+    test ! -e /usr/local/bin/novpn-manager
+fi
+bash /installer --confirmed-state installed
+sha256sum -c /tmp/settings
+cmp /tmp/migrated.conf /etc/novpn.conf
+grep -Fxq v2.2.0 /usr/local/lib/novpn/VERSION
+/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.2.0'
+/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.2.0'
+/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.2.0'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.2.0'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.0 ('
+test ! -e /usr/local/lib/novpn/novpn-bpf
+test -e /run/novpn-network.service
+test -e /run/novpn-dns.service
+test -e /run/novpn-steam@1000.service
+echo "PASS $1 -> v2.2.0 migration, rollback, retained Steam shortcut, game rule and DNS"
+"""
+)
+
+
 def main():
-    if os.getuid() == 0 or len(sys.argv) not in (2, 3, 4, 5, 6, 7, 8, 9):
-        sys.exit(
-            "Run as an ordinary user: python3 tests/isolated_install.py <NoVPN-Linux.sh> [previous-v2.0.sh [previous-v2.1rc2.sh [previous-v2.1rc4.sh [previous-v2.1rc5.sh [previous-v2.1rc6.sh [previous-v2.1rc7.sh [previous-v2.1rc8.sh]]]]]]]"
-        )
-    installer = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("installer", type=Path)
+    parser.add_argument(
+        "legacy", nargs="*", type=Path, help="2.0 rc.1 then 2.1 rc.2, rc.4, rc.5, rc.6, rc.7, rc.8 in order"
+    )
+    parser.add_argument("--previous-stable", type=Path, help="v1.0.0 release installer")
+    parser.add_argument("--candidate", type=Path, help="v2.2.0-rc.1 release installer")
+    opts = parser.parse_args()
+    if os.getuid() == 0 or len(opts.legacy) > 7:
+        parser.error("Use an ordinary user and up to seven legacy installers")
+    installer = opts.installer.resolve(strict=True)
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
         args = [
@@ -363,8 +434,25 @@ def main():
             file.chmod(0o755)
             args += ["--ro-bind", str(file), "/usr/bin/" + tool]
         sp.run([*args, "/usr/bin/bash", "-c", CHECK], check=True)
-        if len(sys.argv) >= 3:
-            previous = Path(sys.argv[2]).resolve(strict=True)
+        for path, version in ((opts.previous_stable, "v1.0.0"), (opts.candidate, "v2.2.0-rc.1")):
+            if path:
+                previous = path.resolve(strict=True)
+                sp.run(
+                    [
+                        *args,
+                        "--ro-bind",
+                        str(previous),
+                        "/previous",
+                        "/usr/bin/bash",
+                        "-c",
+                        PROMOTION,
+                        "test",
+                        version,
+                    ],
+                    check=True,
+                )
+        if opts.legacy:
+            previous = opts.legacy[0].resolve(strict=True)
             sp.run(
                 [*args, "--ro-bind", str(previous), "/previous", "/usr/bin/bash", "-c", UPGRADE], check=True
             )
@@ -377,7 +465,7 @@ def main():
             "v2.1.0-rc.7",
             "v2.1.0-rc.8",
         )
-        for path, version in zip(sys.argv[3:], versions, strict=False):
+        for path, version in zip(opts.legacy[1:], versions, strict=False):
             previous21 = Path(path).resolve(strict=True)
             check = PATCH_UPGRADE.replace("v2.1.0-rc.2", version)
             if version in ("v2.1.0-rc.5", "v2.1.0-rc.6", "v2.1.0-rc.7", "v2.1.0-rc.8"):

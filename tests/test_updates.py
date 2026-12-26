@@ -56,6 +56,23 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse(u.check("v2.0.0-rc.1")["newer"])
             self.assertFalse(u.check("v3.0.0")["newer"])
 
+    def test_stable_replaces_its_candidate_once(self):
+        release = json.loads(self.reply)
+        release.update(tagName="v2.2.0", isDraft=False, isPrerelease=False)
+        with patch.object(u, "gh", return_value=json.dumps(release)):
+            for installed in ("v1.0.0", "v2.2.0-rc.1"):
+                u.INSTALLED.write_text(installed)
+                self.assertTrue(u.check(installed)["newer"])
+            u.INSTALLED.write_text("v2.2.0")
+            self.assertFalse(u.check("v2.2.0-rc.1")["newer"])
+        for flag in ("isDraft", "isPrerelease"):
+            with (
+                self.subTest(flag=flag),
+                patch.object(u, "gh", return_value=json.dumps({**release, flag: True})),
+                self.assertRaises(ValueError),
+            ):
+                u.check("v2.2.0-rc.1")
+
     def test_prerelease_rejected(self):
         with (
             patch.object(u, "gh", return_value=self.reply.replace("v2.0.0", "v2.0.0-rc.2")),
