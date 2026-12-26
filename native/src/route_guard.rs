@@ -1,0 +1,166 @@
+//! Generate one nftables transaction. No arbitrary nft syntax or caller-supplied
+//! device paths. The kernel keeps enforcing it even when the listener is gone.
+//! Keep the uplink, explicit VPN exceptions and fallback drop in the same table.
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+
+const MAX_INPUT: u64 = 256 * 1024;
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidInput.into()
+}
+
+pub(crate) fn transaction(
+    op: &str,
+    raw_mark: &str,
+    iface: &str,
+    networks: &str,
+) -> io::Result<String> {
+    let mark = match raw_mark.strip_prefix("0x") {
+        Some(hex) if hex.bytes().all(|b| b.is_ascii_hexdigit()) => u32::from_str_radix(hex, 16),
+        _ if raw_mark.bytes().all(|b| b.is_ascii_digit()) => raw_mark.parse::<u32>(),
+        _ => return Err(invalid()),
+    }
+    .map_err(|_| invalid())?;
+    if mark == 0
+        || iface.is_empty()
+        || iface.len() > 15
+        || !iface.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_alphanumeric() || b == b'_' || (i > 0 && matches!(b, b'-' | b'.'))
+        })
+    {
+        return Err(invalid());
+    }
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for line in networks.lines() {
+        let (raw, len) = line.split_once('/').ok_or_else(invalid)?;
+        let addr = raw.parse::<IpAddr>().map_err(|_| invalid())?;
+        let bits = len.parse::<u8>().map_err(|_| invalid())?;
+        let (list, width) = if addr.is_ipv4() {
+            (&mut v4, 32)
+        } else {
+            (&mut v6, 128)
+        };
+        if bits == 0 || bits > width {
+            return Err(invalid());
+        }
+        list.push(format!("{addr}/{bits}"));
+    }
+    let mut script = match op {
+        "create" => format!(
+            r#"table inet novpn
+delete table inet novpn
+table inet novpn {{
+    set uplink {{ type ifname; }}
+    set via4 {{ type ipv4_addr; flags interval; auto-merge; }}
+    set via6 {{ type ipv6_addr; flags interval; auto-merge; }}
+    chain output {{
+        type route hook output priority mangle - 10; policy accept;
+        ct mark {mark:#x} meta mark set ct mark return
+        jump session
+    }}
+    chain session {{
+    }}
+    chain nat_post {{
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname @uplink meta mark {mark:#x} masquerade
+    }}
+    chain direct_guard {{
+        oifname "lo" return
+        meta oifkind "bridge" ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} return
+        meta oifkind "bridge" ip6 daddr {{ fc00::/7, fe80::/10 }} return
+        ip daddr @via4 return
+        ip6 daddr @via6 return
+        counter drop
+    }}
+    chain direct_mss {{
+        meta mark {mark:#x} tcp flags syn tcp option maxseg size set rt mtu
+    }}
+    chain mss_post {{
+        type filter hook postrouting priority mangle; policy accept;
+        oifname @uplink goto direct_mss
+        meta mark {mark:#x} goto direct_guard
+        ct mark {mark:#x} goto direct_guard
+    }}
+}}
+"#
+        ),
+        // Replace sets atomically without dropping Steam chains, live
+        // sessions, counters or the final deny rule during a handover.
+        "update" => String::from(
+            "flush set inet novpn uplink\nflush set inet novpn via4\nflush set inet novpn via6\n",
+        ),
+        _ => return Err(invalid()),
+    };
+    script.push_str(&format!(
+        "add element inet novpn uplink {{ \"{iface}\" }}\n"
+    ));
+    for (set, values) in [("via4", v4), ("via6", v6)] {
+        if !values.is_empty() {
+            script.push_str(&format!(
+                "add element inet novpn {set} {{ {} }}\n",
+                values.join(", ")
+            ));
+        }
+    }
+    Ok(script)
+}
+
+pub fn render(op: &OsStr, mark: &OsStr, iface: &OsStr) -> io::Result<()> {
+    let mut data = String::new();
+    io::stdin().take(MAX_INPUT + 1).read_to_string(&mut data)?;
+    if data.len() as u64 > MAX_INPUT {
+        return Err(invalid());
+    }
+    let text = transaction(
+        op.to_str().ok_or_else(invalid)?,
+        mark.to_str().ok_or_else(invalid)?,
+        iface.to_str().ok_or_else(invalid)?,
+        &data,
+    )?;
+    io::stdout().write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_marked_flow_on_an_unexpected_device_can_be_dropped() {
+        let s = transaction("create", "8228", "eth0", "2.21.0.0/16\n2001:db8::1/128\n").unwrap();
+        assert!(s.contains("oifname @uplink goto direct_mss"));
+        assert!(s.contains("meta mark 0x2024 goto direct_guard"));
+        assert!(s.contains("ct mark 0x2024 goto direct_guard"));
+        assert!(s.contains("via4 { 2.21.0.0/16 }") && s.contains("via6 { 2001:db8::1/128 }"));
+        assert!(s.contains("ip6 daddr @via6 return\n        counter drop"));
+        assert_eq!(s.matches("drop").count(), 1);
+    }
+
+    #[test]
+    fn a_change_replaces_only_the_sets() {
+        let s = transaction("update", "0x9999", "wan-1.42", "").unwrap();
+        assert!(!s.contains("chain") && !s.contains("delete"));
+        assert_eq!(s.matches("flush set").count(), 3);
+        assert!(s.contains("uplink { \"wan-1.42\" }"));
+    }
+
+    #[test]
+    fn rejects_script_text_bad_marks_and_default_exceptions() {
+        for input in [
+            "0.0.0.0/0",
+            "::/0",
+            "127.0.0.1/33",
+            "192.0.2.0/24 }\nflush ruleset",
+            "a.b",
+        ] {
+            assert!(transaction("create", "0x1", "eth0", input).is_err());
+        }
+        for iface in ["", "-dev", "foo bar", "eth\"0", "waytoolongforadev"] {
+            assert!(transaction("create", "1", iface, "").is_err());
+        }
+        for mark in ["0", "0x0", "-1", "1; flush ruleset", "4294967296"] {
+            assert!(transaction("create", mark, "eth0", "").is_err());
+        }
+    }
+}

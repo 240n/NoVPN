@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh configured NoVPN domain exceptions
+ConditionPathExists=/run/novpn/domains.next
+Requisite=novpn-route.service
+After=novpn-route.service
+PartOf=novpn-route.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/novpn/novpn-core network domains
+TimeoutStartSec=50
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/novpn
+NoNewPrivileges=yes

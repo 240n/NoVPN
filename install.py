@@ -1,6 +1,6 @@
 """Install the systemd/NetworkManager edition of NoVPN."""
+
 import argparse
-import ipaddress
 import json
 import os
 import pwd
@@ -12,97 +12,112 @@ import tempfile
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent
-NET = Path('/sys/class/net')
-CONF = Path('/etc/novpn.conf')
-BACKUPS = Path('/var/backups/novpn')
-NAME = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}')
-VIRTUAL = re.compile(r'^(?:lo$|amn|tun|tap|wg|awg|tailscale|docker|veth|virbr|br-|zt|vpn|ppp|ipsec)', re.I)
+NET = Path("/sys/class/net")
+CONF = Path("/etc/novpn.conf")
+BACKUPS = Path("/var/backups/novpn")
+OLD_TIMER = Path("/etc/systemd/system/novpn-maintain.timer")
+# Retire the system modules only after the old services have stopped. They are
+# included in the same backup and rollback as the native executables.
+RETIRED = tuple(
+    Path("/usr/local/lib/novpn") / name
+    for name in ("novpn-bpf", "network.py", "traffic.py", "game_state.py", "torrent.py")
+)
+# Source checkout and extracted installer both carry the same selector.
+sys.path.insert(0, str(SRC / "lib"))
+sys.path.insert(0, str(SRC / "packaging"))
+import build_gui
+import build_native
+from network import (
+    DNS,
+    NAME,
+    bind_dns,
+    check_policy,
+    detect,
+    families,
+    install_lock,
+    output,
+    settings,
+)
+from network import select_interface as select_interface
 
 
-def output(*args):
-    return sp.check_output(args, text=True).strip()
-
-
-def select_interface(routes, links, physical, requested=None):
-    """Use the lowest-metric live physical default route, never a VPN default."""
-    devices = {link['ifname']: link for link in links}
-    choices = {}
-    for route in routes:
-        name = route.get('dev', '')
-        link = devices.get(name, {})
-        if not NAME.fullmatch(name) or VIRTUAL.match(name) or name not in physical:
-            continue
-        if link.get('link_type') != 'ether' or link.get('linkinfo', {}).get('info_kind') not in (None, 'wireless'):
-            continue
-        if 'UP' not in link.get('flags', []) or link.get('operstate') != 'UP':
-            continue
-        if route.get('dst') not in ('default', '0.0.0.0/0') or route.get('type', 'unicast') != 'unicast':
-            continue
-        if {'linkdown', 'dead'}.intersection(route.get('flags', [])):
-            continue
-        try:
-            gw = ipaddress.IPv4Address(route.get('gateway', ''))
-        except ValueError:
-            continue
-        if gw.is_loopback or gw.is_unspecified or gw.is_multicast:
-            continue
-        metric = int(route.get('metric', 0))
-        choices[name] = min(choices.get(name, metric), metric)
-    if requested is not None:
-        if requested not in choices:
-            raise ValueError('Указанный интерфейс не имеет активного физического маршрута IPv4 со шлюзом.')
-        return requested
-    if not choices:
-        raise ValueError('Не найден Ethernet или Wi-Fi со шлюзом IPv4. Проверьте сеть и таблицу main.')
-    best = sorted(name for name, metric in choices.items() if metric == min(choices.values()))
-    if len(best) != 1:
-        raise ValueError('Одинаковая метрика. Выберите --iface из списка: ' + ', '.join(best))
-    return best[0]
-
-
-def detect(requested=None):
-    routes = json.loads(output('ip', '-j', '-4', 'route', 'show', 'table', 'main', 'default'))
-    links = json.loads(output('ip', '-j', '-d', 'link', 'show'))
-    physical = {p.name for p in NET.iterdir() if (p/'device').exists()}
-    return select_interface(routes, links, physical, requested)
-
-
-def config(text, name):
+def config(text, name, manual=False):
     if not NAME.fullmatch(name):
-        raise ValueError('Некорректное имя интерфейса')
-    key = re.compile(r'(?m)^[ \t]*(?:export[ \t]+)?NOVPN_IFACE=.*$')
+        raise ValueError("Некорректное имя интерфейса")
+    key = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?NOVPN_IFACE=.*$")
     if len(key.findall(text)) > 1:
-        raise ValueError('В novpn.conf несколько значений NOVPN_IFACE. Оставьте одно.')
+        raise ValueError("В novpn.conf несколько значений NOVPN_IFACE. Оставьте одно.")
     if key.search(text):
-        text = key.sub('NOVPN_IFACE=' + name, text)
+        text = key.sub("NOVPN_IFACE=" + name, text)
     else:
-        text = text.rstrip() + '\nNOVPN_IFACE=' + name + '\n'
-    defaults = (SRC/'novpn.conf').read_text()
+        text = text.rstrip() + "\nNOVPN_IFACE=" + name + "\n"
+    defaults = (SRC / "novpn.conf").read_text()
     for line in defaults.splitlines():
-        if line.startswith('NOVPN_'):
-            field = line.split('=', 1)[0]
-            if not re.search(r'(?m)^[ \t]*(?:export[ \t]+)?' + field + '=', text):
-                text = text.rstrip() + '\n' + line + '\n'
+        if line.startswith("NOVPN_"):
+            field = line.split("=", 1)[0]
+            if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?" + field + "=", text):
+                text = text.rstrip() + "\n" + line + "\n"
+    if manual:
+        text = re.sub(r"(?m)^[ \t]*(?:export[ \t]+)?NOVPN_AUTO_IFACE=.*$", "NOVPN_AUTO_IFACE=0", text)
+    settings(text)
     return text
 
 
-def payload(name, existing=None):
-    cfg = config((SRC/'novpn.conf').read_text() if existing is None else existing, name)
-    dns = (SRC/'novpn-dns.conf.in').read_text().replace('{{IFACE}}', name)
-    files = {CONF: (cfg.encode(), 0o644), Path('/etc/novpn-dns.conf'): (dns.encode(), 0o644)}
-    for tool in ('novpn', 'viavpn', 'novpn-desktop'):
-        files[Path('/usr/local/bin')/tool] = ((SRC/'bin'/tool).read_bytes(), 0o755)
-    for tool in ('novpn-route', 'novpn-bpf', 'novpn-dns-rules', 'novpn-steam-watch',
-                 'novpn-steam-shell', 'steam-bridge'):
-        files[Path('/usr/local/lib/novpn')/tool] = ((SRC/'bin'/tool).read_bytes(), 0o755)
-    for folder, names in [('system', ['novpn-route.service', 'novpn-dns.service',
-                                       'novpn-mark@.service', 'novpn-steam@.service']),
-                          ('user', ['novpn.slice', 'novpn-anchor.service'])]:
+def payload(name, existing=None, manual=False, existing_dns=None):
+    cfg = config((SRC / "novpn.conf").read_text() if existing is None else existing, name, manual)
+    dns = (SRC / "novpn-dns.conf.in").read_text().replace("{{IFACE}}", name)
+    if existing_dns is not None:
+        dns = bind_dns(existing_dns, name)
+    files = {CONF: (cfg.encode(), 0o644), DNS: (dns.encode(), 0o644)}
+    for tool in ("novpn", "viavpn", "novpn-desktop"):
+        files[Path("/usr/local/bin") / tool] = ((SRC / "bin" / tool).read_bytes(), 0o755)
+    for tool in (
+        "novpn-route",
+        "novpn-dns-rules",
+        "novpn-steam-watch",
+        "novpn-steam-shell",
+        "steam-bridge",
+    ):
+        files[Path("/usr/local/lib/novpn") / tool] = ((SRC / "bin" / tool).read_bytes(), 0o755)
+    version = (SRC / "VERSION").read_text().strip()
+    for binary, (dest, _, _) in build_native.PROGRAMS.items():
+        files[dest] = (build_native.payload(version, binary), 0o755)
+    files[Path("/usr/local/lib/novpn/VERSION")] = ((version + "\n").encode(), 0o644)
+    files[Path("/usr/local/lib/novpn/rules.py")] = ((SRC / "gui/rules.py").read_bytes(), 0o644)
+    files[Path("/usr/local/bin/novpn-manager")] = (build_gui.package(version), 0o755)
+    files[Path("/usr/local/share/applications/novpn-manager.desktop")] = (
+        (SRC / "gui/novpn-manager.desktop").read_bytes(),
+        0o644,
+    )
+    files[Path("/usr/local/share/icons/hicolor/scalable/apps/novpn-manager.svg")] = (
+        (SRC / "gui/logo.svg").read_bytes(),
+        0o644,
+    )
+    for folder, names in [
+        (
+            "system",
+            [
+                "novpn-route.service",
+                "novpn-dns.service",
+                "novpn-mark@.service",
+                "novpn-steam@.service",
+                "novpn-network.service",
+                "novpn-domains.service",
+                "novpn-maintain.service",
+                "novpn-resume.service",
+                "novpn-traffic@.service",
+                "novpn-traffic@.socket",
+                "novpn-torrent@.socket",
+                "novpn-torrent@.service",
+            ],
+        ),
+        ("user", ["novpn.slice", "novpn-systemdns.slice", "novpn-anchor.service"]),
+    ]:
         for unit in names:
-            path = Path('systemd')/folder/unit
-            files[Path('/etc')/path] = ((SRC/path).read_bytes(), 0o644)
-    hook = Path('/etc/NetworkManager/dispatcher.d/50-novpn')
-    files[hook] = ((SRC/'networkmanager'/hook.name).read_bytes(), 0o755)
+            path = Path("systemd") / folder / unit
+            files[Path("/etc") / path] = ((SRC / path).read_bytes(), 0o644)
+    hook = Path("/etc/NetworkManager/dispatcher.d/50-novpn")
+    files[hook] = ((SRC / "networkmanager" / hook.name).read_bytes(), 0o755)
     return files
 
 
@@ -120,137 +135,290 @@ def put(path, data, mode):
 
 
 def system(*args, check=True):
-    return sp.run(['systemctl', *args], check=check).returncode == 0
+    return sp.run(["systemctl", *args], check=check).returncode == 0
 
 
 def preflight(files):
+    import ctypes
+
+    for library in ("libjansson.so.4", "libidn2.so.0"):
+        try:
+            ctypes.CDLL(library)
+        except OSError as exc:
+            raise ValueError("Не удалось загрузить " + library) from exc
     for p in files:
         if p.is_symlink() or (p.exists() and not p.is_file()):
-            raise ValueError('Неожиданный тип файла: ' + str(p))
-    if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
-        raise ValueError('Требуется cgroup v2.')
-    if not system('is-active', '--quiet', 'systemd-resolved.service', check=False):
-        raise ValueError('Для прямого DNS нужен работающий systemd-resolved.')
-    if not system('is-active', '--quiet', 'NetworkManager.service', check=False):
-        raise ValueError('Требуется NetworkManager.')
-    if not system('is-active', '--quiet', 'novpn-dns.service', check=False):
-        if output('ss', '-Hlnut', 'src 127.0.0.55 and sport = :53'):
-            raise ValueError('Адрес прямого DNS уже занят.')
-    dns = files[Path('/etc/novpn-dns.conf')][0]
-    sp.run(['dnsmasq', '--test', '--conf-file=-'], input=dns, check=True)
-    sp.run(['sh', '-n'], input=files[CONF][0], check=True)
-    if not Path('/etc/systemd/system/novpn-route.service').exists():
-        settings = files[CONF][0].decode()
-        def number(field):
-            value = re.search(r'(?m)^' + field + r'=(\d+)\s*$', settings)
-            if not value:
-                raise ValueError('Проверьте параметр ' + field)
-            return int(value[1])
-        prio, table = number('NOVPN_PRIO'), number('NOVPN_TABLE')
-        if not (2 <= prio < 32765 and 1 <= table <= 251):
-            raise ValueError('Выберите свободные NOVPN_PRIO и NOVPN_TABLE.')
-        for af in ('-4', '-6'):
-            if af == '-6' and not Path('/proc/sys/net/ipv6').exists():
-                continue
-            rules = json.loads(output('ip', '-j', '-N', af, 'rule', 'show'))
-            routes = json.loads(output('ip', '-j', '-N', af, 'route', 'show', 'table', 'all'))
-            if any(abs(r.get('priority', -10) - prio) <= 1 for r in rules):
-                raise ValueError('Занят приоритет правил маршрутизации NoVPN.')
-            if any(str(r.get('table')) == str(table) for r in rules + routes):
-                raise ValueError('Таблица маршрутизации NoVPN уже используется.')
+            raise ValueError("Неожиданный тип файла: " + str(p))
+    if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+        raise ValueError("Требуется cgroup v2.")
+    if not system("is-active", "--quiet", "systemd-resolved.service", check=False):
+        raise ValueError("Для прямого DNS нужен работающий systemd-resolved.")
+    if not system("is-active", "--quiet", "NetworkManager.service", check=False):
+        raise ValueError("Требуется NetworkManager.")
+    if not system("is-active", "--quiet", "novpn-dns.service", check=False):
+        if output("ss", "-Hlnut", "src 127.0.0.55 and sport = :53"):
+            raise ValueError("Адрес прямого DNS уже занят.")
+    dns = files[Path("/etc/novpn-dns.conf")][0]
+    sp.run(["dnsmasq", "--test", "--conf-file=-"], input=dns, check=True)
+    # The kit already includes a validated ELF. When building from source,
+    # check the same compiled payload in a private directory.
+    if (SRC / "native/src/main.rs").is_file():
+        with tempfile.TemporaryDirectory(prefix="novpn-preflight-") as tmp:
+            core = Path(tmp) / "novpn-core"
+            core.write_bytes(files[build_native.CORE_DEST][0])
+            core.chmod(0o700)
+            sp.run([core, "--check-config"], input=files[CONF][0], check=True, timeout=6)
+    else:
+        sp.run(
+            [SRC / build_native.CORE_BINARY, "--check-config"], input=files[CONF][0], check=True, timeout=6
+        )
+    active = Path("/etc/systemd/system/novpn-route.service").exists() and system(
+        "is-active", "--quiet", "novpn-route.service", check=False
+    )
+    legacy = not (build_native.CORE_DEST.is_file() or Path("/usr/local/lib/novpn/network.py").is_file())
+    cfg = settings(files[CONF][0].decode())
+    if active and legacy and CONF.is_file():
+        cfg["IFACE"] = settings(CONF.read_text())["IFACE"]
+    for version in families():
+        rules = json.loads(output("ip", "-j", "-N", f"-{version}", "rule", "show"))
+        routes = json.loads(output("ip", "-j", "-N", f"-{version}", "route", "show", "table", "all"))
+        check_policy(cfg, rules, routes, version, active, legacy)
+
+
+def other_sessions(uid):
+    """The shared routing service also stops active instances of other logged-in users."""
+    sessions = []
+    for directory in Path("/run/user").glob("[0-9]*"):
+        if not directory.name.isdecimal() or int(directory.name) in (0, uid):
+            continue
+        other = int(directory.name)
+        if not system("is-active", "--quiet", f"user@{other}.service", check=False):
+            continue
+        units = [
+            f"novpn-mark@{other}.service",
+            f"novpn-steam@{other}.service",
+            f"novpn-traffic@{other}.socket",
+            f"novpn-torrent@{other}.socket",
+        ]
+        active = [u for u in units if system("is-active", "--quiet", u, check=False)]
+        if active:
+            session = ("--user", "-M", pwd.getpwuid(other).pw_name + "@")
+            running = system(*session, "is-active", "--quiet", "novpn-anchor.service", check=False)
+            sessions.append((other, session, running, active))
+    return sessions
+
+
+def resume_sessions(sessions, check=True):
+    for uid, session, running, active in sessions:
+        if not system("is-active", "--quiet", f"user@{uid}.service", check=False):
+            continue
+        system(*session, "daemon-reload", check=check)
+        if running:
+            system(*session, "restart", "novpn-anchor.service", check=check)
+        system("start", *active, check=check)
 
 
 def apply(files, user):
     uid = user.pw_uid
-    units = ['novpn-route.service', 'novpn-dns.service',
-             f'novpn-mark@{uid}.service', f'novpn-steam@{uid}.service']
-    anchor = 'novpn-anchor.service'
-    session = ('--user', '-M', user.pw_name + '@')
-    logged = system('is-active', '--quiet', f'user@{uid}.service', check=False)
-    active = [u for u in units if system('is-active', '--quiet', u, check=False)]
-    enabled = [u for u in units if system('is-enabled', '--quiet', u, check=False)]
-    anchored = system('--global', 'is-enabled', '--quiet', anchor, check=False)
-    running = logged and system(*session, 'is-active', '--quiet', anchor, check=False)
+    # Older installs enabled a timer in novpn-route.service.wants. Preserve
+    # both the unit and its enable/running state for transactional rollback.
+    retire = build_native.NET_DEST in files and (OLD_TIMER.exists() or OLD_TIMER.is_symlink())
+    if retire and (OLD_TIMER.is_symlink() or not OLD_TIMER.is_file()):
+        raise ValueError("Неожиданный тип файла: " + str(OLD_TIMER))
+    old_active = retire and system("is-active", "--quiet", OLD_TIMER.name, check=False)
+    old_enabled = retire and system("is-enabled", "--quiet", OLD_TIMER.name, check=False)
+    removed = []
+    if build_native.CORE_DEST in files:
+        for path in RETIRED:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError("Неожиданный тип файла: " + str(path))
+            if path.exists():
+                removed.append(path)
+    managed = [*files, *removed]
+    if retire:
+        managed.append(OLD_TIMER)
+    units = [
+        "novpn-route.service",
+        "novpn-dns.service",
+        f"novpn-mark@{uid}.service",
+        f"novpn-steam@{uid}.service",
+        "novpn-network.service",
+        "novpn-resume.service",
+        f"novpn-traffic@{uid}.socket",
+        f"novpn-torrent@{uid}.socket",
+    ]
+    anchor = "novpn-anchor.service"
+    session = ("--user", "-M", user.pw_name + "@")
+    logged = system("is-active", "--quiet", f"user@{uid}.service", check=False)
+    active = [u for u in units if system("is-active", "--quiet", u, check=False)]
+    others = other_sessions(uid)
+    enabled = [u for u in units if system("is-enabled", "--quiet", u, check=False)]
+    anchored = system("--global", "is-enabled", "--quiet", anchor, check=False)
+    running = logged and system(*session, "is-active", "--quiet", anchor, check=False)
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if BACKUPS.is_symlink() or BACKUPS.stat().st_uid != os.geteuid() or BACKUPS.stat().st_mode & 0o077:
-        raise ValueError('Проверьте владельца и права каталога ' + str(BACKUPS))
-    backup = Path(tempfile.mkdtemp(prefix='before-', dir=BACKUPS))
-    for path in files:
+        raise ValueError("Проверьте владельца и права каталога " + str(BACKUPS))
+    backup = Path(tempfile.mkdtemp(prefix="before-", dir=BACKUPS))
+    for path in managed:
         if path.exists():
-            dest = backup/path.relative_to('/')
+            dest = backup / path.relative_to("/")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, dest)
-    print('Резервная копия системных файлов:', backup, flush=True)
+    print("Резервная копия системных файлов:", backup, flush=True)
     try:
+        if old_active:
+            system("stop", OLD_TIMER.name)
+        if old_enabled:
+            system("disable", OLD_TIMER.name)
+        if retire:
+            # The old oneshot had no PartOf= relation to the route unit.
+            system("stop", "novpn-maintain.service")
+        for _, _, _, instances in others:
+            system("stop", *reversed(instances))
         for u in reversed(active):
-            system('stop', u)
+            system("stop", u)
+        if retire:
+            OLD_TIMER.unlink()
+        for path in removed:
+            path.unlink()
         for path, (data, mode) in files.items():
             put(path, data, mode)
-        system('daemon-reload')
-        system('enable', *units)
-        system('--global', 'enable', anchor)
-        system('start', *units[:2])
+        if build_native.DEST in files:
+            build_native.verify_installed(files[Path("/usr/local/lib/novpn/VERSION")][0].decode().strip())
+        system("daemon-reload")
+        system("enable", *units)
+        system("--global", "enable", anchor)
+        system("start", *units[:2], "novpn-network.service")
         if logged:
-            system(*session, 'daemon-reload')
-            system(*session, 'start', anchor)
-            system('start', *units[2:])
-            system('is-active', '--quiet', units[2])
-        system('is-active', '--quiet', units[0])
-        system('is-active', '--quiet', units[1])
+            system(*session, "daemon-reload")
+            system(*session, "restart", anchor)
+            system("start", *units[2:4], *units[-2:])
+            system("is-active", "--quiet", units[2])
+        system("is-active", "--quiet", units[0])
+        system("is-active", "--quiet", units[1])
+        system("is-active", "--quiet", "novpn-network.service")
+        if logged:
+            for unit in units[-2:]:
+                system("is-active", "--quiet", unit)
+            if settings(files[CONF][0].decode()).get("STEAM_GAMES", "1") == "1":
+                system("is-active", "--quiet", units[3])
+        resume_sessions(others)
         # Install the bridge with the user's own permissions, never as root in HOME.
-        sp.run(['runuser', '-u', user.pw_name, '--', 'install', '-D', '-m755',
-                '--backup=numbered', '/usr/local/lib/novpn/steam-bridge',
-                str(Path(user.pw_dir)/'.local/bin/novpn-steam-shell')], check=True)
+        sp.run(
+            [
+                "runuser",
+                "-u",
+                user.pw_name,
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "/usr/local/lib/novpn/rules.py",
+                "--install-bridge",
+            ],
+            check=True,
+        )
     except (Exception, KeyboardInterrupt):
-        print('Ошибка установки. Возвращаю предыдущие системные файлы.', file=sys.stderr)
+        print("Ошибка установки. Возвращаю предыдущие системные файлы.", file=sys.stderr)
+        for _, _, _, instances in others:
+            system("stop", *reversed(instances), check=False)
         for u in reversed(units):
-            system('stop', u, check=False)
+            system("stop", u, check=False)
             if u not in enabled:
-                system('disable', u, check=False)
+                system("disable", u, check=False)
         if logged and not running:
-            system(*session, 'stop', anchor, check=False)
+            system(*session, "stop", anchor, check=False)
         if not anchored:
-            system('--global', 'disable', anchor, check=False)
-        for path in files:
-            old = backup/path.relative_to('/')
+            system("--global", "disable", anchor, check=False)
+        for path in managed:
+            old = backup / path.relative_to("/")
             if old.exists():
                 put(path, old.read_bytes(), old.stat().st_mode & 0o777)
             else:
                 path.unlink(missing_ok=True)
-        system('daemon-reload', check=False)
+        system("daemon-reload", check=False)
+        if old_enabled:
+            system("enable", OLD_TIMER.name, check=False)
         if logged:
-            system(*session, 'daemon-reload', check=False)
+            system(*session, "daemon-reload", check=False)
+            if running:
+                system(*session, "restart", anchor, check=False)
         for u in active:
-            system('start', u, check=False)
+            system("start", u, check=False)
+        if old_active:
+            system("start", OLD_TIMER.name, check=False)
+        resume_sessions(others, check=False)
         raise
 
 
+def confirm_state(expected, check):
+    state = output("bash", str(SRC / "install.sh"), "--state")
+    labels = {
+        "installed": "Обнаружена установленная версия NoVPN.",
+        "config": "Сохранился файл настроек NoVPN. Он будет использован при установке.",
+        "fresh": "Новая установка NoVPN.",
+    }
+    if state not in labels or (expected is not None and state != expected):
+        raise ValueError("Состояние NoVPN изменилось. Запустите установщик заново.")
+    print(labels[state], flush=True)
+    if check or expected is not None or state == "fresh":
+        return
+    question = "Обновить NoVPN?" if state == "installed" else "Установить NoVPN с этими настройками?"
+    try:
+        reply = input(question + " [y/N] ")
+    except EOFError:
+        reply = ""
+    if reply.strip().lower() not in ("y", "yes", "д", "да"):
+        raise SystemExit("Отменено. Система не изменена.")
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Установка или обновление NoVPN')
-    parser.add_argument('--check', action='store_true', help='проверить без записи файлов')
-    parser.add_argument('--iface', metavar='NAME', help='явно выбрать физический интерфейс')
+    parser = argparse.ArgumentParser(description="Установка или обновление NoVPN")
+    parser.add_argument("--check", action="store_true", help="проверить без записи файлов")
+    parser.add_argument("--iface", metavar="NAME", help="явно выбрать физический интерфейс")
+    parser.add_argument(
+        "--confirmed-state", choices=("fresh", "config", "installed"), help=argparse.SUPPRESS
+    )
     args = parser.parse_args()
     if not args.check and os.geteuid() != 0:
-        parser.error('Используйте sudo bash install.sh или bash install.sh --check')
-    for tool in ('ip', 'nft', 'systemctl', 'systemd-run', 'ss', 'dnsmasq', 'runuser', 'install'):
+        parser.error("Используйте sudo bash install.sh или bash install.sh --check")
+    if args.check:
+        run_install(args)
+    else:
+        with install_lock():
+            run_install(args)
+
+
+def run_install(args):
+    confirm_state(args.confirmed_state, args.check)
+    for tool in ("ip", "nft", "systemctl", "systemd-run", "ss", "dnsmasq", "runuser", "install", "getent"):
         if not shutil.which(tool):
-            raise ValueError('Не найдена команда ' + tool)
-    name = detect(args.iface)
-    print('Интерфейс NoVPN:', name, flush=True)
-    files = payload(name, CONF.read_text() if CONF.exists() else None)
+            raise ValueError("Не найдена команда " + tool)
+    for path in (CONF, DNS):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Неожиданный тип файла: " + str(path))
+        if path.exists() and (path.stat().st_uid != 0 or path.stat().st_mode & 0o022):
+            raise ValueError("Проверьте владельца и права " + str(path))
+    existing = CONF.read_text() if CONF.exists() else None
+    old = settings(existing) if existing else {}
+    pin = old.get("IFACE") if old.get("AUTO_IFACE") == "0" else None
+    name = detect(args.iface or pin, current=old.get("IFACE"))
+    print("Интерфейс NoVPN:", name, flush=True)
+    if not os.access("/usr/bin/bwrap", os.X_OK) or old.get("BPF") == "0":
+        print("Для отдельного режима торрентов нужны bubblewrap и NOVPN_BPF=1.", flush=True)
+    files = payload(name, existing, args.iface is not None, DNS.read_text() if DNS.exists() else None)
     preflight(files)
     if args.check:
-        print('Проверка пройдена. Система не изменена.')
+        print("Проверка пройдена. Система не изменена.")
         return
-    user = pwd.getpwuid(int(os.environ.get('NOVPN_UID') or os.environ.get('SUDO_UID') or 0))
+    user = pwd.getpwuid(int(os.environ.get("NOVPN_UID") or os.environ.get("SUDO_UID") or 0))
     if not user.pw_uid:
-        parser.error('Запустите через sudo от обычного пользователя или задайте NOVPN_UID.')
+        raise ValueError("Запустите через sudo от обычного пользователя или задайте NOVPN_UID.")
     apply(files, user)
-    print('Готово. Полностью закройте Steam и запустите novpn steam.')
+    print("Готово. Полностью закройте Steam и запустите novpn steam.")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError, sp.CalledProcessError) as err:
-        sys.exit('NoVPN: ' + str(err))
+        sys.exit("NoVPN: " + str(err))

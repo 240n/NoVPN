@@ -1,37 +1,3 @@
 #!/bin/sh
-# Called before steam-launch-wrapper, while still in novpn.slice.
-# Steam Runtime mounts the host's /etc under /run/host.
-conf=/etc/novpn.conf
-if [ -r /run/host/etc/novpn.conf ]; then conf=/run/host/etc/novpn.conf; fi
-NOVPN_STEAM_GAMES=1
-NOVPN_STEAM_VIA_VPN=
-if [ -r "$conf" ]; then . "$conf"; fi
-if [ "$#" -eq 1 ]; then set -- -c "$1"; fi
-if [ "${1-}" = -c ] && [ "$#" -ge 2 ] && [ "${NOVPN_ROUTE-}" = direct ]; then
-    shift
-    cmd=$1
-    shift
-    # In the Steam container neither systemd-run nor the host /usr/local/bin
-    # is on PATH. Let Steam itself create the unmarked scope for viavpn.
-    route=direct
-    [ "$NOVPN_STEAM_GAMES" = 1 ] || route=vpn
-    for id in $NOVPN_STEAM_VIA_VPN; do
-        if [ "$id" = "${SteamAppId:-${SteamGameId:-}}" ]; then route=vpn; fi
-    done
-    case "$cmd" in
-        'viavpn '*|'/usr/local/bin/viavpn '*) route=vpn; cmd=${cmd#* } ;;
-        'novpn '*|'/usr/local/bin/novpn '*) route=direct; cmd=${cmd#* } ;;
-    esac
-    export NOVPN_ROUTE="$route"
-    if [ "$route" = direct ]; then
-        if [ -n "${NOVPN_IFACE:-}" ]; then
-            export SYSTEMD_NSS_RESOLVE_INTERFACE="$NOVPN_IFACE"
-        fi
-        export STEAM_LAUNCH_WRAPPER_SCOPE=0
-    else
-        unset SYSTEMD_NSS_RESOLVE_INTERFACE
-        export STEAM_LAUNCH_WRAPPER_SCOPE=1
-    fi
-    exec /bin/sh -c "$cmd" "$@"
-fi
-exec /bin/sh "$@"
+# Old user bridges call this path, including under /run/host.
+exec "${0%/*}/novpn-first" --steam "$@"

@@ -8,7 +8,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/lib/novpn/novpn-route start
 ExecStop=/usr/local/lib/novpn/novpn-route stop
-ExecReload=/usr/local/lib/novpn/novpn-route sync-gw
+ExecReload=/usr/bin/systemctl --no-block start novpn-maintain.service
 
 [Install]
 WantedBy=multi-user.target

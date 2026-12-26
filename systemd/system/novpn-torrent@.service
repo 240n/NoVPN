@@ -1,0 +1,22 @@
+[Unit]
+Description=Restrict new NoVPN torrent scopes for UID %i to the current physical uplink
+Requires=novpn-torrent@%i.socket novpn-mark@%i.service
+After=novpn-torrent@%i.socket novpn-mark@%i.service
+BindsTo=user@%i.service
+PartOf=novpn-route.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/novpn/novpn-core torrent serve %i
+Environment=PATH=/usr/bin:/bin
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_PERFMON
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+UMask=0077

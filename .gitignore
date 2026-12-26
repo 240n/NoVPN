@@ -8,3 +8,9 @@ __pycache__/
 .env*
 
 /dist/
+
+/native/target/
+/native/novpn-steam-rs
+/native/novpn-first
+/native/novpn-net-watch
+/native/novpn-core

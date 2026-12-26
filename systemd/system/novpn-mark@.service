@@ -4,6 +4,7 @@
 [Unit]
 Description=novpn: mark traffic from novpn.slice of UID %i
 Requires=novpn-route.service
+PartOf=novpn-route.service
 After=novpn-route.service user@%i.service
 BindsTo=user@%i.service
 

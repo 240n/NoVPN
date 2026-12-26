@@ -1,0 +1,215 @@
+"""Traffic measurement, isolation and user-facing diagnostic checks."""
+
+import json
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "gui")]
+import diagnostics as diag
+import monitor as ui
+import traffic
+import reference_meter
+
+
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.meter = ui.LiveMeter()
+        self.addCleanup(self.meter.close)
+        self.scope = "novpn-42.scope"
+        self.meter.rows = {self.scope: dict(scope=self.scope, title="app", mode="direct")}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_scopes_are_limited_to_invoking_user(self):
+        names = [
+            "novpn.slice/novpn-1.scope",
+            "novpn.slice/novpn-torrent-70123456789a9bcd.scope",
+            "novpn.slice/novpn-systemdns.slice/novpn-2.scope",
+            "app.slice/viavpn-3.scope",
+            "app.slice/app-steam-app123-5.scope",
+        ]
+        for user in [7, 42]:
+            base = self.tmp / f"user.slice/user-{user}.slice/user@{user}.service"
+            for path in names + [
+                "app.slice/novpn-4.scope",
+                "novpn.slice/viavpn-2.scope",
+                "app.slice/other.scope",
+            ]:
+                (base / path).mkdir(parents=True)
+        (base / "app.slice/viavpn-10.scope").symlink_to(base / "app.slice/viavpn-3.scope")
+        paths = traffic.scopes(42, self.tmp)
+        self.assertEqual(set(paths), {Path(s).name for s in names})
+        self.assertTrue(all("user-42.slice/" in name for name, ino in paths.values()))
+        with self.assertRaises(ValueError):
+            traffic.scopes("../1", self.tmp)
+
+    def test_socket_inode_not_counted_twice(self):
+        lines = "pid=500,pid=501 ino:50 bytes_sent:33 bytes_received:100\npid=500 ino:50 bytes_sent:33 bytes_received:100\npid=666 ino:51 bytes_received:9999"
+        result = ui.tcp_counters(lines, {"500": self.scope, "501": self.scope})
+        self.assertEqual(result, {(self.scope, "50"): (100, 33)})
+
+    def sample(self, second, rx, tx, wan, gen="1"):
+        return self.meter.update(
+            dict(time=second, iface="lan", generation=gen, values={self.scope: dict(rx=rx, tx=tx, wan=wan)})
+        )
+
+    def test_rates_and_observed_interfaces(self):
+        first = self.sample(1, 0, 0, 0)
+        self.assertFalse(first["measured"])
+        second = self.sample(3, 4096, 1024, 1024)
+        self.assertEqual(second["rx"], "2,0 КиБ/с")
+        self.assertEqual(second["tx"], "512 Б/с")
+        self.assertEqual(second["items"][0]["path"], "lan")
+        self.assertEqual(self.sample(4, 4096, 4096, 2048)["items"][0]["path"], "Несколько путей")
+        self.assertEqual(self.sample(5, 4096, 8192, 2048)["items"][0]["path"], "Другой интерфейс")
+        self.assertEqual(self.sample(6, 4096, 8192, 2048)["items"][0]["path"], "")
+        self.assertFalse(self.sample(7, 10000, 9200, 8000, "2")["measured"])
+        self.assertFalse(self.sample(50, 15000, 10000, 9000, "2")["measured"])
+
+    def test_history_cleanup(self):
+        for i in range(100):
+            last = self.sample(i, i, i, i)
+        self.assertEqual(len(last["history"]), 60)
+        self.assertEqual(len(last["items"][0]["history"]), 60)
+        self.meter.rows = {}
+        self.sample(100, 0, 0, 0)
+        self.assertNotIn(self.scope, self.meter.history)
+        self.meter.close()
+        self.assertFalse(self.meter.history)
+
+    def test_tcp_fallback_ignores_initial_totals_and_closed_sockets(self):
+        self.meter.owners = {"2": self.scope}
+        start = "pid=2 ino:3 bytes_sent:20000 bytes_received:30000"
+        next_line = "pid=2 ino:3 bytes_sent:20020 bytes_received:30001"
+        with (
+            patch.object(ui.sp, "check_output", side_effect=[start, next_line, "", start]),
+            patch.object(ui.time, "monotonic", side_effect=[1, 2, 3, 4]),
+        ):
+            first = self.meter.update(self.meter.fallback())
+            self.assertFalse(first["measured"])
+            sample = self.meter.update(self.meter.fallback())
+            self.assertEqual(sample["source"], "tcp")
+            self.assertEqual(sample["rx"], "1 Б/с")
+            self.assertEqual(sample["tx"], "20 Б/с")
+            for _ in range(2):
+                sample = self.meter.update(self.meter.fallback())
+                self.assertEqual(sample["rx"], "0 Б/с")
+                self.assertEqual(sample["tx"], "0 Б/с")
+
+    def test_kernel_json_counters(self):
+        paths = {"b": ("second.scope", 7), "a": ("first.scope", 6)}
+        doc = {
+            "nftables": [
+                dict(rule=dict(comment=name, expr=[dict(counter=dict(bytes=i))]))
+                for i, name in enumerate(["rx0", "tx0", "wan0", "rx1", "tx1", "wan1", "wan2", "foreign"])
+            ]
+        }
+        self.assertEqual(
+            reference_meter.counters(doc, paths), dict(a=dict(rx=0, tx=1, wan=2), b=dict(rx=3, tx=4, wan=5))
+        )
+        script = reference_meter.program("novpn_meter_7", paths, "lan")
+        self.assertIn('oifname "lan"', script)
+        self.assertNotIn("mark set", script)
+        self.assertNotIn("drop", script)
+
+    def test_native_wire_format_and_eof(self):
+        # The real service is exercised in tests/kernel_guest.py including
+        # counter deletion, regeneration, peer isolation and final cleanup.
+        sample = dict(generation="test", time=5, iface="wifi", devices=[], values={})
+        client, server = socket.socketpair()
+        with client, server:
+            self.meter.sock = client
+            server.sendall((json.dumps(sample) + "\n").encode())
+            with patch.object(Path, "is_socket", return_value=True):
+                self.assertEqual(self.meter.full(), sample)
+            self.meter.close()
+            self.assertEqual(server.recv(100), b"")
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_ping_loss(self):
+        self.assertEqual(
+            diag.ping_summary(
+                "6 packets transmitted, 6 received, 0% packet loss\nrtt min/avg/max/mdev = 7.9/9.154/11.2/0.048 ms"
+            ),
+            "9,2 мс  ·  потери 0%",
+        )
+        self.assertEqual(diag.ping_summary("100% packet loss"), "Нет ответов  ·  потери 100%")
+        self.assertEqual(diag.ping_summary("error"), "Нет результата")
+
+    def test_no_arbitrary_destinations(self):
+        for action, target in [("ping", "127.0.0.1"), ("probe", "1.1.1.1")]:
+            with patch.object(diag, "sample_path") as proc, self.assertRaises(ValueError):
+                diag.compare(action, target)
+            proc.assert_not_called()
+        with patch.object(diag, "output") as run, self.assertRaises(ValueError):
+            diag.inspect_route("invalid; other")
+        run.assert_not_called()
+
+    def test_route_marks_and_family(self):
+        with patch.object(diag, "output", return_value='[{"dev":"lan"}]') as run:
+            self.assertEqual(diag.route("0x2024", "2001:db8::1"), "lan")
+            self.assertIn("-6", run.call_args.args)
+            self.assertIn("0x2024", run.call_args.args)
+            self.assertEqual(diag.route("not-a-mark"), "")
+            self.assertEqual(run.call_count, 1)
+
+    def test_guard_diagnostic_depends_on_installed_version(self):
+        rows = [
+            dict(priority=1000, fwmark="0x2024", table=254, suppress_prefixlen=1),
+            dict(priority=1001, fwmark="0x2024", table=100),
+        ]
+
+        def result(tag):
+            def answer(*cmd, **kwargs):
+                return json.dumps(rows) if "rule" in cmd else ""
+
+            with (
+                patch.object(diag.updates, "installed", return_value=tag),
+                patch.object(diag, "output", answer),
+                patch.object(diag, "config", return_value={}),
+            ):
+                return next(r for r in diag.extra_checks() if r["title"] == "Политика IPv4")
+
+        self.assertTrue(result("v2.1.0-rc.7")["ok"])
+        self.assertFalse(result("v2.1.0-rc.8")["ok"])
+        rows.append(dict(priority=1002, fwmark="0x2024", protocol="242", action="7"))
+        self.assertTrue(result("v2.1.0-rc.8")["ok"])
+        rows[-1]["iif"] = "tun0"
+        self.assertFalse(result("v2.1.0-rc.8")["ok"])
+
+    def test_conflict_detection(self):
+        def answer(*cmd, **kwargs):
+            if cmd[0] == "ip" and "rule" in cmd:
+                return json.dumps(
+                    [
+                        dict(priority=999, fwmark="0x88", table=300),
+                        dict(priority=1001, fwmark="0x2024", table=100),
+                    ]
+                )
+            if cmd[0] == "ip" and "link" in cmd:
+                return json.dumps([dict(ifname="amn0", flags=["UP"])])
+            if cmd[0] == "pgrep":
+                return "42"
+            return ""
+
+        with patch.object(diag, "output", answer), patch.object(diag, "config", return_value={}):
+            results = {r["title"]: r for r in diag.extra_checks()}
+        self.assertIn("пересечения", results["Политика IPv4"]["value"])
+        self.assertFalse(results["Политика IPv6"]["ok"])
+        self.assertEqual(results["Туннели"]["value"], "amn0")
+        self.assertIn("активен", results["zapret"]["value"])
+
+    def test_external_ip_response_validated(self):
+        with patch.object(
+            diag.sp, "check_output", side_effect=["198.51.100.1\n", "<h1>search</h1>"]
+        ) as cmd:
+            self.assertEqual(diag.sample_path("launcher", "ip", ""), "198.51.100.1")
+            self.assertEqual(diag.sample_path("launcher", "ip", ""), "Проверка не удалась")
+            self.assertIn("--noproxy", cmd.call_args.args[0])

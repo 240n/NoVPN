@@ -1,0 +1,86 @@
+"""Reproducible single-file Qt client. No installed Python packages are bundled."""
+
+import argparse
+import hashlib
+import io
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = b"""#!/bin/sh
+exec /usr/bin/python3 -I "$0" "$@"
+exit 1
+"""
+MAIN = """import sys
+if sys.argv[1:] == ['--version']:
+    import zipfile
+    with zipfile.ZipFile(sys.argv[0]) as z:
+        print('NoVPN Desktop', z.read('VERSION').decode().strip())
+    sys.exit(0)
+try:
+    from manager import main
+except ModuleNotFoundError as e:
+    if 'PySide6' not in e.name:
+        raise
+    import shutil, subprocess
+    msg='Для NoVPN нужны Qt 6 и PySide6. В Arch Linux установите pyside6 и qt6-declarative.'
+    if shutil.which('kdialog'):
+        subprocess.run(['kdialog','--error',msg])
+    sys.exit(msg)
+sys.exit(main())
+"""
+FILES = [
+    "gui/" + name
+    for name in (
+        "manager.py",
+        "diagnostics.py",
+        "rules.py",
+        "library.py",
+        "updates.py",
+        "monitor.py",
+        "Main.qml",
+        "logo.svg",
+    )
+]
+FILES += ["bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
+
+
+def package(version, installer_digest=""):
+    stream = io.BytesIO()
+    stream.write(HEADER)
+    with zipfile.ZipFile(stream, "w") as archive:
+
+        def add(name, data):
+            info = zipfile.ZipInfo(name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data)
+
+        add("__main__.py", MAIN)
+        add("VERSION", version + "\n")
+        add("installer.sha256", installer_digest)
+        for name in FILES:
+            path = ROOT / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(name)
+            add(path.name, path.read_bytes())
+    return stream.getvalue()
+
+
+def build(dest, version=None, installer=None):
+    dest.mkdir(parents=True, exist_ok=True)
+    target = dest / "NoVPN-Desktop.sh"
+    version = version or (ROOT / "VERSION").read_text().strip()
+    digest = hashlib.sha256(installer.read_bytes()).hexdigest() if installer else ""
+    target.write_bytes(package(version, digest))
+    target.chmod(0o755)
+    return target
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument(
+        "--installer", type=Path, help="Link this exact local installer to the portable preview."
+    )
+    args = parser.parse_args()
+    print(build(args.output, installer=args.installer))

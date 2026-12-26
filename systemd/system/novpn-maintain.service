@@ -1,0 +1,14 @@
+[Unit]
+Description=NoVPN uplink, DNS and policy reconciliation
+Requisite=novpn-route.service
+After=novpn-route.service
+PartOf=novpn-route.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/novpn/novpn-core network sync
+TimeoutStartSec=50
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/novpn
+NoNewPrivileges=yes

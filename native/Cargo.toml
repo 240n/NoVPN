@@ -1,0 +1,25 @@
+[package]
+name = "novpn-steam-watch"
+version = "2.2.0-rc.1"
+edition = "2021"
+publish = false
+description = "Per-user systemd cgroup observer for NoVPN on Linux"
+default-run = "novpn-steam-watch"
+
+[[bin]]
+name = "novpn-first"
+path = "src/first.rs"
+
+[[bin]]
+name = "novpn-net-watch"
+path = "src/net_watch.rs"
+
+[[bin]]
+name = "novpn-core"
+path = "src/sys/main.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

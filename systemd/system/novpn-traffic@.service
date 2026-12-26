@@ -1,0 +1,20 @@
+[Unit]
+Description=Count NoVPN traffic while UID %i views activity
+Requires=novpn-traffic@%i.socket
+After=novpn-traffic@%i.socket
+BindsTo=user@%i.service
+PartOf=novpn-route.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/novpn/novpn-core traffic %i
+ExecStopPost=-/usr/bin/nft destroy table inet novpn_meter_%i
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes

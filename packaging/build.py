@@ -1,58 +1,105 @@
 """Build the reproducible, self-contained Linux installer."""
+
 import argparse
 import base64
 import gzip
 import hashlib
 import io
-from pathlib import Path
 import re
 import tarfile
+import zipfile
+from pathlib import Path
+
+import build_gui
+import build_native
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = """
-install.py install.sh uninstall.sh novpn.conf novpn-dns.conf.in
-bin/novpn bin/viavpn bin/novpn-desktop bin/novpn-bpf bin/novpn-route
+install.py install.sh uninstall.sh novpn.conf novpn-dns.conf.in VERSION
+packaging/build_gui.py packaging/build_native.py gui/novpn-manager.desktop
+bin/novpn bin/viavpn bin/novpn-desktop bin/novpn-route
 bin/novpn-steam-shell bin/novpn-steam-watch bin/novpn-dns-rules bin/steam-bridge
-networkmanager/50-novpn
+lib/network.py lib/traffic.py networkmanager/50-novpn
 systemd/system/novpn-dns.service systemd/system/novpn-mark@.service
 systemd/system/novpn-route.service systemd/system/novpn-steam@.service
-systemd/user/novpn-anchor.service systemd/user/novpn.slice
+systemd/system/novpn-torrent@.socket systemd/system/novpn-torrent@.service
+systemd/system/novpn-traffic@.socket systemd/system/novpn-traffic@.service
+systemd/system/novpn-network.service systemd/system/novpn-domains.service
+systemd/system/novpn-maintain.service systemd/system/novpn-resume.service
+systemd/user/novpn-anchor.service systemd/user/novpn.slice systemd/user/novpn-systemdns.slice
 """.split()
+FILES = sorted(set(FILES + build_gui.FILES + list(build_native.PROGRAMS)))
+
+
+def build_check(version, dest):
+    binary = build_native.compile_observer(version)
+    buffer = io.BytesIO()
+    buffer.write(build_gui.HEADER)
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, data in {
+            "__main__.py": (ROOT / "packaging/observer_check.py").read_bytes(),
+            "VERSION": version + "\n",
+            "novpn-steam-rs": binary,
+            "observer.sha256": hashlib.sha256(binary).hexdigest(),
+        }.items():
+            bundle.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+    path = dest / "NoVPN-Rust-Check.sh"
+    path.write_bytes(buffer.getvalue())
+    path.chmod(0o755)
+    return path
 
 
 def build(version, dest):
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version):
-        raise ValueError('Expected vMAJOR.MINOR.PATCH')
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", version):
+        raise ValueError("Expected vMAJOR.MINOR.PATCH")
     raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name in sorted(FILES):
-            path = ROOT/name
-            if not path.is_file() or path.is_symlink():
-                raise ValueError(name)
-            data = path.read_bytes()
+            path = ROOT / name
+            if name in build_native.PROGRAMS:
+                data = build_native.payload(version, name)
+            else:
+                if not path.is_file() or path.is_symlink():
+                    raise ValueError(name)
+                data = (version + "\n").encode() if name == "VERSION" else path.read_bytes()
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
-            entry.mode = 0o755 if name.startswith(('bin/', 'networkmanager/')) or name.endswith('.sh') else 0o644
+            entry.mode = (
+                0o755
+                if name in build_native.PROGRAMS
+                or name.startswith(("bin/", "networkmanager/"))
+                or name.endswith(".sh")
+                else 0o644
+            )
             archive.addfile(entry, io.BytesIO(data))
     buf = io.BytesIO()
-    with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0, compresslevel=9) as gz:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=9) as gz:
         gz.write(raw.getvalue())
     blob = buf.getvalue()
-    template = (ROOT/'packaging'/'setup.sh.in').read_text()
-    script = template.replace('@@VERSION@@', version).replace('@@SHA256@@', hashlib.sha256(blob).hexdigest())
-    script = script.replace('@@PAYLOAD@@', base64.encodebytes(blob).decode('ascii').strip())
+    template = (ROOT / "packaging" / "setup.sh.in").read_text()
+    script = template.replace("@@VERSION@@", version).replace(
+        "@@SHA256@@", hashlib.sha256(blob).hexdigest()
+    )
+    script = script.replace("@@PAYLOAD@@", base64.encodebytes(blob).decode("ascii").strip())
     dest.mkdir(parents=True, exist_ok=True)
-    installer = dest/'NoVPN-Linux.sh'
-    installer.write_bytes(script.encode('utf-8'))
+    installer = dest / "NoVPN-Linux.sh"
+    installer.write_bytes(script.encode("utf-8"))
     installer.chmod(0o755)
     digest = hashlib.sha256(installer.read_bytes()).hexdigest()
-    (dest/'SHA256SUMS').write_text(f'{digest}  {installer.name}\n')
+    (dest / "SHA256SUMS").write_text(f"{digest}  {installer.name}\n")
+    desktop = build_gui.build(dest, version, installer)
+    desktop_hash = hashlib.sha256(desktop.read_bytes()).hexdigest()
+    with (dest / "SHA256SUMS").open("a") as sums:
+        sums.write(f"{desktop_hash}  {desktop.name}\n")
+    checker = build_check(version, dest)
+    with (dest / "SHA256SUMS").open("a") as sums:
+        sums.write(f"{hashlib.sha256(checker.read_bytes()).hexdigest()}  {checker.name}\n")
     print(version, installer, digest)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('version')
-    parser.add_argument('--output', type=Path, default=ROOT/'dist')
+    parser.add_argument("version")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     build(args.version, args.output)

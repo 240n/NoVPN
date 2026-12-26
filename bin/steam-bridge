@@ -1,7 +1,44 @@
 #!/bin/sh
 # Steam Runtime exposes the host system under /run/host.
 for helper in /run/host/usr/local/lib/novpn/novpn-steam-shell /usr/local/lib/novpn/novpn-steam-shell; do
-    if [ -x "$helper" ]; then exec "$helper" "$@"; fi
+    [ -x "$helper" ] || continue
+    # The static 2.2 launcher reads the user's rule and validates its AppID.
+    # Older packages still need the compatibility path below.
+    if [ -x "${helper%/*}/novpn-core" ] && [ -x "${helper%/*}/novpn-first" ]; then
+        exec "${helper%/*}/novpn-first" --steam "$@"
+    fi
+    # User rules apply only when the native client was launched through novpn.
+    # Explicit launch options take priority. Never source user data as shell code.
+    unset NOVPN_STEAM_RULE
+    appid=${SteamAppId:-${SteamGameId:-${STEAM_COMPAT_APP_ID:-}}}
+    case "$appid" in
+        ''|*[!0-9]*) ;;
+        *)
+            rule=$HOME/.local/share/novpn/steam/$appid
+            if [ "${NOVPN_ROUTE-}" = direct ] && [ -f "$rule" ] && [ -r "$rule" ]; then
+                mode=
+                IFS= read -r mode <"$rule" || mode=
+                case "$mode" in
+                    direct) prefix=novpn ;;
+                    vpn) prefix=viavpn ;;
+                    *) prefix= ;;
+                esac
+                if [ -n "$prefix" ]; then
+                    if [ "$#" -eq 1 ]; then set -- -c "$1"; fi
+                    if [ "${1-}" = -c ] && [ "$#" -ge 2 ]; then
+                        cmd=$2
+                        shift 2
+                        case "$cmd" in
+                            'novpn '*|'viavpn '*|'/usr/local/bin/novpn '*|'/usr/local/bin/viavpn '*) ;;
+                            *) cmd="$prefix $cmd"; export NOVPN_STEAM_RULE="$appid" ;;
+                        esac
+                        set -- -c "$cmd" "$@"
+                    fi
+                fi
+            fi ;;
+    esac
+    # shellcheck disable=SC2093 # use exactly one helper and keep its exit code
+    exec "$helper" "$@"
 done
 # Keep Steam functional if the system service package is rolled back.
 [ "${NOVPN_ROUTE:-}" != direct ] || export STEAM_LAUNCH_WRAPPER_SCOPE=0

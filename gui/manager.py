@@ -1,0 +1,882 @@
+"""Qt desktop client, usable from the source tree or the single-file distribution."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QFileSystemWatcher,
+    QLockFile,
+    QObject,
+    QProcess,
+    QProcessEnvironment,
+    QStandardPaths,
+    QThread,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickImageProvider
+from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon
+
+if not zipfile.is_zipfile(sys.argv[0]):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import diagnostics as diag
+import game_state
+import network as routing
+import updates
+from library import Library, difference, load_backup, network_values, pack
+from monitor import LiveMeter
+from rules import (
+    CATEGORIES,
+    NOVPN,
+    Rules,
+    category_choices,
+    check_torrent,
+    config,
+    read,
+    refresh_menus,
+    strict_support,
+)
+
+
+def resource(name):
+    if zipfile.is_zipfile(sys.argv[0]):
+        with zipfile.ZipFile(sys.argv[0]) as archive:
+            return archive.read(name)
+    folder = Path(__file__).resolve().parent
+    if name == "VERSION":
+        return (folder.parent / name).read_bytes()
+    return (folder.parent / "bin" / name if name == "steam-bridge" else folder / name).read_bytes()
+
+
+class Icons(QQuickImageProvider):
+    def __init__(self):
+        super().__init__(QQuickImageProvider.ImageType.Pixmap)
+        self.icons = {}
+
+    def requestPixmap(self, ident, size, requested):
+        if ident == "logo":
+            return QApplication.windowIcon().pixmap(64, 64)
+        name = self.icons.get(ident, "")
+        icon = QIcon(name) if name.startswith("/") else QIcon.fromTheme(name)
+        if icon.isNull() and name and "/" not in name:
+            path = Path("/usr/share/icons/hicolor/0x0/apps") / (name + ".png")
+            if path.is_file():
+                icon = QIcon(str(path))
+        if icon.isNull():
+            icon = QIcon.fromTheme("application-x-executable")
+        return icon.pixmap(72, 72)
+
+
+LEGACY_NETWORK = Path("/usr/local/lib/novpn/network.py")
+CORE = LEGACY_NETWORK.with_name("novpn-core")
+
+
+def available_network():
+    return CORE.is_file() or LEGACY_NETWORK.is_file()
+
+
+STEAM = Path("/usr/local/lib/novpn/novpn-steam-shell")
+VERSION = resource("VERSION").decode().strip()
+INSTALLER = Path(sys.argv[0]).resolve().with_name(updates.ASSET)
+PIN = resource("installer.sha256").decode().strip() if zipfile.is_zipfile(sys.argv[0]) else ""
+
+
+def local_available():
+    if PIN:
+        try:
+            updates.linked_installer(INSTALLER, PIN, VERSION)
+            return True
+        except (ValueError, OSError):
+            pass
+    return False
+
+
+def network_settings():
+    data = network_values()
+    data["compatible"] = available_network()
+    data["interfaces"] = []
+    data["records"] = []
+    try:
+        routes = routing.json_cmd("ip", "-j", "-4", "route", "show", "table", "main", "default")
+        links = routing.json_cmd("ip", "-j", "-d", "link", "show")
+        physical = {p.name for p in routing.NET.iterdir() if (p / "device").exists()}
+        for name in sorted(physical):
+            try:
+                routing.select_interface(routes, links, physical, name)
+                data["interfaces"].append(name)
+            except ValueError:
+                continue
+        records = json.loads(read(Path("/run/novpn/domains.json")) or "{}")
+        data["records"] = [
+            dict(title=k, detail=", ".join(v["addresses"]) or "Нет адресов", stale=v["stale"])
+            for k, v in sorted(records.items())
+        ]
+    except (ValueError, OSError, sp.SubprocessError, KeyError):
+        pass
+    return data
+
+
+def apply_network(values):
+    if not available_network():
+        raise ValueError("Установите новые службы NoVPN для изменения сетевых настроек.")
+    if not shutil.which("pkexec"):
+        raise ValueError("Установите Polkit для подтверждения системных настроек.")
+    domains = " ".join(routing.domains(values.get("domains", "")))
+    iface = values.get("iface", "") if not values["auto"] else ""
+    if not values["auto"] and not routing.NAME.fullmatch(iface):
+        raise ValueError("Выберите активный адаптер.")
+    args = [
+        "/usr/bin/pkexec",
+        "--disable-internal-agent",
+        *([str(CORE), "network"] if CORE.is_file() else ["/usr/bin/python3", "-I", str(LEGACY_NETWORK)]),
+        "configure",
+        "--auto",
+        str(int(values["auto"])),
+        "--iface",
+        iface,
+        "--domains",
+        domains,
+    ]
+    result = sp.run(args, text=True, capture_output=True, stdin=sp.DEVNULL)
+    if result.returncode:
+        if result.returncode in (126, 127):
+            raise ValueError("Нет подтверждения администратора. Настройки не применены.")
+        raise ValueError("Не удалось применить настройки. " + result.stderr.strip()[-300:])
+    return {
+        "message": "Сетевые настройки применены. Для уже открытых приложений может потребоваться перезапуск."
+    }
+
+
+def game_alerts(entries, old, starting=None):
+    """Only notify on a recorded Steam scope decision, not on a missing sample."""
+    cfg = config()
+    client = entries.get("steam.desktop", {})
+    snapshot = game_state.snapshot(os.getuid())
+    # Steam may initialise a Wine prefix in the client cgroup on startup.
+    # Keep it visible in launch details, but only alert if it persists. The
+    # existing events and the regular 30 s timer suffice for the recheck.
+    prior = dict(starting or {})
+    if starting is not None:
+        starting.clear()
+    seen = set()
+    messages = []
+    if snapshot is not None:
+        if snapshot["limited"]:
+            seen.add("limited")
+            if "limited" not in old:
+                messages.append(
+                    "Часть запусков Steam не проверена. Откройте «Активность» → «Запуски Steam»."
+                )
+        for row in snapshot["rows"]:
+            appid = row["appid"]
+            game = entries.get(appid, {})
+            status = row["status"]
+            if (
+                starting is not None
+                and status == "unconfirmed"
+                and not appid
+                and row["path"].startswith("novpn.slice/")
+                and any(step[2] == "steam" for step in row["chain"])
+            ):
+                now = time.monotonic()
+                ino = row["ino"]
+                starting[ino] = prior.get(ino, now)
+                if now - starting[ino] < 20:
+                    continue
+            label = game.get("title") or ("Steam " + appid if appid else "Steam")
+            issue = ""
+            if status in game_state.WARNINGS:
+                issue = game_state.STATUS[status]
+            elif row["wanted"] != row["mode"] and row["mode"] != "?":
+                issue = "Маршрут отличается от выбранного при запуске."
+            elif row["reason"] != "explicit" and row["mode"] != "?":
+                expected = {1: "direct", 2: "vpn"}.get(game.get("mode"))
+                if expected and expected != row["mode"]:
+                    issue = "Маршрут отличается от правила игры. Проверьте запуск клиента Steam."
+            if not issue:
+                continue
+            key = f"{row['ino']}-{appid}-{status}"
+            seen.add(key)
+            if key not in old:
+                messages.append(f"{label}. {issue} Подробности в разделе «Активность» → «Запуски Steam».")
+        if len(messages) > 3:
+            messages = messages[:2] + [f"Ещё предупреждений о запуске Steam — {len(messages) - 2}."]
+        return seen, messages
+    state = read(Path(f"/run/novpn/steam-{os.getuid()}"))
+    for scope, appid, mode in re.findall(r"(?m)^(app-steam-app(\d+)-\d+\.scope) (direct|vpn)$", state):
+        game = entries.get(appid, {})
+        choice = game.get("mode", 0)
+        if not client.get("mode") and not choice:
+            continue
+        system = cfg.get("STEAM_GAMES") == "0" or appid in cfg.get("STEAM_VIA_VPN", "").split()
+        expected = {1: "direct", 2: "vpn"}.get(
+            choice, "vpn" if system or not client.get("mode") else "direct"
+        )
+        if mode != expected:
+            seen.add(scope)
+            if scope not in old:
+                label = "напрямую" if mode == "direct" else "по настройкам системы"
+                messages.append(
+                    f"{game.get('title', 'Steam ' + appid)} запущена {label}. Режим отличается от правила. Проверьте параметры запуска игры."
+                )
+    return seen, messages
+
+
+class DesktopInstance(QObject):
+    """Only one window and tray registration per login, portable or installed.
+
+    The private socket accepts no commands or paths. Connecting only asks the
+    primary instance to show itself. QLockFile arbitrates simultaneous starts
+    and allows us to remove a dead process's socket without unlinking a live one.
+    """
+
+    activated = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        runtime = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+        if not runtime:
+            raise OSError("Не найден личный каталог сеанса.")
+        folder = Path(runtime)
+        perms = folder.lstat()
+        if (
+            folder.is_symlink()
+            or not folder.is_dir()
+            or perms.st_uid != os.getuid()
+            or perms.st_mode & 0o077
+        ):
+            raise OSError("Проверьте права на каталог сеанса.")
+        self.name = str(folder / "novpn-manager.sock")
+        self.lock = QLockFile(str(folder / "novpn-manager.lock"))
+        self.lock.setStaleLockTime(0)
+        self.server = QLocalServer(self)
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.server.newConnection.connect(self.wake)
+
+    def acquire(self):
+        for _ in range(40):
+            if self.lock.tryLock(0):
+                QLocalServer.removeServer(self.name)
+                if self.server.listen(self.name):
+                    return True
+                self.lock.unlock()
+                raise OSError("Не удаётся открыть локальный сокет окна NoVPN.")
+            if self.lock.error() != QLockFile.LockError.LockFailedError:
+                raise OSError("Нет доступа к файлу блокировки окна NoVPN.")
+            peer = QLocalSocket()
+            peer.connectToServer(self.name)
+            if peer.waitForConnected(100):
+                peer.disconnectFromServer()
+                return False
+            QThread.msleep(25)
+        raise OSError("Уже открытое окно NoVPN не отвечает. Повторите запуск.")
+
+    @Slot()
+    def wake(self):
+        while self.server.hasPendingConnections():
+            peer = self.server.nextPendingConnection()
+            peer.close()
+            peer.deleteLater()
+        self.activated.emit()
+
+    def close(self):
+        self.server.close()
+        if self.lock.isLocked():
+            self.lock.unlock()
+
+
+class Manager(QObject):
+    delivered = Signal(str, "QVariantMap")
+    completed = Signal(str, object)
+    notify = Signal(str)
+    hideWindow = Signal()
+    closeRequested = Signal()
+    exitApproved = Signal()
+    job = Signal(str, bool)
+
+    def __init__(self, icons):
+        super().__init__()
+        self.icons = icons
+        self.rules = Rules(resource("steam-bridge"))
+        self.library = Library(self.rules.state)
+        self.meter = LiveMeter()
+        self.meter_lock = threading.Lock()
+        self.active = False
+        self.jobs = set()
+        self.imported = None
+        self.warnings = set()
+        self.starting = {}
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(4)
+        self.completed.connect(self.finish)
+        self.login = None
+        self.notified = ""
+        self.periodic = QTimer(self)
+        self.periodic.setInterval(6 * 3600 * 1000)
+        self.periodic.timeout.connect(self.check_periodic)
+        self.periodic.start()
+        self.changes = QFileSystemWatcher(self)
+        self.settle = QTimer(self)
+        self.settle.setSingleShot(True)
+        self.settle.setInterval(900)
+        self.settle.timeout.connect(self.watch_games)
+        self.changes.directoryChanged.connect(self.schedule_watch)
+        self.game_stamp = None
+        self.watcher = QTimer(self)
+        self.watcher.setInterval(30000)
+        self.watcher.timeout.connect(self.watch_games)
+        self.watcher.start()
+        QTimer.singleShot(5000, self.check_periodic)
+        QTimer.singleShot(1500, self.watch_games)
+
+    def emit(self, kind, **values):
+        self.delivered.emit(kind, values)
+
+    def message(self, text, error=False):
+        self.emit("message", message=text, error=error)
+
+    def scan(self):
+        apps, games = [], []
+        cfg = config()
+        exceptions = cfg.get("STEAM_VIA_VPN", "").split()
+        self.icons.icons.clear()
+        for item in self.rules.scan():
+            row = item.copy()
+            if row["key"].isdigit():
+                row["system"] = row["key"] in exceptions or cfg.get("STEAM_GAMES") == "0"
+                games.append(row)
+            else:
+                index = hashlib.sha256(row["icon"].encode()).hexdigest()[:20]
+                self.icons.icons[index] = row["icon"]
+                row["icon"] = "image://apps/" + index
+                apps.append(row)
+        counts = {key: 0 for key in CATEGORIES}
+        for item in apps:
+            counts[item["category"]] += 1
+        categories = [dict(key="", title="Все категории", count=len(apps))]
+        categories.extend(dict(key=k, title=v, count=counts[k]) for k, v in CATEGORIES.items() if counts[k])
+        self.emit(
+            "list",
+            categories=categories,
+            strictProblem=strict_support(),
+            apps=apps,
+            games=games,
+            installed=os.access(NOVPN, os.X_OK),
+            steam=os.access(STEAM, os.X_OK),
+            advanced=available_network(),
+            version=VERSION,
+            core=updates.installed(),
+            localInstaller=local_available(),
+            gh=bool(shutil.which("gh")),
+            prefs=self.library.preferences(),
+        )
+        self.refresh_library()
+
+    def refresh_library(self):
+        try:
+            profiles, backups = self.library.listing(self.rules.entries)
+            self.emit("library", profiles=profiles, backups=backups)
+        except (ValueError, OSError) as exc:
+            self.emit("library", profiles=[], backups=self.library.available_backups())
+            self.message(str(exc), True)
+
+    def work(self, kind, callback):
+        if kind in self.jobs:
+            return
+        self.jobs.add(kind)
+        self.job.emit(kind, True)
+
+        def run():
+            try:
+                result = callback()
+            except Exception as exc:
+                result = {"error": str(exc)[:550] or "Не удалось завершить действие."}
+            self.completed.emit(kind, result)
+
+        self.pool.start(run)
+
+    @Slot(str, object)
+    def finish(self, kind, result):
+        self.jobs.discard(kind)
+        self.job.emit(kind, False)
+        if kind == "meter" and not self.active:
+            self.meter.close()
+            return
+        if result is None:
+            return
+        if result.get("error"):
+            if kind in ("apply", "configure", "install"):
+                self.refresh_library()
+            if kind not in ("meter", "watch"):
+                self.library.event(result["error"])
+            if kind != "meter" and kind != "periodic":
+                self.message(result["error"], True)
+            if kind in ("release", "periodic"):
+                self.emit("release", error=result["error"])
+            return
+        if kind == "torrentCheck":
+            self.message(result["message"])
+            return
+        if kind in ("apply", "configure", "install"):
+            self.imported = None
+            self.scan()
+            self.refresh()
+            self.library.event(result["message"])
+            self.message(result["message"])
+            if kind == "apply" and "draft" in result:
+                self.emit("draft", **result["draft"])
+        if kind == "tray":
+            self.notify.emit(
+                result["state"]
+                + "\nNoVPN — "
+                + (result["direct"] or "нет данных")
+                + "\nСистема — "
+                + (result["regular"] or "нет данных")
+            )
+            self.emit("network", **result)
+            return
+        if kind in ("periodic", "release") and result.get("newer") and result["tag"] != self.notified:
+            self.notified = result["tag"]
+            self.notify.emit("Доступно обновление NoVPN " + self.notified)
+        if kind == "meter":
+            for row in result.get("launches", []):
+                game = self.rules.entries.get(row["appid"], {})
+                row["title"] = game.get("title") or (
+                    "Steam " + row["appid"] if row["appid"] else "Неизвестный запуск"
+                )
+                row["icon"] = game.get("icon", "")
+            for row in result["items"]:
+                game = self.rules.entries.get(row["appid"])
+                if game:
+                    row["title"] = game["title"]
+        self.delivered.emit("release" if kind == "periodic" else kind, result)
+
+    def refresh(self):
+        self.work("network", diag.diagnostics)
+        self.work("settings", network_settings)
+
+    def schedule_watch(self, *_):
+        paths = [game_state.RUNTIME / f"steam-{os.getuid()}{suffix}" for suffix in (".tsv", "")]
+
+        def stamp(p):
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+
+        current = tuple(map(stamp, paths))
+        if current != self.game_stamp:
+            self.game_stamp = current
+            if not self.settle.isActive():
+                self.settle.start()
+
+    def watch_games(self):
+        if not self.changes.directories() and game_state.RUNTIME.is_dir():
+            self.changes.addPath(str(game_state.RUNTIME))
+        if not self.library.preferences().get("notifications", True):
+            self.starting.clear()
+            return
+        self.warnings, messages = game_alerts(self.rules.entries, self.warnings, self.starting)
+        for msg in messages:
+            self.library.event(msg)
+            self.notify.emit(msg)
+            self.message(msg, True)
+
+    def check_periodic(self):
+        if self.library.preferences().get("updates", False) and not self.jobs.intersection(
+            {"install", "release"}
+        ):
+            self.work("periodic", lambda: updates.check(VERSION))
+
+    def apply(self, changes):
+        if not os.access(NOVPN, os.X_OK):
+            raise ValueError("Установите NoVPN перед изменением ярлыков.")
+        if any(k.endswith(".desktop") and v == 2 for k, v in changes.items()) and not available_network():
+            raise ValueError("Для выбора DNS нужно обновить системные службы NoVPN.")
+        if 3 in changes.values():
+            check_torrent()
+        if any(k.isdecimal() and v for k, v in changes.items()) and not os.access(STEAM, os.X_OK):
+            raise ValueError("Не найден системный скрипт запуска Steam.")
+        imported = self.imported
+
+        def backup(actual, tx):
+            if imported:
+                tx.get(self.library.profiles)
+            self.library.backup(actual, recover=bool(imported))
+            if imported:
+                tx.after[self.library.profiles] = pack(imported["profiles"])
+
+        self.rules.apply(changes, backup)
+        if any(k.endswith(".desktop") for k in changes):
+            refresh_menus(self.rules.local)
+        if imported:
+            return dict(
+                message="Правила и профили восстановлены. Проверьте сетевые параметры в разделе «Сеть».",
+                draft=imported["network"],
+            )
+        if 3 in changes.values():
+            return dict(
+                message="Сохранено. Закройте торрент-клиент в трее и запустите его заново из меню. Проверьте раздел «Активность»."
+            )
+        if any(k.isdecimal() for k in changes):
+            return dict(message="Готово. Перезапустите Steam через NoVPN, затем откройте игру.")
+        return dict(message="Готово. Полностью закройте и заново запустите изменённые приложения.")
+
+    def restore(self, key):
+        if key:
+            path = next((p for p in self.library.files() if p.name == key), None)
+            if not path:
+                raise ValueError("Копия не найдена.")
+        else:
+            name, _ = QFileDialog.getOpenFileName(
+                None, "Открыть копию NoVPN", str(Path.home()), "NoVPN (*.json)"
+            )
+            if not name:
+                return
+            path = Path(name)
+        data = load_backup(path)
+        changes, skipped = difference(self.rules.entries, data["rules"])
+        self.imported = data
+        self.emit("stage", changes=changes, skipped=skipped, restore=True, name="Восстановление копии")
+
+    def login_github(self):
+        if self.login:
+            return
+        program = updates.github()
+        proc = QProcess(self)
+        self.login = proc
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("NO_COLOR", "1")
+        env.insert("GH_HOST", "github.com")
+        proc.setProcessEnvironment(env)
+        buffer = ""
+
+        def read_code():
+            nonlocal buffer
+            buffer = (buffer + bytes(proc.readAllStandardOutput()).decode(errors="replace"))[-2000:]
+            code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b", buffer)
+            if code:
+                self.emit("login", code=code[0], active=True)
+
+        def finished(code, *_):
+            if self.login is not proc:
+                return
+            self.login = None
+            self.emit("login", code="", active=False)
+            proc.deleteLater()
+            if code == 0:
+                self.message("Авторизация GitHub завершена.")
+                self.work("release", lambda: updates.check(VERSION))
+            else:
+                self.message("Вход через GitHub не завершён.", True)
+
+        proc.readyReadStandardOutput.connect(read_code)
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(
+            lambda error: finished(1) if error == QProcess.ProcessError.FailedToStart else None
+        )
+        self.emit("login", code="", active=True)
+        proc.start(
+            program,
+            [
+                "auth",
+                "login",
+                "--web",
+                "--hostname",
+                "github.com",
+                "--git-protocol",
+                "https",
+                "--skip-ssh-key",
+            ],
+        )
+        proc.write(b"\n")
+        proc.closeWriteChannel()
+
+    def meter_job(self):
+        with self.meter_lock:
+            if not self.active:
+                self.meter.close()
+                return
+            data = self.meter.poll()
+            if not self.active:
+                self.meter.close()
+                return
+            return data
+
+    @Slot(str, "QVariantMap")
+    def request(self, kind, args):
+        try:
+            self.handle(kind, args)
+        except Exception as exc:
+            self.message(str(exc), True)
+
+    def handle(self, kind, args):
+        if kind == "scan":
+            if not self.jobs.intersection({"install", "apply", "configure"}):
+                self.scan()
+            self.refresh()
+        elif kind == "refresh":
+            self.refresh()
+        elif kind == "advanced":
+            self.work(kind, lambda: dict(rows=diag.extra_checks()))
+        elif kind == "route":
+            self.work(kind, lambda: dict(result=diag.inspect_route(args["target"])))
+        elif kind == "compare":
+            self.work(kind, lambda: diag.compare(args["action"], args["target"]))
+        elif kind == "meter":
+            self.active = args["active"]
+            self.work(kind, self.meter_job)
+        elif kind == "journal":
+            self.work(kind, lambda: dict(rows=diag.journal(), events=self.library.events()))
+        elif kind == "release":
+            if "periodic" not in self.jobs:
+                self.work(kind, lambda: updates.check(VERSION))
+        elif kind == "login":
+            self.login_github()
+        elif kind == "cancel-login":
+            if self.login:
+                self.login.terminate()
+        elif kind == "preference":
+            self.library.preferences_set(args["key"], args["value"])
+            self.emit("prefs", prefs=self.library.preferences())
+        elif kind == "hide":
+            self.hideWindow.emit()
+        elif kind == "exit":
+            if self.jobs.intersection({"apply", "configure", "install"}):
+                self.message("Дождитесь сохранения изменений.", True)
+            else:
+                self.exitApproved.emit()
+        elif kind == "cancel":
+            self.imported = None
+        elif self.jobs.intersection({"apply", "configure", "install"}):
+            raise ValueError("Дождитесь сохранения изменений.")
+        elif kind == "torrentCheck":
+            self.work(kind, check_torrent)
+        elif kind == "group":
+            choices, skipped = category_choices(self.rules.entries, args["key"], args["mode"])
+            if args["mode"] == 3 and (problem := strict_support()):
+                raise ValueError(problem)
+            self.emit("group", choices=choices, skipped=skipped)
+        elif kind == "apply":
+            self.work(kind, lambda: self.apply(args["changes"]))
+        elif kind == "configure":
+
+            def configure_system():
+                self.library.backup(self.rules.entries)
+                return apply_network(args)
+
+            self.work(kind, configure_system)
+        elif kind == "profile":
+            profile = self.library.presets(self.rules.entries)[args["name"]]
+            changes, skipped = difference(self.rules.entries, profile)
+            self.imported = None
+            self.emit("stage", name=args["name"], changes=changes, skipped=skipped, restore=False)
+        elif kind == "save":
+            self.library.save(args["name"], self.rules.entries, args["changes"])
+            self.refresh_library()
+            self.message("Профиль сохранён.")
+        elif kind == "remove":
+            self.library.remove(args["name"], self.rules.entries)
+            self.refresh_library()
+            self.message("Профиль удалён. Создана резервная копия.")
+        elif kind == "export":
+            path, _ = QFileDialog.getSaveFileName(
+                None,
+                "Сохранить копию NoVPN",
+                str(Path.home() / "Documents" / "NoVPN.json"),
+                "NoVPN (*.json)",
+            )
+            if path:
+                dest = Path(path)
+                if dest.suffix.lower() != ".json":
+                    raise ValueError("Выберите имя с расширением .json.")
+                self.library.backup(self.rules.entries, dest)
+                self.message("Копия сохранена в " + str(dest))
+        elif kind == "restore":
+            self.restore(args.get("key", ""))
+        elif kind == "install":
+
+            def update():
+                def backup():
+                    self.library.backup(self.rules.entries)
+
+                if args.get("local"):
+                    tag = updates.install_local(INSTALLER, PIN, VERSION, backup)
+                else:
+                    tag = updates.install_release(VERSION, args["tag"], backup)
+                return dict(message="Установлена версия " + tag + ". Перезапустите NoVPN из меню.")
+
+            self.work(kind, update)
+        else:
+            raise ValueError("Неизвестное действие.")
+
+    def shutdown(self):
+        self.active = False
+        for timer in (self.periodic, self.settle, self.watcher):
+            timer.stop()
+        proc = self.login
+        if proc:
+            self.login = None
+            proc.terminate()
+            if not proc.waitForFinished(1800):
+                proc.kill()
+                proc.waitForFinished(1000)
+        self.pool.clear()
+        self.pool.waitForDone()
+        self.meter.close()
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Откройте NoVPN от обычного пользователя без sudo.")
+    app = QApplication(sys.argv)
+    try:
+        instance = DesktopInstance(app)
+        if not instance.acquire():
+            return 0
+    except OSError as exc:
+        print(f"NoVPN: {exc}", file=sys.stderr)
+        return 1
+    # Closing a QQuickWindow does not always quit a QApplication with a
+    # QMenu in the tray. Both the title bar and the tray use one exit path.
+    app.setQuitOnLastWindowClosed(False)
+    try:
+        return desktop(app, instance)
+    finally:
+        instance.close()
+
+
+def desktop(app, instance):
+    if not QIcon.themeName():
+        QIcon.setThemeSearchPaths(
+            [str(Path.home() / ".local/share/icons"), "/usr/local/share/icons", "/usr/share/icons"]
+        )
+        QIcon.setThemeName("breeze")
+        QIcon.setFallbackThemeName("hicolor")
+    app.setApplicationName("NoVPN")
+    app.setApplicationVersion(VERSION)
+    if Path("/usr/local/share/applications/novpn-manager.desktop").is_file():
+        app.setDesktopFileName("novpn-manager")
+    QQuickStyle.setStyle("Basic")
+    logo = QPixmap()
+    logo.loadFromData(resource("logo.svg"), "SVG")
+    app.setWindowIcon(QIcon(logo))
+    engine = QQmlApplicationEngine()
+    icons = Icons()
+    engine.addImageProvider("apps", icons)
+    manager = Manager(icons)
+    tray = QSystemTrayIcon(app.windowIcon(), app)
+    context = engine.rootContext()
+    context.setContextProperty("backend", manager)
+    context.setContextProperty("hasTray", tray.isSystemTrayAvailable())
+    engine.loadData(resource("Main.qml"), QUrl("qrc:/Main.qml"))
+    if not engine.rootObjects():
+        return 1
+    window = engine.rootObjects()[0]
+
+    def show(*_):
+        window.showNormal()
+        window.raise_()
+        window.requestActivate()
+
+    instance.activated.connect(show)
+    leaving = False
+
+    def quit_now():
+        nonlocal leaving
+        if leaving:
+            return
+        leaving = True
+        tray.hide()
+        window.hide()
+        # Let the tray menu finish dispatching its click before the event
+        # loop stops. exit() cannot trigger a second close confirmation.
+        QTimer.singleShot(0, lambda: app.exit(0))
+
+    manager.exitApproved.connect(quit_now)
+    app.aboutToQuit.connect(tray.hide)
+
+    def open_page(page):
+        window.setProperty("page", page)
+        show()
+
+    if tray.isSystemTrayAvailable():
+        menu = QMenu()
+        menu.addAction("Открыть NoVPN", show)
+        menu.addAction("Проверить маршруты", lambda: manager.work("tray", diag.diagnostics))
+        profile_menu = menu.addMenu("Выбрать профиль")
+
+        def preview_profile(name):
+            open_page(5)
+            if window.property("busy") or window.property("pending"):
+                manager.message("Сначала сохраните или отмените правки.", True)
+                return
+            if not window.property("installed"):
+                manager.message("Установите NoVPN перед применением профиля.", True)
+                return
+            manager.request("profile", {"name": name})
+
+        def profile_items():
+            profile_menu.clear()
+            try:
+                for key in manager.library.presets(manager.rules.entries):
+                    profile_menu.addAction(
+                        key.replace("&", "&&"), lambda checked=False, n=key: preview_profile(n)
+                    )
+            except (OSError, ValueError):
+                profile_menu.addAction("Восстановить из копии", lambda: open_page(5))
+
+        profile_menu.aboutToShow.connect(profile_items)
+        menu.addSeparator()
+        for label, page in [
+            ("Приложения", 0),
+            ("Игры Steam", 1),
+            ("Активность", 2),
+            ("Диагностика", 3),
+            ("Сеть", 4),
+            ("Обновления", 7),
+        ]:
+            menu.addAction(label, lambda checked=False, n=page: open_page(n))
+        menu.addSeparator()
+
+        quit_action = menu.addAction("Выйти")
+        quit_action.setObjectName("trayExit")
+        quit_action.triggered.connect(lambda _checked=False: manager.closeRequested.emit())
+        tray.setContextMenu(menu)
+        tray.setToolTip("NoVPN")
+        tray.activated.connect(
+            lambda reason: show() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+        )
+        manager.hideWindow.connect(window.hide)
+        manager.notify.connect(lambda text: tray.showMessage("NoVPN", text))
+        manager.delivered.connect(
+            lambda k, d: tray.setToolTip("NoVPN · " + d["state"]) if k == "network" else None
+        )
+        tray.show()
+    try:
+        return app.exec()
+    finally:
+        tray.hide()
+        tray.setContextMenu(None)
+        manager.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,7 +4,7 @@
 Description=novpn: keep novpn.slice alive
 
 [Service]
-Slice=novpn.slice
+Slice=novpn-systemdns.slice
 ExecStart=/usr/bin/sleep infinity
 
 [Install]

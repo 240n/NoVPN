@@ -8,10 +8,10 @@ PartOf=novpn-route.service
 Type=exec
 DynamicUser=yes
 User=novpn-dns
-ExecStartPre=/usr/bin/dnsmasq --test --conf-file=/etc/novpn-dns.conf
-ExecStart=/usr/bin/dnsmasq --keep-in-foreground --pid-file --conf-file=/etc/novpn-dns.conf
+ExecStartPre=/usr/bin/dnsmasq --test --conf-file=/run/novpn/dns.conf
+ExecStart=/usr/bin/dnsmasq --keep-in-foreground --pid-file --conf-file=/run/novpn/dns.conf
 ExecStartPost=+/usr/local/lib/novpn/novpn-dns-rules
-ExecStopPost=-+/usr/bin/nft delete table ip novpn_dns
+ExecStopPost=-+/usr/local/lib/novpn/novpn-core dns stopped
 Restart=on-failure
 RestartSec=3
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW

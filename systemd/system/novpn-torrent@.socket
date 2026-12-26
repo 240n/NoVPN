@@ -1,0 +1,15 @@
+[Unit]
+Description=NoVPN native torrent launcher for UID %i
+After=novpn-route.service
+PartOf=novpn-route.service
+BindsTo=user@%i.service
+
+[Socket]
+ListenStream=/run/novpn/torrent-%i.sock
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=user@%i.service

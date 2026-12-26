@@ -1,0 +1,13 @@
+[Unit]
+Description=Recheck NoVPN after suspend or hibernation
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/etc/NetworkManager/dispatcher.d/50-novpn none resume
+
+[Install]
+WantedBy=sleep.target

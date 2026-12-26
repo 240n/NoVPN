@@ -1,0 +1,134 @@
+//! Native novpn entry point. Keep raw argv and preserve the calling user.
+use crate::{
+    assignments::id,
+    config::{self, Config, UPLINK},
+    games, invalid, read, scope, session, torrent, uid,
+};
+use std::ffi::{OsStr, OsString};
+use std::{
+    env, io, os::unix::fs::PermissionsExt, os::unix::process::CommandExt, path::Path, process,
+};
+pub fn run(args: &[OsString]) -> io::Result<()> {
+    let Some((head, rest)) = args.split_first() else {
+        usage()
+    };
+    match head.to_str() {
+        Some("-h" | "--help") => usage(),
+        Some("--list" | "-l") => return games::list(uid()),
+        Some("--games") => return games::detail(uid()),
+        Some("--torrent") => {
+            if rest.is_empty() {
+                usage()
+            }
+            let mut input = vec![OsString::from("launch")];
+            input.extend_from_slice(rest);
+            return torrent::run(&input);
+        }
+        _ => (),
+    }
+    let system = head == "--dns=system";
+    let args = if system { rest } else { args };
+    let Some(exe) = args.first() else { usage() };
+    let uid = uid();
+    if uid == 0 || uid != crate::euid() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if !session::ready(uid) {
+        eprintln!(
+            "novpn: Маркировка novpn-mark@{uid} не подтверждена. Возможен системный маршрут."
+        );
+    }
+    let cfg = Config::load()?;
+    let name = Path::new(exe).file_name().unwrap_or(exe);
+    let mut cmd = scope(args);
+    let mut description = OsString::from("--description=novpn: ");
+    description.push(name);
+    cmd.arg(format!("--unit=novpn-{}", process::id()))
+        .arg(if system {
+            "--slice=novpn-systemdns.slice"
+        } else {
+            "--slice=novpn.slice"
+        })
+        .arg(description)
+        .arg("--")
+        .env("NOVPN_ROUTE", "direct");
+    if system {
+        cmd.env("NOVPN_DNS", "system")
+            .env_remove("SYSTEMD_NSS_RESOLVE_INTERFACE");
+    } else {
+        let live = read(UPLINK)?;
+        let device = if live.is_empty() { &cfg.iface } else { &live };
+        if !config::physical(device) {
+            return Err(invalid());
+        }
+        cmd.env("NOVPN_DNS", "direct")
+            .env("SYSTEMD_NSS_RESOLVE_INTERFACE", device);
+    }
+    let app = ["SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .find(|s| !s.is_empty())
+        .and_then(|v| id(v.to_str()?));
+    let steam = matches!(
+        name.to_str(),
+        Some("steam" | "steam.sh" | "steam-runtime" | "steam-native")
+    );
+    if steam {
+        cmd.env("NOVPN_STEAM_CLIENT", "1");
+        for key in [
+            "NOVPN_GAME_ID",
+            "NOVPN_GAME_MODE",
+            "NOVPN_GAME_SOURCE",
+            "NOVPN_STEAM_RULE",
+        ] {
+            cmd.env_remove(key);
+        }
+        if env::var_os("STEAM_GAME_LAUNCH_SHELL").is_none_or(|name| name.is_empty()) {
+            if let Some(home) = env::var_os("HOME") {
+                let path = Path::new(&home).join(".local/bin/novpn-steam-shell");
+                if path
+                    .metadata()
+                    .is_ok_and(|s| s.is_file() && s.permissions().mode() & 0o111 != 0)
+                {
+                    cmd.env("STEAM_GAME_LAUNCH_SHELL", path);
+                }
+            }
+        }
+    } else {
+        if let Some(app) = app {
+            cmd.env("NOVPN_GAME_ID", app.to_string())
+                .env("NOVPN_GAME_MODE", "direct")
+                .env("NOVPN_GAME_SOURCE", "explicit")
+                .env("STEAM_LAUNCH_WRAPPER_SCOPE", "0");
+        }
+        if (app.is_some()
+            || env::var_os("NOVPN_GAME_MODE").as_deref() == Some(OsStr::new("direct")))
+            && cfg.bpf
+            && cfg.first
+        {
+            cmd.args(["/usr/local/lib/novpn/novpn-first", "verify", &cfg.mark_text]);
+        }
+    }
+    Err(cmd.args(args).exec())
+}
+fn usage() -> ! {
+    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games");
+    process::exit(2)
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn no_second_expansion() {
+        for args in [vec!["test", "$name", ""], vec!["test", "two words"]] {
+            let argv = args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            let cmd = crate::scope(&argv);
+            assert_eq!(
+                cmd.get_args().any(|a| a == "--expand-environment=no"),
+                args.contains(&"$name")
+            );
+        }
+    }
+}

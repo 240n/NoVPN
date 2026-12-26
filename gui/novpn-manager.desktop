@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NoVPN
+GenericName=Network routing manager
+GenericName[ru]=Маршруты приложений и игр
+Comment=Manage NoVPN rules for desktop applications and Steam
+Comment[ru]=Настроить подключение приложений и игр Steam
+Exec=/usr/local/bin/novpn-manager
+Icon=novpn-manager
+Terminal=false
+Categories=Network;
+StartupNotify=true
