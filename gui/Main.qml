@@ -6,7 +6,7 @@ ApplicationWindow {
     id: win
     width: 1120; height: 768
     minimumWidth: 930; minimumHeight: 640
-    visible: true
+    visible: !startHidden
     title: "NoVPN" + (version ? "   " + version : "")
     property bool dark: palette.window.hslLightness < .5
     readonly property color paper: dark ? "#1b2029" : "#ffffff"
@@ -614,13 +614,13 @@ ApplicationWindow {
         id: localSetup
         title: installed ? "Обновить службы NoVPN?" : "Установить NoVPN?"
         action: installed ? "Обновить" : "Установить"
-        description: "Закройте Steam и игры. NoVPN проверит подпись локального установщика "+version+" и сохранит копию настроек. Установщик запросит права администратора. Сетевые подключения могут прерваться."
+        description: "Закройте Steam и игры. NoVPN проверит подпись комплекта "+version+" и сохранит настройки. Установщик запросит права администратора. Подключение может прерваться. После установки менеджер перезапустится на этой вкладке."
         onAccepted: send("install",{local:true})
     }
     Confirm {
         id: install; title: "Обновить NoVPN?"; action: "Проверить и установить"
         property var requested: ({})
-        description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит подпись установщика "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора и перезапустит службы. Подключение может прерваться."
+        description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит подпись версии "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора. Подключение может прерваться. После обновления менеджер перезапустится на этой вкладке."
         onAccepted: send("install",requested)
     }
     Confirm {
@@ -1401,7 +1401,7 @@ ApplicationWindow {
                 visible: page===4
                 Alert { visible: !advanced; caution: true; message: "Для переключения адаптера и правил доменов обновите службы NoVPN." }
                 Btn { visible: localInstaller; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                    enabled: !githubBusy && !pending && !dirty; onClicked: localSetup.open() }
+                    enabled: serviceReady; onClicked: localSetup.open() }
                 Box {
                     Heading { text: "Выход в интернет" }
                     Body { text: "NoVPN выбирает Ethernet или Wi-Fi с наименьшей метрикой. При равенстве сохраняется доступный текущий адаптер." }
@@ -1626,7 +1626,7 @@ ApplicationWindow {
                     Heading { text: "Локальная сборка   "+version }
                     Body { text: "Контрольная сумма локального установщика совпадает. Перед запуском NoVPN проверит подпись из архива. Вход в GitHub не требуется." }
                     Btn { objectName: "localInstall"; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                        enabled: !githubBusy && !pending && !dirty; onClicked: localSetup.open() }
+                        enabled: serviceReady; onClicked: localSetup.open() }
                 }
                 Box {
                     RowLayout {
@@ -1720,7 +1720,7 @@ ApplicationWindow {
                         Btn {
                             objectName: "installRelease"
                             visible: !!release.newer && !!release.available
-                            text: "Проверить и установить"; enabled: !githubBusy && !pending && !dirty
+                            text: "Проверить и установить"; enabled: serviceReady
                             onClicked: {
                                 install.requested={tag:release.tag,accountId:release.accountId}
                                 install.open()

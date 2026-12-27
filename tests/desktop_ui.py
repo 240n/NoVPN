@@ -297,7 +297,7 @@ def game_alerts():
         assert len(messages) == 1 and "запуск" in messages[0]
         assert manager.game_alerts(entries, seen) == (seen, [])
         sample["ino"] += 1
-        assert manager.game_alerts(entries, seen)[1]
+        assert manager.game_alerts(entries, seen) == (seen, [])
         sample.update(
             appid="", path="novpn.slice/novpn-42.scope", chain=[("5", "11", "steam"), ("7", "12", "wine")]
         )
@@ -311,11 +311,11 @@ def game_alerts():
             assert len(messages) == 1
             assert manager.game_alerts(entries, warnings, starting)[1] == []
             sample.update(path="app.slice/future-launch.service")
-            assert manager.game_alerts(entries, set(), starting)[1] and not starting
-            sample.update(path="novpn.slice/novpn-42.scope")
-            assert manager.game_alerts(entries, set(), starting) == (set(), [])
+            assert manager.game_alerts(entries, warnings, starting) == (warnings, [])
             sample.update(appid="42")
-            assert manager.game_alerts(entries, set(), starting)[1] and not starting
+            assert manager.game_alerts(entries, set(), starting) == (set(), [])
+            now.return_value = 141
+            assert manager.game_alerts(entries, set(), starting)[1]
     print("Steam mismatch, explicit overrides, transient startup and notification deduplication passed")
 
 

@@ -65,11 +65,22 @@ def denied(action):
         return
     raise AssertionError("unexpected success")
 print("PASS signed installation, cached installer, verified files",clean()["count"],flush=True)
+# Check the same restart gate that the installing GUI invokes. Do not
+# enter the desktop or execute the program as the guest administrator.
+sys.argv[0] = str(desktop)
+import manager
+trusted = manager.installed_manager_proof(tag)
+assert manager.restart_arguments(tag, trusted, 7, "tray") == [
+    integrity.USER_MANAGER, "--after-update", tag, "7", "tray"]
+print("PASS restart target matches signed inventory", flush=True)
 proof = integrity.SIGNATURE
 saved = proof.read_bytes()
 proof.write_bytes(b"bad")
 damaged = Path("/usr/local/bin/novpn-manager")
 damaged.unlink()
+denied(lambda: manager.installed_manager_proof(tag))
+denied(lambda: manager.restart_arguments(tag, trusted, 7, "tray"))
+print("PASS restart refused with bad signature or missing executable", flush=True)
 status = integrity.check()
 assert not status["signed"] and not status["repairable"] and status["changed"] == 1, status
 denied(lambda: maintenance.repair(tag))

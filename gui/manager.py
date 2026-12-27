@@ -26,7 +26,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QPixmap, QWindow
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
@@ -97,6 +97,34 @@ STEAM = Path("/usr/local/lib/novpn/novpn-steam-shell")
 VERSION = resource("VERSION").decode().strip()
 INSTALLER = Path(sys.argv[0]).resolve().with_name(updates.ASSET)
 PIN = resource("installer.sha256").decode().strip() if zipfile.is_zipfile(sys.argv[0]) else ""
+
+
+def restored_view(args, tray):
+    """These one-shot arguments contain no paths, commands or update actions."""
+    if (len(args) != 4 or args[:2] != ["--after-update", VERSION]
+            or args[2] not in tuple("012345678") or args[3] not in ("window", "tray", "minimized")):
+        return None
+    return int(args[2]), "window" if args[3] == "tray" and not tray else args[3]
+
+
+def installed_manager_proof(tag):
+    # Reuse the signed inventory from the transaction. Never launch a
+    # portable copy, a command from a release description, or a PATH match.
+    _, _, raw = integrity.verified_kit(integrity.CACHE, tag)
+    data = integrity.parse_index(raw)
+    if data["version"] != tag:
+        raise ValueError("Версия комплекта не совпала.")
+    return data["files"][integrity.USER_MANAGER]
+
+
+def restart_arguments(tag, proof, page, view):
+    updates.version(tag)
+    path = Path(integrity.USER_MANAGER)
+    if (type(page) is not int or page not in range(9) or view not in ("window", "tray", "minimized")
+            or updates.installed() != tag or not proof or integrity.fixed_issue(path, proof)
+            or not os.access(path, os.X_OK)):
+        raise ValueError("Не удалось подтвердить установленный менеджер.")
+    return [str(path), "--after-update", tag, str(page), view]
 
 
 def local_available():
@@ -177,17 +205,24 @@ def apply_network(values):
     }
 
 
-def game_alerts(entries, old, starting=None):
-    """Only notify on a recorded Steam scope decision, not on a missing sample."""
-    cfg = config()
-    client = entries.get("steam.desktop", {})
+# Only an inconclusive launch is delayed. Keep the existing event-driven
+# refresh and 30 s safety check, without a new timer per application.
+STARTUP_GRACE = 20
+NOTICE_COOLDOWN = 300
+MAX_RECENT = 768
+
+
+def game_alerts(entries, old, starting=None, recent=None):
+    """Report each active issue once, even if a launcher recreates its cgroup."""
     snapshot = game_state.snapshot(os.getuid())
-    # Steam may initialise a Wine prefix in the client cgroup on startup.
-    # Keep it visible in launch details, but only alert if it persists. The
-    # existing events and the regular 30 s timer suffice for the recheck.
+    now = time.monotonic()
     prior = dict(starting or {})
     if starting is not None:
         starting.clear()
+    if recent is not None:
+        for appid, last in list(recent.items()):
+            if now - last >= NOTICE_COOLDOWN:
+                del recent[appid]
     seen = set()
     messages = []
     if snapshot is not None:
@@ -201,19 +236,15 @@ def game_alerts(entries, old, starting=None):
             appid = row["appid"]
             game = entries.get(appid, {})
             status = row["status"]
-            if (
-                starting is not None
-                and status == "unconfirmed"
-                and not appid
-                and row["path"].startswith("novpn.slice/")
-                and any(step[2] == "steam" for step in row["chain"])
-            ):
-                now = time.monotonic()
-                ino = row["ino"]
-                starting[ino] = prior.get(ino, now)
-                if now - starting[ino] < 20:
+            # The observer publishes all rows to Activity immediately.
+            # Only the notification uses this grace period. A change of
+            # launcher, PID or cgroup does not reset a known game's clock.
+            identity = ("app", appid) if appid else ("group", row["ino"])
+            uncertain = status == "unconfirmed" and row["mode"] == "?"
+            if uncertain and starting is not None:
+                since = starting[identity] = prior.get(identity, now)
+                if now - since < STARTUP_GRACE:
                     continue
-            label = game.get("title") or ("Steam " + appid if appid else "Steam")
             issue = ""
             if status in game_state.WARNINGS:
                 issue = game_state.STATUS[status]
@@ -225,13 +256,29 @@ def game_alerts(entries, old, starting=None):
                     issue = "Маршрут отличается от правила игры. Проверьте запуск клиента Steam."
             if not issue:
                 continue
-            key = f"{row['ino']}-{appid}-{status}"
+            # Preserve a change in direction or severity. Inconclusive
+            # samples may disagree about the desired route before settling.
+            key = (identity, status, issue) if uncertain else (
+                identity, status, issue, row["wanted"], row["mode"]
+            )
+            if key in seen:
+                continue
             seen.add(key)
-            if key not in old:
-                messages.append(f"{label}. {issue} Подробности в разделе «Активность» → «Запуски Steam».")
+            if key in old:
+                continue
+            if uncertain and appid and recent is not None:
+                if appid in recent:
+                    continue
+                if len(recent) >= MAX_RECENT:
+                    del recent[next(iter(recent))]
+                recent[appid] = now
+            label = game.get("title") or ("Steam " + appid if appid else "Steam")
+            messages.append(f"{label}. {issue} Подробности в разделе «Активность» → «Запуски Steam».")
         if len(messages) > 3:
             messages = messages[:2] + [f"Ещё предупреждений о запуске Steam — {len(messages) - 2}."]
         return seen, messages
+    cfg = config()
+    client = entries.get("steam.desktop", {})
     state = read(Path(f"/run/novpn/steam-{os.getuid()}"))
     for scope, appid, mode in re.findall(r"(?m)^(app-steam-app(\d+)-\d+\.scope) (direct|vpn)$", state):
         game = entries.get(appid, {})
@@ -322,6 +369,7 @@ class Manager(QObject):
     hideWindow = Signal()
     closeRequested = Signal()
     exitApproved = Signal()
+    restartRequested = Signal(str, object)
     job = Signal(str, bool)
 
     def __init__(self, icons):
@@ -340,6 +388,7 @@ class Manager(QObject):
         self.imported = None
         self.warnings = set()
         self.starting = {}
+        self.recent_launch_notices = {}
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(4)
         self.completed.connect(self.finish)
@@ -556,10 +605,15 @@ class Manager(QObject):
             self.release = result
         elif kind == "install":
             self.release = None
+            self.imported = None
+            self.emit("install")
+            self.library.event(result["message"])
+            self.restartRequested.emit(result["tag"], result["proof"])
+            return
         if kind == "torrentCheck":
             self.message(result["message"])
             return
-        if kind in ("apply", "configure", "install"):
+        if kind in ("apply", "configure"):
             self.imported = None
             self.scan()
             self.refresh()
@@ -623,8 +677,12 @@ class Manager(QObject):
             self.changes.addPath(str(game_state.RUNTIME))
         if not self.library.preferences().get("notifications", True):
             self.starting.clear()
+            self.warnings.clear()
+            self.recent_launch_notices.clear()
             return
-        self.warnings, messages = game_alerts(self.rules.entries, self.warnings, self.starting)
+        self.warnings, messages = game_alerts(
+            self.rules.entries, self.warnings, self.starting, self.recent_launch_notices
+        )
         for msg in messages:
             self.library.event(msg)
             self.notify.emit(msg)
@@ -862,6 +920,8 @@ class Manager(QObject):
         elif kind == "stopConnection":
             self.connection_cancel.set()
         elif kind == "compare":
+            if "install" in self.jobs:
+                return
             self.work(kind, lambda: diag.compare(args["action"], args["target"]))
         elif kind == "meter":
             if args["active"] and not self.active:
@@ -940,7 +1000,7 @@ class Manager(QObject):
         elif kind == "restore":
             self.restore(args.get("key", ""))
         elif kind in ("install", "download", "signature"):
-            if kind == "install" and self.jobs.intersection({"integrity", "connection", "removalPlan"}):
+            if kind == "install" and self.jobs.intersection({"integrity", "connection", "compare", "removalPlan"}):
                 raise ValueError("Дождитесь окончания проверки.")
             if self.github_busy():
                 return
@@ -979,7 +1039,13 @@ class Manager(QObject):
                     tag = updates.install_local(INSTALLER, PIN, VERSION, backup)
                 else:
                     tag = updates.install_release(VERSION, release, backup)
-                return dict(message="Установлена версия " + tag + ". Перезапустите NoVPN из меню.")
+                # Failure to verify the new window must not be reported
+                # as an installation failure or close the working window.
+                try:
+                    proof = installed_manager_proof(tag)
+                except (OSError, ValueError, sp.SubprocessError):
+                    proof = None
+                return dict(tag=tag, proof=proof, message="Установлена версия " + tag + ".")
 
             self.work(kind, update)
         else:
@@ -1044,7 +1110,10 @@ def desktop(app, instance):
     tray = QSystemTrayIcon(app.windowIcon(), app)
     context = engine.rootContext()
     context.setContextProperty("backend", manager)
-    context.setContextProperty("hasTray", tray.isSystemTrayAvailable())
+    has_tray = tray.isSystemTrayAvailable()
+    resume = restored_view(sys.argv[1:], has_tray)
+    context.setContextProperty("hasTray", has_tray)
+    context.setContextProperty("startHidden", bool(resume and resume[1] != "window"))
     engine.loadData(resource("Main.qml"), QUrl("qrc:/Main.qml"))
     if not engine.rootObjects():
         return 1
@@ -1076,7 +1145,7 @@ def desktop(app, instance):
         window.setProperty("page", page)
         show()
 
-    if tray.isSystemTrayAvailable():
+    if has_tray:
         menu = QMenu()
         menu.addAction("Открыть NoVPN", show)
         menu.addAction("Проверить маршруты", lambda: manager.work("tray", diag.diagnostics))
@@ -1129,6 +1198,65 @@ def desktop(app, instance):
             lambda k, d: tray.setToolTip("NoVPN · " + d["state"]) if k == "network" else None
         )
         tray.show()
+    def restart(tag, proof):
+        nonlocal leaving
+        if leaving:
+            return
+
+        def keep_open(reason):
+            manager.refresh_library()
+            manager.refresh()
+            manager.message("Установлена версия " + tag + ". " + reason, True)
+
+        if window.property("pending") or window.property("dirty"):
+            keep_open("Сохраните правки и перезапустите NoVPN из меню.")
+            return
+        view = "window"
+        if not window.isVisible() and has_tray:
+            view = "tray"
+        elif window.visibility() == QWindow.Visibility.Minimized:
+            view = "minimized"
+        try:
+            args = restart_arguments(tag, proof, window.property("page"), view)
+        except (OSError, ValueError):
+            keep_open("Не удалось проверить новый менеджер. Проверьте целостность в разделе «Обслуживание».")
+            return
+
+        # Use the same user and PID. Release the single-instance lock before
+        # exec, or the new process would try to activate its own old window.
+        # No shell command, detached launcher, timer or persistent state file.
+        leaving = True
+        tray.hide()
+        window.hide()
+        instance.close()
+        try:
+            os.execv(args[0], args)
+        except OSError:
+            # exec failed synchronously. The current Qt event loop and all
+            # its state are still alive. Do not retry on subsequent scans.
+            try:
+                owner = instance.acquire()
+            except OSError:
+                owner = False
+            if not owner:
+                app.exit(1)
+                return
+            leaving = False
+            if has_tray:
+                tray.show()
+            if view == "window":
+                show()
+            elif view == "minimized":
+                window.showMinimized()
+            keep_open("Автоперезапуск не удался. Перезапустите NoVPN из меню.")
+
+    manager.restartRequested.connect(restart)
+    if resume:
+        page, view = resume
+        window.setProperty("page", page)
+        if view == "minimized":
+            window.showMinimized()
+        manager.message("Менеджер обновлён до " + VERSION + ".")
     try:
         return app.exec()
     finally:

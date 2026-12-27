@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_kernel as lab
 
 
-NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3", "v2.2.4", "v2.3.0-rc.1", "v2.3.0")
+NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3", "v2.2.4", "v2.3.0-rc.1", "v2.3.0", "v2.3.1")
 
 
 def system_bus(root, units):
