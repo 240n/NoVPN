@@ -1,6 +1,8 @@
 """Build the Rust executables, or read the ELFs from an offline kit."""
 
+import fcntl
 import os
+import pwd
 import platform
 import shutil
 import subprocess as sp
@@ -17,7 +19,10 @@ NET_BINARY = "native/novpn-net-watch"
 NET_DEST = DEST.with_name("novpn-net-watch")
 CORE_BINARY = "native/novpn-core"
 CORE_DEST = DEST.with_name("novpn-core")
+DIAG_BINARY = "native/novpn-diagnose"
+DIAG_DEST = DEST.with_name("novpn-diagnose")
 PROGRAMS = {
+    DIAG_BINARY: (DIAG_DEST, "novpn_diagnose", "diagnose/src/main.rs"),
     CORE_BINARY: (CORE_DEST, "novpn_core", "src/sys/main.rs"),
     BINARY: (DEST, "novpn_steam_watch", "src/main.rs"),
     FIRST_BINARY: (FIRST_DEST, "novpn_first", "src/first.rs"),
@@ -35,8 +40,51 @@ def validate(data):
     return data
 
 
-@lru_cache(maxsize=4)
+def _diagnose(version):
+    # The network-facing client is a separate, unprivileged process. Never link
+    # TLS/DNS crates into a root service or contact a registry during install.
+    folder = ROOT / "native/diagnose"
+    args = ["cargo", "build", "--release", "--locked", "--offline", "-j", "4"]
+    # Source installs with sudo should neither use a different crate cache
+    # nor run third-party build scripts with administrative privileges.
+    if os.geteuid() == 0:
+        uid = int(os.environ.get("SUDO_UID", "0"))
+        if uid < 1:
+            raise ValueError("Соберите комплект от обычного пользователя.")
+        who = pwd.getpwuid(uid)
+        return validate(sp.check_output([
+            "runuser", "-u", who.pw_name, "--", "/usr/bin/python3", "-IB", "-c",
+            "import sys; sys.path.insert(0,sys.argv[1]); import build_native; "
+            "sys.stdout.buffer.write(build_native._diagnose(sys.argv[2]))",
+            str(ROOT / "packaging"), version,
+        ]))
+    env = {**os.environ, "NOVPN_BUILD_VERSION": version.removeprefix("v")}
+    cache = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo")))
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        ["--remap-path-prefix", f"{ROOT}=novpn", "--remap-path-prefix", f"{cache}=cargo"]
+    )
+    # Do not let a caller redirect the expected location of this output.
+    env["CARGO_TARGET_DIR"] = str(folder / "target/kit")
+    try:
+        target = Path(env["CARGO_TARGET_DIR"])
+        target.mkdir(parents=True, exist_ok=True)
+        with (target / ".novpn-build.lock").open("a") as lock:
+            # Cargo unlocks the output on exit. Keep it pinned until this
+            # build has read its own version, even during parallel release tests.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            sp.run(args, cwd=folder, env=env, check=True)
+            return validate((target / "release/novpn-diagnose").read_bytes())
+    except (OSError, sp.CalledProcessError) as e:
+        raise ValueError(
+            "Соберите установщик от обычного пользователя. Сначала выполните cargo fetch "
+            "--locked --manifest-path native/diagnose/Cargo.toml. Готовому комплекту Cargo не нужен."
+        ) from e
+
+
+@lru_cache(maxsize=10)
 def _compile(version, binary):
+    if binary == DIAG_BINARY:
+        return _diagnose(version)
     dest, crate, source = PROGRAMS[binary]
     compiler = shutil.which("rustc")
     if not compiler:
@@ -96,6 +144,8 @@ def payload(version, binary=BINARY):
 
 
 def verify_installed(version):
+    if sp.check_output([DIAG_DEST, "--version"], text=True, timeout=5).strip() != f"NoVPN Diagnostics {version}":
+        raise ValueError("Версия диагностики отличается от версии NoVPN.")
     core = sp.check_output([CORE_DEST, "--version"], text=True, timeout=5).strip()
     if core != f"NoVPN Core {version}":
         raise ValueError("Версия системного модуля отличается от версии NoVPN.")

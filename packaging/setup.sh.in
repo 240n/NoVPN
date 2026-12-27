@@ -41,6 +41,8 @@ mode=install
 iface=()
 optional=()
 repair=()
+restore=0
+retention=--keep
 desktop=0
 github=0
 approved=
@@ -54,13 +56,18 @@ while (($#)); do
                 '  --iface ИМЯ   Выбор физического сетевого интерфейса' \
             '  --with-desktop  Проверить зависимости Qt 6, PySide6 и OpenSSH' \
                 '  --with-github   Проверить GitHub CLI и OpenSSH' \
-                '  --uninstall   Удаление служб NoVPN' \
+                '  --uninstall   Удалить службы NoVPN и сохранить настройки' \
+                '  --purge       С --uninstall также удалить системные настройки и копии' \
                 '  --version     Версия установщика'
             exit 0 ;;
         --version) echo "$title"; exit 0 ;;
         --reinstall) repair=(--reinstall) ;;
+        --repair-same)
+            [[ $EUID == 0 ]] || fail 'Внутренний параметр восстановления.'
+            restore=1 ;;
         --with-desktop) desktop=1; optional+=(--with-desktop) ;;
         --with-github) github=1; optional+=(--with-github) ;;
+        --purge) retention=--purge ;;
         --check|--uninstall)
             [[ $mode == install ]] || fail 'Выберите один режим.'
             mode=${1#--} ;;
@@ -77,8 +84,14 @@ while (($#)); do
     esac
     shift
 done
+[[ $retention == --keep || $mode == uninstall ]] || fail 'Используйте --purge только вместе с --uninstall.'
 [[ $mode != uninstall || ( ${#iface[@]} == 0 && ${#optional[@]} == 0 ) ]] || fail 'При удалении дополнительные параметры не нужны.'
 [[ $mode == install || ${#repair[@]} == 0 ]] || fail 'Параметр --reinstall применяется только при установке.'
+if (( restore )); then
+    [[ $mode == install && $confirmed == installed && ${#repair[@]} == 1 && ${#iface[@]} == 0 ]] ||
+        fail 'Несовместимые параметры восстановления.'
+    repair+=(--repair-same)
+fi
 for tool in tar gzip base64 sha256sum mktemp; do
     command -v "$tool" >/dev/null || fail "Не найдена утилита $tool."
 done
@@ -135,7 +148,11 @@ confirm_install() {
 }
 
 missing=()
-unset NOVPN_GITHUB_SUPPORT
+unset NOVPN_GITHUB_SUPPORT NOVPN_SIGNED_KIT
+if [[ $mode != uninstall && ( -e "$self.sig" || -L "$self.sig" ) ]]; then
+    export NOVPN_SIGNED_KIT="$self"
+fi
+if (( restore )) && [[ -z ${NOVPN_SIGNED_KIT:-} ]]; then fail 'Нет подписи комплекта восстановления.'; fi
 if [[ $mode != uninstall ]]; then
     support="$(dirname -- "$self")/support"
     if [[ -f "$support/gh" || -f "$support/GitHub-CLI-LICENSE.txt" ]]; then
@@ -189,6 +206,10 @@ if (( EUID != 0 )); then
     if [[ $mode == uninstall ]]; then
         ask 'Удалить службы и программы NoVPN? Перед удалением верните исходные ярлыки с помощью novpn-desktop remove.' || exit 1
         args+=(--uninstall)
+        if [[ $retention == --purge ]]; then
+            ask 'Также безвозвратно удалить /etc/novpn.conf, /etc/novpn-dns.conf и системные копии из /var/backups/novpn? Личные данные удаляются отдельно через менеджер.' || exit 1
+            args+=(--purge)
+        fi
     else
         if (( ! ${#missing[@]} )); then
             if ! report=$(bash "$tmp/install.sh" --check "${iface[@]}" 2>&1); then fail "$report"; fi
@@ -213,7 +234,11 @@ if (( EUID != 0 )); then
         fail 'Нужно системное подтверждение прав. Запустите установщик в терминале с sudo.'
     fi
     if [[ $mode == uninstall ]]; then
-        notice msgbox 'Системные компоненты NoVPN удалены. Основной конфиг и резервные копии сохранены.'
+        if [[ $retention == --purge ]]; then
+            notice msgbox 'Удаление системных компонентов завершено. Проверьте сообщения о сохранившихся файлах.'
+        else
+            notice msgbox 'Системные компоненты NoVPN удалены. Настройки и резервные копии сохранены.'
+        fi
     elif grep -Fxq 'X-Novpn=true' "${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop" 2>/dev/null; then
         notice msgbox "$result Ярлык Steam уже настроен. Полностью закройте Steam и запустите его через этот ярлык."
     elif [[ -f /usr/share/applications/steam.desktop || -f ${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop ]] &&
@@ -228,7 +253,7 @@ fi
 
 if [[ $mode == uninstall ]]; then
     [[ -f /etc/systemd/system/novpn-route.service ]] || fail 'Системная служба NoVPN не найдена.'
-    bash "$tmp/uninstall.sh"
+    bash "$tmp/uninstall.sh" "$retention"
     exit 0
 fi
 export NOVPN_UID=${PKEXEC_UID:-${SUDO_UID:-${NOVPN_UID:-}}}

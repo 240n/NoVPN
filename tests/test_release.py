@@ -61,7 +61,14 @@ class ReleaseTests(unittest.TestCase):
             )
             encoded = data.split(b"<<'NOVPN_PAYLOAD'\n")[1].split(b"\nNOVPN_PAYLOAD\n")[0]
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode="r:gz") as tar:
-                self.assertEqual(len(tar.getmembers()), 48)
+                self.assertEqual(len(tar.getmembers()), 53)
+                index = tar.extractfile("integrity.json").read()
+                fixed = {path: (tar.extractfile(src).read(), mode)
+                         for src, (path, mode) in install.integrity.layout().items()}
+                self.assertEqual(index, install.integrity.make_index("v1.0.0", fixed))
+                with zipfile.ZipFile(dest / "NoVPN-Desktop.sh") as desktop:
+                    self.assertEqual(desktop.read("novpn-diagnose"), tar.extractfile("native/novpn-diagnose").read())
+                    self.assertEqual(desktop.read("uninstall.sh"), tar.extractfile("uninstall.sh").read())
                 self.assertNotIn("systemd/system/novpn-maintain.timer", tar.getnames())
                 self.assertIn("systemd/system/novpn-network.service", tar.getnames())
                 self.assertIn("systemd/system/novpn-domains.service", tar.getnames())
@@ -74,6 +81,15 @@ class ReleaseTests(unittest.TestCase):
                 for entry in tar:
                     self.assertTrue(entry.isfile())
                     self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, 0))
+                    if entry.name in ("integrity.json", "native/novpn-manager"):
+                        continue
+                    if entry.name == "native/novpn-diagnose":
+                        self.assertEqual(entry.mode, 0o755)
+                        probe = Path(tmp) / "novpn-diagnose"
+                        probe.write_bytes(tar.extractfile(entry).read())
+                        probe.chmod(0o755)
+                        self.assertEqual(sp.check_output([probe, "--version"]), b"NoVPN Diagnostics v1.0.0\n")
+                        continue
                     if entry.name == "native/novpn-core":
                         self.assertEqual(entry.mode, 0o755)
                         core = Path(tmp) / "core"

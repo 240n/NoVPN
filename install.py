@@ -29,6 +29,7 @@ sys.path.insert(0, str(SRC / "gui"))
 import build_gui
 import build_native
 import updates
+import integrity
 from network import (
     DNS,
     NAME,
@@ -71,60 +72,33 @@ def payload(name, existing=None, manual=False, existing_dns=None):
     if existing_dns is not None:
         dns = bind_dns(existing_dns, name)
     files = {CONF: (cfg.encode(), 0o644), DNS: (dns.encode(), 0o644)}
-    for tool in ("novpn", "viavpn", "novpn-desktop"):
-        files[Path("/usr/local/bin") / tool] = ((SRC / "bin" / tool).read_bytes(), 0o755)
-    for tool in (
-        "novpn-route",
-        "novpn-dns-rules",
-        "novpn-steam-watch",
-        "novpn-steam-shell",
-        "steam-bridge",
-    ):
-        files[Path("/usr/local/lib/novpn") / tool] = ((SRC / "bin" / tool).read_bytes(), 0o755)
     version = (SRC / "VERSION").read_text().strip()
-    for binary, (dest, _, _) in build_native.PROGRAMS.items():
-        files[dest] = (build_native.payload(version, binary), 0o755)
-    files[Path("/usr/local/lib/novpn/VERSION")] = ((version + "\n").encode(), 0o644)
-    files[Path("/usr/local/lib/novpn/rules.py")] = ((SRC / "gui/rules.py").read_bytes(), 0o644)
-    files[Path("/usr/local/bin/novpn-manager")] = (build_gui.package(version), 0o755)
+    building = (SRC / "native/src/main.rs").is_file()
+    for source, (dest, mode) in integrity.layout().items():
+        if source in build_native.PROGRAMS:
+            data = build_native.payload(version, source)
+        elif building and source == integrity.MANAGER:
+            data = build_gui.package(version)
+        else:
+            data = (SRC / source).read_bytes()
+        files[dest] = (data, mode)
+    index = integrity.make_index(version, files)
+    if not building and index != (SRC / "integrity.json").read_bytes():
+        raise ValueError("Состав программы не соответствует списку файлов.")
+    files[integrity.INDEX] = (index, 0o644)
+    if not building and os.environ.get("NOVPN_SIGNED_KIT"):
+        block, signature, reference = integrity.verified_kit(Path(os.environ["NOVPN_SIGNED_KIT"]), version)
+        if reference != index:
+            raise ValueError("Подпись относится к другому составу сборки.")
+        files[integrity.CACHE] = (block, 0o644)
+        files[integrity.SIGNATURE] = (signature, 0o644)
     support = os.environ.get("NOVPN_GITHUB_SUPPORT")
     if support:
         for component in updates.SUPPORT:
-            dest = Path("/usr/local/lib/novpn") / component
+            dest = integrity.LIB / component
             files[dest] = (updates.support_file(Path(support), component), 0o755 if component == "gh" else 0o644)
-    files[Path("/usr/local/share/applications/novpn-manager.desktop")] = (
-        (SRC / "gui/novpn-manager.desktop").read_bytes(),
-        0o644,
-    )
-    files[Path("/usr/local/share/icons/hicolor/scalable/apps/novpn-manager.svg")] = (
-        (SRC / "gui/logo.svg").read_bytes(),
-        0o644,
-    )
-    for folder, names in [
-        (
-            "system",
-            [
-                "novpn-route.service",
-                "novpn-dns.service",
-                "novpn-mark@.service",
-                "novpn-steam@.service",
-                "novpn-network.service",
-                "novpn-domains.service",
-                "novpn-maintain.service",
-                "novpn-resume.service",
-                "novpn-traffic@.service",
-                "novpn-traffic@.socket",
-                "novpn-torrent@.socket",
-                "novpn-torrent@.service",
-            ],
-        ),
-        ("user", ["novpn.slice", "novpn-systemdns.slice", "novpn-anchor.service"]),
-    ]:
-        for unit in names:
-            path = Path("systemd") / folder / unit
-            files[Path("/etc") / path] = ((SRC / path).read_bytes(), 0o644)
-    hook = Path("/etc/NetworkManager/dispatcher.d/50-novpn")
-    files[hook] = ((SRC / "networkmanager" / hook.name).read_bytes(), 0o755)
+    if support or (not building and any((integrity.LIB / name).is_file() for name in updates.SUPPORT)):
+        files[integrity.LIB / "support.installed"] = (b"1\n", 0o644)
     return files
 
 
@@ -236,7 +210,8 @@ def apply(files, user):
     old_enabled = retire and system("is-enabled", "--quiet", OLD_TIMER.name, check=False)
     removed = []
     if build_native.CORE_DEST in files:
-        for path in RETIRED:
+        stale = () if integrity.CACHE in files else (integrity.CACHE, integrity.SIGNATURE)
+        for path in (*RETIRED, *stale):
             if path.is_symlink() or (path.exists() and not path.is_file()):
                 raise ValueError("Неожиданный тип файла: " + str(path))
             if path.exists():
@@ -389,6 +364,7 @@ def main():
     parser = argparse.ArgumentParser(description="Установка или обновление NoVPN")
     parser.add_argument("--check", action="store_true", help="проверить без записи файлов")
     parser.add_argument("--reinstall", action="store_true", help="восстановить файлы той же версии")
+    parser.add_argument("--repair-same", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--iface", metavar="NAME", help="явно выбрать физический интерфейс")
     parser.add_argument(
         "--confirmed-state", choices=("fresh", "config", "installed"), help=argparse.SUPPRESS
@@ -406,6 +382,14 @@ def main():
 
 
 def run_install(args):
+    if args.repair_same:
+        # This second check is inside the existing installation lock, after
+        # elevation. Do not repair over an update, rollback or removal.
+        if (not args.reinstall or args.iface or args.confirmed_state != "installed"
+                or integrity.installed_tag() != (SRC / "VERSION").read_text().strip()):
+            raise ValueError("Установленная версия изменилась. Восстановление отменено.")
+        if not os.environ.get("NOVPN_SIGNED_KIT") or integrity.settings_issues():
+            raise ValueError("Проверьте подпись комплекта и настройки NoVPN.")
     if not confirm_state(args.confirmed_state, args.check, args.reinstall or bool(args.iface)):
         return
     for tool in ("ip", "nft", "systemctl", "systemd-run", "ss", "dnsmasq", "runuser", "install", "getent"):
@@ -424,6 +408,12 @@ def run_install(args):
     if not os.access("/usr/bin/bwrap", os.X_OK) or old.get("BPF") == "0":
         print("Для отдельного режима торрентов нужны bubblewrap и NOVPN_BPF=1.", flush=True)
     files = payload(name, existing, args.iface is not None, DNS.read_text() if DNS.exists() else None)
+    if args.repair_same:
+        if integrity.CACHE not in files:
+            raise ValueError("Нет проверенного комплекта восстановления.")
+        # Preserve both configuration files byte-for-byte, including comments.
+        for path in (CONF, DNS):
+            files[path] = (path.read_bytes(), path.stat().st_mode & 0o777)
     preflight(files)
     if args.check:
         print("Проверка пройдена. Система не изменена.")

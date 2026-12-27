@@ -14,3 +14,6 @@ __pycache__/
 /native/novpn-first
 /native/novpn-net-watch
 /native/novpn-core
+
+/native/diagnose/target/
+/native/novpn-diagnose

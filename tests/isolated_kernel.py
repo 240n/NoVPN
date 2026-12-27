@@ -401,11 +401,18 @@ def run(
     net_watch=None,
     failures=False,
     handover=False,
+    maintenance=False,
 ):
     folder = folder.resolve()
     root = folder / "root"
     root.mkdir()
-    image(root, observer, systemd)
+    extras = ("flock", "rmdir", "systemd-stdio-bridge") if maintenance else ()
+    image(root, observer, systemd, extra_tools=extras)
+    if maintenance:
+        shutil.copyfile(ROOT / "tests/maintenance_guest.py", root / "maintenance_guest.py")
+        shutil.copyfile(ROOT / "uninstall.sh", root / "uninstall.sh")
+        shutil.copyfile(ROOT / "VERSION", root / "usr/local/lib/novpn/VERSION")
+        shutil.copy(observer.with_name("novpn-diagnose"), root / "usr/local/lib/novpn/novpn-diagnose")
     if handover:
         (root / "test-handover").touch()
         (root / "etc/systemd/system/novpn-dns.service.d/pause.conf").write_text(
@@ -531,7 +538,10 @@ def main():
         action="store_true",
         help="exercise native configuration, rollback and changing physical uplink",
     )
+    parser.add_argument("--maintenance", action="store_true", help="test diagnostics and removal with real guest services")
     ns = parser.parse_args()
+    if ns.maintenance and (not ns.systemd or ns.handover or ns.failures):
+        parser.error("--maintenance requires --systemd in a separate guest")
     if ns.handover and (not ns.systemd or ns.failures):
         parser.error("--handover requires --systemd and a separate run from --failures")
     if (ns.steam_launcher or ns.first or ns.net_watch or ns.failures) and not ns.systemd:
@@ -548,6 +558,7 @@ def main():
             net_watch=ns.net_watch,
             failures=ns.failures,
             handover=ns.handover,
+            maintenance=ns.maintenance,
             launcher=ns.steam_launcher,
             kvm=ns.kvm,
         )

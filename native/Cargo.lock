@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "novpn-steam-watch"
-version = "2.2.4"
+version = "2.3.0"

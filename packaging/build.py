@@ -6,14 +6,19 @@ import gzip
 import hashlib
 import io
 import re
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_gui
 import build_native
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "gui"), str(ROOT / "lib")]
+import integrity
+
 FILES = """
 install.py install.sh uninstall.sh novpn.conf novpn-dns.conf.in VERSION
 packaging/build_gui.py packaging/build_native.py gui/novpn-manager.desktop
@@ -53,15 +58,22 @@ def build(version, dest):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", version):
         raise ValueError("Expected vMAJOR.MINOR.PATCH")
     raw = io.BytesIO()
+    contents = {}
+    for name in FILES:
+        path = ROOT / name
+        if name in build_native.PROGRAMS:
+            contents[name] = build_native.payload(version, name)
+        else:
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(name)
+            contents[name] = (version + "\n").encode() if name == "VERSION" else path.read_bytes()
+    # Ship the exact installed ZipApp. zlib versions on the user's machine
+    # must not change its checksum relative to the signed release.
+    contents[integrity.MANAGER] = build_gui.package(version)
+    fixed = {path: (contents[src], mode) for src, (path, mode) in integrity.layout().items()}
+    contents["integrity.json"] = integrity.make_index(version, fixed)
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-        for name in sorted(FILES):
-            path = ROOT / name
-            if name in build_native.PROGRAMS:
-                data = build_native.payload(version, name)
-            else:
-                if not path.is_file() or path.is_symlink():
-                    raise ValueError(name)
-                data = (version + "\n").encode() if name == "VERSION" else path.read_bytes()
+        for name, data in sorted(contents.items()):
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             entry.mode = (

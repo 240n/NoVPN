@@ -425,12 +425,16 @@ def require_upgrade(tag):
         raise ValueError("Установленная версия уже обновлена.")
 
 
-def run_installer(data, expected, backup, support=None):
+def run_installer(data, expected, backup, support=None, *, signature=None):
     # Use a private copy of the exact bytes that passed validation.
     with tempfile.TemporaryDirectory(prefix="novpn-install-") as name:
         script = Path(name) / ASSET
         script.write_bytes(data)
         script.chmod(0o500)
+        if signature is not None:
+            proof = script.with_name(ASSET + ".sig")
+            proof.write_bytes(signature)
+            verify_signature(data, proof, expected)
         if support is not None:
             dest = script.parent / "support"
             dest.mkdir(mode=0o700)
@@ -450,10 +454,11 @@ def install_local(path, digest, tag, backup):
     data = linked_installer(path, digest, tag)
     verify_signature(data, path.with_name(ASSET + ".sig"), tag)
     support = path.parent / "support"
-    return run_installer(data, tag, backup, support if (support / "gh").exists() else None)
+    return run_installer(data, tag, backup, support if (support / "gh").exists() else None,
+                         signature=path.with_name(ASSET + ".sig").read_bytes())
 
 
-def checked_installer(desktop, expected, *, check_only=False):
+def checked_installer(desktop, expected, *, check_only=False, with_signature=False):
     """Fetch and verify in a worker. No installer is executed or persisted here."""
     release = recheck(desktop, expected, check_only=check_only)
     if not release["signed"]:
@@ -486,10 +491,10 @@ def checked_installer(desktop, expected, *, check_only=False):
         current = recheck(desktop, release, check_only=check_only)
         if not current["canVerify"]:
             raise ValueError("Релиз изменился. Повторите проверку.")
-        return data
+        return (data, (dest / (ASSET + ".sig")).read_bytes()) if with_signature else data
 
 
 def install_release(desktop, expected, backup):
     """Always verify a fresh copy, even if a manual signature check just succeeded."""
-    data = checked_installer(desktop, expected)
-    return run_installer(data, expected["tag"], backup)
+    data, signature = checked_installer(desktop, expected, with_signature=True)
+    return run_installer(data, expected["tag"], backup, signature=signature)

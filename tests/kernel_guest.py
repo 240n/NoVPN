@@ -864,6 +864,9 @@ def test_managers():
     )
     wait(lambda: Path("/sys/fs/bpf/novpn-1000").exists())
     service("is-active", "--quiet", "novpn-mark@1000.service")
+    if Path("/maintenance_guest.py").is_file():
+        runpy.run_path("/maintenance_guest.py")["verify"](user_command, ip, service)
+        return
     if Path("/test-handover").exists():
         import handover_guest
 

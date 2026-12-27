@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import sys
 import zipfile
 from pathlib import Path
 
@@ -34,6 +35,8 @@ FILES = [
     for name in (
         "manager.py",
         "diagnostics.py",
+        "integrity.py",
+        "maintenance.py",
         "rules.py",
         "library.py",
         "updates.py",
@@ -42,10 +45,10 @@ FILES = [
         "logo.svg",
     )
 ]
-FILES += ["bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
+FILES += ["uninstall.sh", "bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
 
 
-def package(version, installer_digest=""):
+def package(version, installer_digest="", diagnostic=None):
     stream = io.BytesIO()
     stream.write(HEADER)
     with zipfile.ZipFile(stream, "w") as archive:
@@ -58,6 +61,8 @@ def package(version, installer_digest=""):
         add("__main__.py", MAIN)
         add("VERSION", version + "\n")
         add("installer.sha256", installer_digest)
+        if diagnostic is not None:
+            add("novpn-diagnose", diagnostic)
         for name in FILES:
             path = ROOT / name
             if path.is_symlink() or not path.is_file():
@@ -71,7 +76,9 @@ def build(dest, version=None, installer=None):
     target = dest / "NoVPN-Desktop.sh"
     version = version or (ROOT / "VERSION").read_text().strip()
     digest = hashlib.sha256(installer.read_bytes()).hexdigest() if installer else ""
-    target.write_bytes(package(version, digest))
+    sys.path.insert(0, str(ROOT / "packaging"))
+    import build_native
+    target.write_bytes(package(version, digest, build_native.payload(version, build_native.DIAG_BINARY)))
     target.chmod(0o755)
     return target
 

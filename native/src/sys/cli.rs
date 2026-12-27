@@ -15,6 +15,11 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     match head.to_str() {
         Some("-h" | "--help") => usage(),
         Some("--list" | "-l") => return games::list(uid()),
+        Some("--diagnose") => {
+            return Err(process::Command::new("/usr/local/lib/novpn/novpn-diagnose")
+                .args(rest)
+                .exec());
+        }
         Some("--games") => return games::detail(uid()),
         Some("--browsers") if rest.is_empty() => return crate::browsers::report(&[]),
         Some("--torrent") => {
@@ -122,7 +127,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     Err(cmd.args(args).exec())
 }
 fn usage() -> ! {
-    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games | --browsers");
+    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games | --browsers\n       novpn --diagnose RULE SERVICE");
     process::exit(2)
 }
 #[cfg(test)]

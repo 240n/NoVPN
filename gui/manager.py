@@ -37,6 +37,8 @@ if not zipfile.is_zipfile(sys.argv[0]):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import diagnostics as diag
 import game_state
+import integrity
+import maintenance
 import network as routing
 import updates
 from library import Library, difference, load_backup, network_values, pack
@@ -59,7 +61,7 @@ def resource(name):
         with zipfile.ZipFile(sys.argv[0]) as archive:
             return archive.read(name)
     folder = Path(__file__).resolve().parent
-    if name == "VERSION":
+    if name in ("VERSION", "uninstall.sh"):
         return (folder.parent / name).read_bytes()
     return (folder.parent / "bin" / name if name == "steam-bridge" else folder / name).read_bytes()
 
@@ -105,6 +107,18 @@ def local_available():
         except (ValueError, OSError):
             pass
     return False
+
+
+def connection_binary():
+    if zipfile.is_zipfile(sys.argv[0]):
+        with zipfile.ZipFile(sys.argv[0]) as package:
+            if "novpn-diagnose" in package.namelist():
+                return package.read("novpn-diagnose")
+    else:
+        source = Path(__file__).resolve().parents[1] / "native/diagnose/target/release/novpn-diagnose"
+        if source.is_file():
+            return source.read_bytes()
+    return None
 
 
 def network_settings():
@@ -317,6 +331,10 @@ class Manager(QObject):
         self.library = Library(self.rules.state)
         self.meter = LiveMeter()
         self.meter_lock = threading.Lock()
+        self.connection_cancel = threading.Event()
+        self.removed = False
+        self.review = None
+        self.repair_tag = None
         self.active = False
         self.jobs = set()
         self.imported = None
@@ -370,6 +388,8 @@ class Manager(QObject):
         self.emit("message", message=text, error=error)
 
     def sync_installation(self, *_, force=False):
+        if self.removed or "maintenance" in self.jobs:
+            return
         # A ZIP installation replaces VERSION atomically. Watch the directory
         # as well as the file, and re-arm the file watch after a rename.
         path = updates.INSTALLED
@@ -447,7 +467,7 @@ class Manager(QObject):
             self.message(str(exc), True)
 
     def work(self, kind, callback):
-        if kind in self.jobs:
+        if kind in self.jobs or self.removed or "maintenance" in self.jobs:
             return
         self.jobs.add(kind)
         self.job.emit(kind, True)
@@ -467,6 +487,26 @@ class Manager(QObject):
     def finish(self, kind, result):
         self.jobs.discard(kind)
         self.job.emit(kind, False)
+        if kind in ("integrity", "removalPlan", "maintenance"):
+            if kind == "removalPlan":
+                self.review = result if result.get("token") else None
+            else:
+                self.repair_tag = result["tag"] if result.get("repairable") else None
+            if result.get("removed"):
+                self.removed = True
+                self.active = False
+                for timer in (self.periodic, self.settle, self.watcher, self.browser_settle):
+                    timer.stop()
+            elif kind == "maintenance":
+                self.sync_installation(force=True)
+            self.delivered.emit(kind, result)
+            return
+        if self.removed or "maintenance" in self.jobs:
+            return
+        if kind == "connection":
+            # Never write an entered host or raw probe failure to the journal.
+            self.delivered.emit(kind, result)
+            return
         if kind == "browsers":
             if result and "rows" in result:
                 self.browsers.update(result["rows"], time.monotonic())
@@ -560,6 +600,8 @@ class Manager(QObject):
         self.work("settings", network_settings)
 
     def schedule_watch(self, *_):
+        if self.removed or "maintenance" in self.jobs:
+            return
         paths = [game_state.RUNTIME / f"steam-{os.getuid()}{suffix}" for suffix in (".tsv", "")]
 
         def stamp(p):
@@ -575,6 +617,8 @@ class Manager(QObject):
                 self.settle.start()
 
     def watch_games(self):
+        if self.removed or "maintenance" in self.jobs:
+            return
         if not self.changes.directories() and game_state.RUNTIME.is_dir():
             self.changes.addPath(str(game_state.RUNTIME))
         if not self.library.preferences().get("notifications", True):
@@ -587,16 +631,22 @@ class Manager(QObject):
             self.message(msg, True)
 
     def check_periodic(self):
+        if self.removed or "maintenance" in self.jobs:
+            return
         if self.library.preferences().get("updates", False) and not self.github_busy():
             self.work("periodic", lambda: updates.check(VERSION))
 
     def browser_changed(self, *_):
+        if self.removed or "maintenance" in self.jobs:
+            return
         # A burst of helpers at launch requires only two settling samples.
         self.browser_repeat = True
         if not self.browser_settle.isActive():
             self.browser_settle.start(900)
 
     def check_browsers(self):
+        if self.removed or "maintenance" in self.jobs:
+            return
         if "browsers" in self.jobs:
             self.browser_repeat = True
             return
@@ -763,7 +813,33 @@ class Manager(QObject):
             self.message(str(exc), True)
 
     def handle(self, kind, args):
-        if kind == "scan":
+        if self.removed or "maintenance" in self.jobs:
+            if kind == "exit" and self.removed:
+                self.exitApproved.emit()
+            return
+        if kind in ("integrity", "removalPlan", "repairFiles", "removeSystem"):
+            if self.github_busy() or self.jobs.intersection(
+                    {"install", "apply", "configure", "connection", "compare", "integrity", "removalPlan"}):
+                raise ValueError("Дождитесь окончания других операций.")
+            if kind == "integrity":
+                self.repair_tag = None
+                self.work(kind, lambda: integrity.check(INSTALLER, PIN))
+            elif kind == "removalPlan":
+                self.review = None
+                self.work(kind, lambda: maintenance.preview(self.rules, args.get("purge")))
+            elif kind == "repairFiles":
+                tag, self.repair_tag = self.repair_tag, None
+                if not tag or tag != args.get("tag"):
+                    raise ValueError("Сначала проверьте целостность установленной версии.")
+                self.work("maintenance", lambda: maintenance.repair(tag, INSTALLER, PIN))
+            else:
+                review, self.review = self.review, None
+                if not review or review["token"] != args.get("token"):
+                    raise ValueError("Сначала проверьте список удаления.")
+                script = resource("uninstall.sh")
+                self.work("maintenance", lambda: maintenance.remove(
+                    self.rules, script, review, args.get("confirmation")))
+        elif kind == "scan":
             if not self.jobs.intersection({"install", "apply", "configure"}):
                 self.scan()
             self.refresh()
@@ -773,6 +849,18 @@ class Manager(QObject):
             self.work(kind, lambda: dict(rows=diag.extra_checks()))
         elif kind == "route":
             self.work(kind, lambda: dict(result=diag.inspect_route(args["target"])))
+        elif kind == "connection":
+            if self.jobs.intersection({"connection", "install", "configure", "apply", "maintenance"}):
+                return
+            try:
+                request = diag.connection_args(self.rules.entries, args)
+            except ValueError as exc:
+                self.emit(kind, error=str(exc))
+                return
+            cancel = self.connection_cancel = threading.Event()
+            self.work(kind, lambda: diag.connection(request, cancel, connection_binary()))
+        elif kind == "stopConnection":
+            self.connection_cancel.set()
         elif kind == "compare":
             self.work(kind, lambda: diag.compare(args["action"], args["target"]))
         elif kind == "meter":
@@ -852,6 +940,8 @@ class Manager(QObject):
         elif kind == "restore":
             self.restore(args.get("key", ""))
         elif kind in ("install", "download", "signature"):
+            if kind == "install" and self.jobs.intersection({"integrity", "connection", "removalPlan"}):
+                raise ValueError("Дождитесь окончания проверки.")
             if self.github_busy():
                 return
             self.sync_installation()
@@ -896,6 +986,7 @@ class Manager(QObject):
             raise ValueError("Неизвестное действие.")
 
     def shutdown(self):
+        self.connection_cancel.set()
         self.active = False
         for timer in (self.periodic, self.settle, self.watcher, self.browser_settle):
             timer.stop()

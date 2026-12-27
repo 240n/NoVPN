@@ -346,3 +346,88 @@ def journal():
         for line in reversed(text.splitlines())
         if len(line) > 26
     ]
+
+
+# Only UI integration. The native process validates the rules, selects probes,
+# collects measurements and determines every diagnostic verdict.
+PATHS = ("system", "direct", "system-dns", "strict", "vpn")
+SERVICES = ("steam", "battle", "rockstar", "models", "host")
+DIAGNOSE = Path("/usr/local/lib/novpn/novpn-diagnose")
+
+
+def connection_args(entries, args):
+    key, index, profile = (args.get(k) for k in ("key", "mode", "profile"))
+    if not isinstance(key, str) or type(index) is not int or index not in range(len(PATHS)):
+        raise ValueError("Выберите правило подключения.")
+    if key:
+        entry = entries.get(key)
+        if not key.endswith(".desktop") or not entry or entry["mode"] != index:
+            raise ValueError("Правило изменилось. Повторно выберите приложение.")
+        if entry.get("category") == "vpn":
+            raise ValueError("Для самого VPN используйте диагностику служб.")
+    if profile not in SERVICES:
+        raise ValueError("Выберите проверяемую службу.")
+    request = [PATHS[index], profile]
+    if profile == "host":
+        name = args.get("host")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9.-]{3,253}", name):
+            raise ValueError("Укажите только домен без адреса страницы, порта и параметров.")
+        request.append(name)
+    return request
+
+
+def connection(request, cancelled, embedded=None):
+    import signal
+    import tempfile
+    import time
+
+    with tempfile.TemporaryDirectory(prefix="novpn-check-") as directory:
+        path = DIAGNOSE
+        if embedded:
+            path = Path(directory) / "novpn-diagnose"
+            path.write_bytes(embedded)
+            path.chmod(0o500)
+        if not os.access(path, os.X_OK):
+            raise ValueError("Не найден модуль диагностики. Откройте переносной менеджер версии 2.3.")
+        if cancelled.is_set():
+            return {"cancelled": True}
+        proc = sp.Popen(
+            [path, *request], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+            start_new_session=True,
+        )
+        with proc:
+            end = time.monotonic() + 22
+            while True:
+                try:
+                    data = proc.communicate(timeout=0.15)[0]
+                    break
+                except sp.TimeoutExpired:
+                    if not cancelled.is_set() and time.monotonic() < end:
+                        continue
+                    # Only this invocation's private process group. This also
+                    # handles the strict launcher with its DNS mount namespace.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    if cancelled.is_set():
+                        return {"cancelled": True}
+                    raise ValueError("Время проверки истекло. Проверьте службы NoVPN.") from None
+        if cancelled.is_set():
+            return {"cancelled": True}
+        if proc.returncode == 2:
+            raise ValueError("Укажите полное публичное имя сайта, например example.org.")
+        if proc.returncode or len(data) > 65536:
+            raise ValueError("Не удалось запустить проверку в выбранном режиме. Проверьте службы NoVPN.")
+        result = json.loads(data)
+        if not (
+            isinstance(result, dict) and result.get("schema") == 1
+            and result.get("profile") == request[1]
+            and result.get("severity") in ("ok", "warning", "error")
+            and all(isinstance(result.get(k), str) for k in ("mode", "title", "reason", "action"))
+            and all(isinstance(result.get(k), list) for k in ("rows", "attempts", "outputs"))
+        ):
+            raise ValueError("Получен неизвестный формат результата. Проверьте версию NoVPN.")
+        result["time"] = time.strftime("%H:%M:%S")
+        return result

@@ -91,10 +91,44 @@ ApplicationWindow {
     readonly property bool observing: meter.observer==="events" || meter.observer==="poll"
     property var details: []
     property var compared: ({})
+    property var audit: ({})
+    property var review: ({})
+    property var removedResult: ({})
+    property string serviceError: ""
+    readonly property color danger: dark ? "#ff9ea9" : "#b22e42"
+    readonly property bool serviceReady: !githubBusy && !pending && !dirty && !tasks.connection && !tasks.compare && !tasks.removalPlan && !tasks.integrity
+    property var connection: ({})
+    property string testKey: ""
+    readonly property var testApps: apps.filter(a=>a.category!=="vpn")
+    readonly property var testEntry: testApps.find(a=>a.key===testKey)
+    readonly property var testModes: modeNames.concat(["ViaVPN · нужен туннель"])
+    readonly property var testServices: ["steam","battle","rockstar","models","host"]
+    readonly property var testNames: ["Steam","Battle.net","Rockstar Social Club","Hugging Face","Другой сайт"]
+    readonly property var testHosts: ["store.steampowered.com, узлы steamserver.net и steamcontent.com",
+        "account.battle.net","socialclub.rockstargames.com","huggingface.co",""]
+    function openTest(key) {
+        page=3; checksPage.currentIndex=3
+        if (!tasks.connection) chooseTest(key)
+    }
+    function chooseTest(key) {
+        testKey=key || ""
+        connection=({})
+        let a=testEntry
+        let label=(testKey+" "+(a?.title || "")).toLowerCase()
+        let service=!a || testKey==="steam.desktop" ? 0 :
+            label.includes("battle.net") ? 1 : label.includes("rockstar") ? 2 :
+            /lm[ ._-]*studio/.test(label) ? 3 : 4
+        profileChoice.currentIndex=service
+        testHost.clear()
+    }
+    function ms(value) { return value===null || value===undefined ? "—" : (value<1 ? "<1" : value)+" мс" }
+    function resultColor(value) {
+        return value==="ok" ? mint : value==="warning" ? warning : dark ? "#ff9ea9" : "#b22e42"
+    }
     property string routeLabel: ""
     property string scope: ""
     property var tasks: ({})
-    readonly property bool busy: !!(tasks.apply || tasks.configure || tasks.install)
+    readonly property bool busy: !!(tasks.apply || tasks.configure || tasks.install || tasks.maintenance)
     readonly property bool rulePage: page < 2
     property bool onlyRules: false
     property string note: ""
@@ -104,7 +138,7 @@ ApplicationWindow {
     property string iface: ""
     property string domainList: ""
     property bool loadingDraft: false
-    readonly property var names: ["Приложения", "Игры Steam", "Активность", "Диагностика", "Сеть", "Профили", "Журнал", "Обновления"]
+    readonly property var names: ["Приложения", "Игры Steam", "Активность", "Диагностика", "Сеть", "Профили", "Журнал", "Обновления", "Обслуживание"]
     readonly property var hints: [
         "Выберите категорию или настройте приложения по отдельности. Правила действуют при следующем запуске.",
         "Индивидуальные правила игр. Параметры запуска в Steam имеют приоритет.",
@@ -113,7 +147,8 @@ ApplicationWindow {
         "Физический адаптер и исключения для всех пользователей NoVPN.",
         "Наборы правил для работы и игр, перенос и восстановление настроек.",
         "События NoVPN на этом компьютере.",
-        "Стабильные версии из закрытого репозитория 240n/NoVPN."
+        "Стабильные версии из закрытого репозитория 240n/NoVPN.",
+        "Проверка целостности, восстановление и удаление программы."
     ]
     readonly property var symbols: ["M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
         "M7 6h10q3 0 4 6l1 5q0 5-5 0l-2-2H9l-2 2q-5 5-5 0l1-5q1-6 4-6z M6 10v4m-2-2h4m7-1h.1m3 2h.1",
@@ -122,7 +157,8 @@ ApplicationWindow {
         "M9 2h6v6H9z M3 16h6v6H3z M15 16h6v6h-6z M12 8v4M6 16v-4h12v4",
         "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8M7 4h4v4H7zM13 10h4v4h-4zM9 16h4v4H9z",
         "M5 3h14v18H5z M9 8h6m-6 4h6m-6 4h4",
-        "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"]
+        "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+        "M14 4a6 6 0 0 0-5 8L3 18l3 3 6-6a6 6 0 0 0 8-7l-4 4-4-4 4-4z"]
     readonly property string reloadIcon: "M20 11a8 8 0 1 0-2 7M20 4v7h-7"
     readonly property string plus: "M12 4v16 M4 12h16"
     readonly property string cross: "M6 6l12 12 M6 18 18 6"
@@ -182,6 +218,7 @@ ApplicationWindow {
     onPageChanged: {
         if (page!==2) { launchView=false; browserView=false }
         search.text = ""; onlyRules = false
+        if (page===8) { keepData.checked=true; servicePage.contentItem.contentY=0 }
         if (page === 3) { send("refresh"); send("advanced") }
         if (page === 4 && !dirty) send("refresh")
         if (page === 6) send("journal")
@@ -224,7 +261,19 @@ ApplicationWindow {
         }
         function onDelivered(kind,data) {
             switch(kind) {
+                case "removalPlan":
+                    if (data.error) { serviceError=data.error; servicePage.contentItem.contentY=0 }
+                    else if (page===8) { review=data; removalPrompt.open() }
+                    break
+                case "integrity":
+                case "maintenance":
+                    if (data.removed) { removedResult=data; break }
+                    audit=data; serviceError=data.error || ""
+                    servicePage.contentItem.contentY=0
+                    if (page!==8) announce(serviceError || "Проверка файлов завершена.",!!serviceError)
+                    break
                 case "installation":
+                    if (core!==data.core) audit=({})
                     core = data.core; installed = data.installed; localInstaller = data.localInstaller
                     if (!localInstaller && localSetup.visible) localSetup.close()
                     break
@@ -237,6 +286,7 @@ ApplicationWindow {
                     version = data.version; gh = data.gh
                     break
                 case "network": net = data; break
+                case "connection": connection=data; expandedTests.checked=false; break
                 case "settings": config = data; if (!dirty) setDraft(data,false); break
                 case "draft": setDraft(data,data.auto!==config.auto || (!data.auto && data.iface!==config.iface) || data.domains!==config.domains); break
                 case "configure": dirty=false; break
@@ -437,8 +487,107 @@ ApplicationWindow {
         }
     }
     Confirm {
+        id: repairPrompt; objectName: "repairPrompt"; title: "Восстановить файлы NoVPN?"
+        action: "Восстановить"
+        description: "Будет переустановлена "+(audit.tag || "")+" из подписанного комплекта. Настройки, правила, профили и копии сохранятся. После установки файлы будут проверены снова.\n\nСлужбы маршрутизации и DNS перезапустятся для всех пользователей. Закройте Steam и приложения с активными загрузками."
+        onAccepted: send("repairFiles",{tag:audit.tag})
+    }
+    Dialog {
+        id: removalPrompt; objectName: "removalPrompt"
+        width: Math.min(win.width-60,570); anchors.centerIn: Overlay.overlay
+        modal: true; padding: 22
+        onOpened: eraseWord.clear()
+        onRejected: { review=({}); eraseWord.clear() }
+        background: Rectangle { color: win.paper; radius: 14; border.color: win.line }
+        header: Txt {
+            text: review.purge ? "Удалить NoVPN и все его данные?" : "Удалить NoVPN "+(review.tag || "")+"?"
+            font.pixelSize: 19; font.bold: true; leftPadding: 22; topPadding: 20
+        }
+        contentItem: ColumnLayout {
+            spacing: 13
+            Body {
+                color: win.ink
+                text: "Службы, маршруты и DNS NoVPN будут отключены для всех пользователей компьютера. Сетевые соединения могут прерваться. Закройте Steam, торрент-клиенты и другие приложения с правилами."
+            }
+            Body { text: "Будут возвращены исходные ярлыки ("+(review.shortcuts || 0)+") и записи автозапуска ("+(review.startup || 0)+") текущего пользователя." }
+            Divider {}
+            Body {
+                visible: !review.purge; color: win.mint
+                text: "Сохраним настройки сети, профили и резервные копии. Активные правила можно будет вернуть из копии в разделе «Профили»."
+            }
+            Body {
+                visible: !!review.purge; color: win.warning
+                text: "Безвозвратно удалятся системные настройки и копии, ваши правила, профили, журнал менеджера и его резервные копии. Пользовательских файлов в списке — "+(review.count || 0)+"."
+            }
+            Body {
+                visible: !!review.purge; font.pixelSize: 12; maximumLineCount: 6
+                text: "/etc/novpn.conf   ·   /etc/novpn-dns.conf   ·   /var/backups/novpn\n"+(review.state || "")+"\n"+(review.games || "")+"\n/run/novpn   ·   Временные файлы NoVPN"
+            }
+            Body { text: "Личные файлы других пользователей, экспортированные копии и аккаунт GitHub сохранятся." }
+            Field {
+                id: eraseWord; objectName: "eraseWord"; visible: !!review.purge
+                placeholderText: "Для подтверждения введите УДАЛИТЬ"; maximumLength: 7
+                Accessible.name: placeholderText
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Btn { objectName: "cancelRemoval"; text: "Отмена"; onClicked: removalPrompt.reject() }
+                Btn {
+                    objectName: "confirmRemoval"; text: review.purge ? "Удалить всё" : "Удалить NoVPN"; fg: win.danger
+                    enabled: !!review.token && (!review.purge || eraseWord.text==="УДАЛИТЬ") && win.serviceReady
+                    onClicked: {
+                        let request={token:review.token,confirmation:review.purge ? eraseWord.text : "keep"}
+                        removalPrompt.accept(); eraseWord.clear(); review=({}); send("removeSystem",request)
+                    }
+                }
+            }
+        }
+    }
+    Dialog {
+        id: maintenanceStatus; objectName: "maintenanceStatus"
+        width: Math.min(win.width-60,510); anchors.centerIn: Overlay.overlay
+        modal: true; padding: 22; closePolicy: Popup.NoAutoClose
+        visible: !!tasks.maintenance || !!removedResult.removed
+        background: Rectangle { color: win.paper; radius: 14; border.color: win.line }
+        contentItem: ColumnLayout {
+            spacing: 15
+            RowLayout {
+                BusyIndicator { running: !!tasks.maintenance; visible: running; Layout.preferredWidth: 29; Layout.preferredHeight: 29 }
+                Heading { text: removedResult.message || "Обслуживание NoVPN" }
+            }
+            Body {
+                text: !removedResult.removed ? "Подтвердите действие в системном окне. Дождитесь окончания операции." :
+                    removedResult.purge ? "Проверка оставшихся файлов завершена." : "Настройки и резервные копии сохранены."
+            }
+            Body { visible: !!removedResult.backup; text: "Копия правил\n"+(removedResult.backup || "") }
+            Body {
+                visible: !!removedResult.remaining?.length; color: win.warning
+                text: "Остались файлы или компоненты ("+(removedResult.remaining?.length || 0)+")"
+            }
+            ScrollView {
+                visible: !!removedResult.remaining?.length; Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(145,remainingList.implicitHeight)
+                contentWidth: availableWidth
+                Body { id: remainingList; text: (removedResult.remaining || []).join("\n"); width: parent.width; color: win.ink }
+            }
+            Btn { objectName: "finishRemoval"; visible: !!removedResult.removed; text: "Закрыть NoVPN"; Layout.alignment: Qt.AlignRight; primary: true; onClicked: send("exit") }
+        }
+    }
+    Confirm {
         id: discard; objectName: "discardChanges"; title: "Выйти из NoVPN?"; description: "Несохранённые изменения будут потеряны."
         action: "Выйти"; onAccepted: win.requestExit(true)
+    }
+    Confirm {
+        id: confirmTest; objectName: "confirmConnection"
+        property var request: ({})
+        title: "Проверить соединение?"
+        action: "Проверить"
+        description: "Правило «"+(testModes[request.mode] || "")+"». Проверяемые адреса — "+
+            (request.host && request.profile==="host" ? request.host : testHosts[testServices.indexOf(request.profile)] || "")+
+            ". Серверы увидят адрес выбранного выхода. "+
+            ([1,3].includes(request.mode) ? "Будут отдельно проверены настроенные прямые DNS. " : "")+
+            "В системном режиме выход зависит от состояния VPN. Данные аккаунта не отправляются."
+        onAccepted: { connection=({}); send("connection",request) }
     }
     Confirm {
         id: external
@@ -604,9 +753,9 @@ ApplicationWindow {
             }
             Body {
                 Layout.leftMargin: 27; Layout.rightMargin: 26; Layout.bottomMargin: 18
-                color: !installed || (page===1 && (!steamDirect || !support)) ? win.warning : win.sub
+                color: (!installed && page!==8) || (page===1 && (!steamDirect || !support)) ? win.warning : win.sub
                 font.pixelSize: 14
-                text: !installed ? "Установите NoVPN для управления правилами. Доступен только просмотр." :
+                text: !installed && page!==8 ? "Установите NoVPN для управления правилами. Доступен только просмотр." :
                       page===1 && !support ? "Для игр нужен обработчик Steam из комплекта NoVPN." :
                       page===1 && !steamDirect ? "Для индивидуальных правил запустите клиент Steam через NoVPN." :
                       browserView ? "Группа задаёт правило для новых соединений. Выходной интерфейс виден только при передаче данных." :
@@ -729,6 +878,15 @@ ApplicationWindow {
                                 color: cell.direct && (page!==1 || (steamDirect && support)) ? win.mint : win.sub
                                 font.pixelSize: 13; Layout.preferredWidth: 137
                             }
+                            Btn {
+                                visible: page===0 && cell.item.category!=="vpn"
+                                objectName: "probe-"+cell.item.key
+                                enabled: installed && !busy && !tasks.connection
+                                flatStyle: true; symbol: symbols[3]
+                                Accessible.name: "Проверить соединение · "+cell.item.title
+                                ToolTip.visible: hovered; ToolTip.text: "Проверить соединение"
+                                onClicked: openTest(cell.item.key)
+                            }
                             Choice {
                                 id: routeChoice; objectName: "mode-"+cell.item.key
                                 Layout.preferredWidth: page===1 ? 180 : 218
@@ -757,6 +915,10 @@ ApplicationWindow {
                     RowLayout {
                         Layout.fillWidth: true; spacing: 18
                         Heading { text: graph.title || "Все процессы" }
+                        Btn {
+                            objectName: "activityTest"; text: "Проверка соединения"; symbol: symbols[3]
+                            onClicked: openTest(apps.some(a=>a.key==="steam.desktop") ? "steam.desktop" : "")
+                        }
                         Txt { text: "↓  "+graph.rx; color: win.blue; font.weight: Font.DemiBold }
                         Txt { text: "↑  "+graph.tx; color: win.mint; font.weight: Font.DemiBold }
                     }
@@ -1005,7 +1167,9 @@ ApplicationWindow {
 
             PageScroll {
                 visible: page===3
+                id: checksScroll
                 RowLayout {
+                    visible: checksPage.currentIndex!==3
                     Layout.fillWidth: true; spacing: 12
                     Metric { label: "С меткой NoVPN"; value: net.direct || "Нет данных"; accent: net.good ? win.mint : win.ink }
                     Metric { label: "Системный маршрут"; value: net.regular || "Нет данных" }
@@ -1014,9 +1178,166 @@ ApplicationWindow {
                 RowLayout {
                     id: checksPage
                     property int currentIndex: 0
+                    onCurrentIndexChanged: checksScroll.contentItem.contentY=0
                     Btn { text: "Проверка связи"; selected: checksPage.currentIndex===0; onClicked: checksPage.currentIndex=0 }
                     Btn { text: "Службы"; selected: checksPage.currentIndex===1; onClicked: checksPage.currentIndex=1 }
                     Btn { objectName: "extraChecks"; text: "DNS и конфликты"; selected: checksPage.currentIndex===2; onClicked: checksPage.currentIndex=2 }
+                    Btn {
+                        objectName: "connectionTab"; text: "Приложения"; selected: checksPage.currentIndex===3
+                        onClicked: checksPage.currentIndex=3
+                    }
+                }
+                Box {
+                    visible: checksPage.currentIndex===3
+                    Heading { text: "Проверка соединения" }
+                    Body { text: "Разовая проверка выбранного правила. Приложение не запустится, маршруты не изменятся." }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 12
+                        ColumnLayout {
+                            Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 4
+                            Body { text: "Приложение" }
+                            Choice {
+                                id: testApp; objectName: "testApp"; Accessible.name: "Приложение для проверки"
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                enabled: !tasks.connection
+                                model: ["Выбрать правило вручную"].concat(testApps.map(a=>a.title))
+                                currentIndex: 1+testApps.findIndex(a=>a.key===testKey)
+                                onActivated: function(index) { chooseTest(index ? testApps[index-1].key : "") }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 4
+                            Body { text: "Правило" }
+                            Choice {
+                                id: testMode; objectName: "testMode"; Accessible.name: "Правило теста"
+                                property int manualMode: 0
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                enabled: !testEntry && !tasks.connection
+                                model: testModes; currentIndex: testEntry ? testEntry.mode : manualMode
+                                onActivated: function(index) { manualMode=index; connection=({}) }
+                            }
+                        }
+                    }
+                    Body {
+                        visible: !!testEntry && changes[testKey]!==undefined
+                        color: win.warning; text: "Есть несохранённые изменения. Проверяется действующее правило."
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Choice {
+                            id: profileChoice; objectName: "testProfile"; Accessible.name: "Проверяемая служба"
+                            Layout.preferredWidth: 195; model: testNames
+                            enabled: !tasks.connection; onActivated: connection=({})
+                        }
+                        Field {
+                            id: testHost; objectName: "testHost"; maximumLength: 253
+                            visible: profileChoice.currentIndex===4
+                            placeholderText: "Домен, например example.org"
+                            enabled: !tasks.connection
+                            onTextEdited: connection=({})
+                        }
+                        Body {
+                            visible: profileChoice.currentIndex!==4
+                            text: profileChoice.currentIndex===0 ? "Связь, магазин, загрузки" : testHosts[profileChoice.currentIndex] || ""
+                        }
+                        Btn {
+                            objectName: "startConnection"; primary: !tasks.connection
+                            text: tasks.connection ? "Остановить" : connection.title ? "Проверить снова" : "Проверить"
+                            enabled: !!tasks.connection || (!busy && installed && (!testKey || !!testEntry)
+                                && (profileChoice.currentIndex!==4 || testHost.text.trim().length>0))
+                            onClicked: {
+                                if (tasks.connection) send("stopConnection")
+                                else {
+                                    confirmTest.request={key:testKey,mode:testMode.currentIndex,
+                                        profile:testServices[profileChoice.currentIndex],host:testHost.text.trim()}
+                                    confirmTest.open()
+                                }
+                            }
+                        }
+                    }
+                    Body {
+                        visible: !tasks.connection && !connection.title && !connection.error
+                        text: connection.cancelled ? "Проверка остановлена." :
+                            profileChoice.currentIndex===4 ? "Укажите только публичное имя сайта без пути, порта или параметров. Проверяется HTTPS по IPv4." :
+                            "Проверяется доступ к службе по IPv4. Вход в аккаунт и загрузка файлов не выполняются."
+                    }
+                    RowLayout {
+                        visible: !!tasks.connection; Layout.fillWidth: true
+                        BusyIndicator { running: visible; Layout.preferredWidth: 26; Layout.preferredHeight: 26 }
+                        Body { text: "Проверяю DNS, соединение и выходной интерфейс…" }
+                    }
+                    Alert { visible: !!connection.error; caution: true; message: connection.error || "" }
+                }
+                Box {
+                    visible: checksPage.currentIndex===3 && !!connection.title && !tasks.connection
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Rectangle { width: 9; height: 9; radius: 5; color: resultColor(connection.severity) }
+                        Body {
+                            objectName: "diagnosisTitle"; text: connection.title || ""; color: win.ink
+                            font.pixelSize: 17; font.weight: Font.DemiBold
+                        }
+                        Txt { text: connection.time || ""; color: win.sub; font.pixelSize: 12 }
+                    }
+                    Body { text: connection.reason || "" }
+                    Body {
+                        visible: !!connection.rows?.length
+                        text: "Проверка  ·  "+(connection.mode || "")+"     "+(connection.outputs?.length ?
+                            "Измеренный выход  ·  "+connection.outputs.join(", ") : "Нет подтверждения от счётчиков")+
+                            "     "+ms(connection.elapsedMs)
+                        font.weight: Font.Medium
+                    }
+                    Divider {}
+                    RowLayout {
+                        Layout.fillWidth: true; visible: !!connection.rows?.length
+                        Body { text: "Что проверяли"; Layout.preferredWidth: 150 }
+                        Body { text: "Маршрут"; Layout.preferredWidth: 145 }
+                        Body { text: "Результат"; Layout.preferredWidth: 168 }
+                        Txt { text: "Время"; color: win.sub; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 80; font.pixelSize: 13 }
+                    }
+                    Repeater {
+                        model: connection.rows || []
+                        ColumnLayout {
+                            id: measured; required property var modelData
+                            Layout.fillWidth: true; spacing: 9
+                            Divider {}
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Body { text: measured.modelData.title; color: win.ink; font.weight: Font.Medium; Layout.preferredWidth: 150 }
+                                Body { text: measured.modelData.path; Layout.preferredWidth: 145 }
+                                Body { text: measured.modelData.result; color: resultColor(measured.modelData.status)
+                                    font.weight: Font.DemiBold; Layout.preferredWidth: 168 }
+                                Txt { text: ms(measured.modelData.ms); Layout.preferredWidth: 80; horizontalAlignment: Text.AlignRight; font.pixelSize: 13 }
+                            }
+                        }
+                    }
+                    Divider {}
+                    Body { text: "Что можно сделать"; color: win.blue; font.weight: Font.DemiBold }
+                    Body { text: connection.action || ""; color: win.ink }
+                    Btn {
+                        id: expandedTests; objectName: "connectionDetails"; visible: !!connection.attempts?.length
+                        checkable: true; flatStyle: true; fg: win.blue
+                        text: checked ? "Скрыть подробности" : "Показать попытки и время ответа"
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; visible: expandedTests.checked; spacing: 9
+                        Body { text: "Время в строке включает все попытки. Службы проверяются параллельно. Интерфейс сокета определён по исходному адресу, итоговый выход всей проверки — по счётчикам группы." }
+                        Repeater {
+                            model: connection.attempts || []
+                            ColumnLayout {
+                                id: attempt; required property var modelData
+                                readonly property var a: modelData
+                                Layout.fillWidth: true; spacing: 3
+                                Divider {}
+                                Body { color: win.ink; text: attempt.a.target+"  ·  "+attempt.a.result+"  ·  "+ms(attempt.a.ms) }
+                                Body { text: (attempt.a.device ? "Сокет "+attempt.a.device+"   " : "")+
+                                     (attempt.a.dnsMs!==null ? "DNS "+ms(attempt.a.dnsMs)+"   " : "")+
+                                     (attempt.a.tcpMs!==null ? "TCP "+ms(attempt.a.tcpMs)+"   " : "")+
+                                     (attempt.a.tlsMs!==null ? "TLS "+ms(attempt.a.tlsMs)+"   " : "")+
+                                     (attempt.a.queries ? "Запросов DNS — "+attempt.a.queries : "") }
+                            }
+                        }
+                    }
                 }
                 Box {
                     visible: checksPage.currentIndex===0
@@ -1059,7 +1380,7 @@ ApplicationWindow {
                     Body { visible: !!routeLabel; text: routeLabel; font.weight: Font.DemiBold; color: win.ink }
                 }
                 Box {
-                    visible: checksPage.currentIndex!==0
+                    visible: checksPage.currentIndex===1 || checksPage.currentIndex===2
                     Heading { text: checksPage.currentIndex===1 ? "Состояние компонентов" : "Проверки на компьютере" }
                     Body { visible: checksPage.currentIndex===2 && !details.length; text: tasks.advanced ? "Проверяю службы и правила…" : "Данные недоступны" }
                     Repeater {
@@ -1212,6 +1533,92 @@ ApplicationWindow {
                 Body { text: systemEvents ? "До 60 записей из journalctl с правами текущего пользователя." : "До 150 локальных записей. Журнал не отправляется в GitHub." }
             }
 
+            PageScroll {
+                id: servicePage; visible: page===8
+                Alert {
+                    visible: pending || dirty || !!tasks.connection
+                    caution: true; message: tasks.connection ? "Дождитесь окончания проверки соединения." : "Сохраните или отмените изменения перед обслуживанием."
+                }
+                Box {
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 15
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 5
+                            Heading { text: "Файлы программы" }
+                            Body { text: "Установленная версия   ·   "+(audit.tag || core || (installed ? "Не определена" : "Не обнаружена")) }
+                        }
+                        Btn {
+                            objectName: "checkIntegrity"; text: tasks.integrity ? "Проверяю…" : "Проверить целостность"
+                            primary: !audit.repairable; enabled: serviceReady
+                            onClicked: { audit=({}); serviceError=""; send("integrity") }
+                        }
+                    }
+                    Body {
+                        visible: !audit.tag
+                        text: "Сверим файлы приложения и служб с контрольными суммами. Настройки сети проверим отдельно. Для этой проверки не нужен интернет."
+                    }
+                    Divider { visible: !!audit.tag }
+                    RowLayout {
+                        visible: !!audit.tag; Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 5
+                            Txt {
+                                objectName: "integrityResult"; Layout.fillWidth: true; font.weight: Font.DemiBold
+                                color: audit.rows?.length || !audit.signed ? win.warning : win.mint
+                                text: audit.tag ? "Проверено файлов — "+audit.count+"    ·    Замечаний — "+(audit.rows?.length || 0) : ""
+                            }
+                            Body { text: audit.signed ? "Подпись издателя подтверждена" : "Локальный список файлов" }
+                        }
+                        Btn {
+                            objectName: "repairFiles"; text: "Восстановить"; primary: true
+                            visible: !!audit.changed; enabled: serviceReady && !!audit.repairable
+                            onClicked: repairPrompt.open()
+                        }
+                    }
+                    Alert { visible: !!audit.warning; caution: true; message: audit.warning || "" }
+                    Alert { visible: !!audit.message; message: audit.message || "" }
+                    Body { visible: !!audit.settings; color: win.warning; text: "Сначала проверьте настройки сети. Восстановление файлов их не изменяет." }
+                    Repeater {
+                        model: audit.rows || []
+                        RowLayout {
+                            required property var modelData
+                            Layout.fillWidth: true; spacing: 10
+                            Body { text: modelData.title; color: win.ink }
+                            Txt { text: modelData.value; color: win.warning; font.pixelSize: 13 }
+                        }
+                    }
+                }
+                Alert { visible: serviceError!==""; message: serviceError; caution: true }
+                Box {
+                    Heading { text: "Удаление NoVPN" }
+                    Body { text: "Вернём исходные ярлыки и автозапуск текущего пользователя. Службы и сетевые правила NoVPN будут удалены для всех пользователей компьютера." }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 2
+                        RadioButton {
+                            id: keepData; objectName: "keepData"; checked: true
+                            text: "Сохранить настройки и резервные копии"
+                            font.pixelSize: 14; palette.windowText: win.ink; palette.buttonText: win.ink
+                        }
+                        Body { Layout.leftMargin: 33; text: "Создадим копию активных правил для повторной установки." }
+                        RadioButton {
+                            id: eraseData; objectName: "eraseData"
+                            text: "Удалить все данные NoVPN"
+                            font.pixelSize: 14; palette.windowText: win.ink; palette.buttonText: win.ink
+                        }
+                        Body { Layout.leftMargin: 33; text: "Включая системные настройки, ваши профили, правила и резервные копии." }
+                    }
+                    Divider {}
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Body { text: "Сначала покажем, что изменится, и запросим подтверждение." }
+                        Btn {
+                            objectName: "removeSystem"; text: tasks.removalPlan ? "Проверяю…" : "Удалить NoVPN"
+                            fg: win.danger; enabled: serviceReady
+                            onClicked: { serviceError=""; send("removalPlan",{purge:eraseData.checked}) }
+                        }
+                    }
+                }
+            }
             PageScroll {
                 visible: page===7
                 Box {

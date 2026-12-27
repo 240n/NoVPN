@@ -16,6 +16,10 @@ if Path('/run/read-only').exists() and action not in ('is-active','is-enabled'):
     sys.exit(71)
 if action in ('daemon-reload', 'reset-failed'):
     sys.exit(0)
+if action=="stop":
+    units=[p.name for pattern in units for p in Path("/run").glob(pattern)]
+if action=="is-active" and "*" in units[0]:
+    sys.exit(0 if any(Path("/run").glob(units[0])) else 3)
 for unit in units:
     path=Path('/run')/unit
     enabled=Path('/run')/(unit+'.enabled')
@@ -68,6 +72,9 @@ if test -f /support/gh; then
     /usr/local/lib/novpn/gh --version | grep -F 'gh version 2.108.0'
 fi
 test -x /usr/local/lib/novpn/novpn-core
+test -f /usr/local/lib/novpn/integrity.json
+/usr/local/lib/novpn/novpn-diagnose --version | grep -Fx "NoVPN Diagnostics $(cat /usr/local/lib/novpn/VERSION)"
+/usr/local/bin/novpn --diagnose --help | grep -F 'novpn --diagnose'
 # An overlong comment is still a valid literal config for the GUI parser.
 # Require the new native parser to reject it before any unit is touched.
 cp /etc/novpn.conf /tmp/original
@@ -164,6 +171,8 @@ test -e /run/novpn-mark@1001.service
 test -e /run/novpn-steam@1001.service
 test ! -e /run/novpn-traffic@1001.socket
 bash /installer --uninstall
+[ ! -e /usr/local/lib/novpn/integrity.json ]
+[ ! -e /usr/local/lib/novpn/novpn-diagnose ]
 [ ! -e /usr/local/bin/novpn ]
 [ ! -e /usr/local/bin/novpn-manager ]
 [ ! -e /usr/local/lib/novpn/novpn-steam-rs ]
@@ -229,8 +238,8 @@ test ! -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/expected
-grep -Fqx 'v2.2.4' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.4'
+grep -Fqx 'v2.3.0' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.3.0'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
@@ -286,18 +295,18 @@ test ! -e /run/novpn-maintain.timer
 test ! -e /run/novpn-maintain.timer.enabled
 test -e /run/novpn-network.service
 test -e /run/novpn-network.service.enabled
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.2.4'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.3.0'
 head -1 /usr/local/bin/viavpn | grep -Fx '#!/usr/local/lib/novpn/novpn-first --via'
 /usr/local/bin/viavpn --help 2>&1 | grep -F 'usage: viavpn'
-grep -Fqx 'v2.2.4' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.2.4'
+grep -Fqx 'v2.3.0' /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.3.0'
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
     test ! -e "/usr/local/lib/novpn/$name"
 done
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.4 ('
-/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.2.4'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.3.0 ('
+/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.3.0'
 test -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 echo "PASS v2.1.0-rc.2 rollback and patch upgrade, preserved torrent shortcut, Steam preference and DNS"
@@ -343,7 +352,7 @@ if [[ $1 == v1.0.0 ]]; then
 else
     sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
 fi
-if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4) && -f /support/gh ]]; then
     sha256sum /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} >>/tmp/old
 fi
 touch /run/fail
@@ -351,7 +360,7 @@ if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; f
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/settings
 sha256sum -c /tmp/old
-if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3) || ! -f /support/gh ]]; then
+if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4) || ! -f /support/gh ]]; then
     test ! -e /usr/local/lib/novpn/gh
 fi
 test -e /run/novpn-dns.service
@@ -360,7 +369,7 @@ if [[ $1 == v1.0.0 ]]; then
     test ! -e /usr/local/lib/novpn/novpn-core
     test ! -e /usr/local/bin/novpn-manager
 fi
-if [[ ($1 == v2.2.2 || $1 == v2.2.3) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4) && -f /support/gh ]]; then
     # The update button passes just the verified installer, without the ZIP's support directory.
     mkdir /tmp/from-manager
     cp /installer /tmp/from-manager/NoVPN-Linux.sh
@@ -373,17 +382,17 @@ else
 fi
 sha256sum -c /tmp/settings
 cmp /tmp/migrated.conf /etc/novpn.conf
-grep -Fxq v2.2.4 /usr/local/lib/novpn/VERSION
-/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.2.4'
-/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.2.4'
-/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.2.4'
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.2.4'
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.2.4 ('
+grep -Fxq v2.3.0 /usr/local/lib/novpn/VERSION
+/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.3.0'
+/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.3.0'
+/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.3.0'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.3.0'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.3.0 ('
 test ! -e /usr/local/lib/novpn/novpn-bpf
 test -e /run/novpn-network.service
 test -e /run/novpn-dns.service
 test -e /run/novpn-steam@1000.service
-echo "PASS $1 -> v2.2.4 migration, rollback, retained Steam shortcut, game rule and DNS"
+echo "PASS $1 -> v2.3.0 migration, rollback, retained Steam shortcut, game rule and DNS"
 """
 )
 
@@ -391,6 +400,8 @@ echo "PASS $1 -> v2.2.4 migration, rollback, retained Steam shortcut, game rule 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installer", type=Path)
+    parser.add_argument("--maintenance", action="store_true", help="Test signed repair and both removal modes offline")
+    parser.add_argument("--stable-224", type=Path, help="v2.2.4 release installer")
     parser.add_argument(
         "legacy", nargs="*", type=Path, help="2.0 rc.1 then 2.1 rc.2, rc.4, rc.5, rc.6, rc.7, rc.8 in order"
     )
@@ -469,6 +480,31 @@ def main():
             file.write_text(src)
             file.chmod(0o755)
             args += ["--ro-bind", str(file), "/usr/bin/" + tool]
+        if opts.maintenance:
+            import sys
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import isolated_maintenance as guest
+
+            auth = tmp / "pkexec"
+            auth.write_text(guest.AUTH)
+            auth.chmod(0o755)
+            gui = installer.with_name("NoVPN-Desktop.sh")
+            proof = installer.with_name(installer.name + ".sig")
+            if proof.is_file() and not proof.is_symlink():
+                args.extend(["--ro-bind", str(proof), "/publisher-proof"])
+            common = [*args, "--ro-bind", str(gui), "/preview", "--ro-bind", str(auth), "/usr/bin/pkexec"]
+            setup = CHECK.split("bash /installer --check")[0]
+            sp.run([*common, "/usr/bin/bash", "-c", setup + guest.CHECK], check=True)
+            if opts.stable_224:
+                common.extend(["--ro-bind", str(opts.stable_224.resolve(strict=True)), "/previous"])
+                tag = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+                bundle = installer.with_name(f"NoVPN-{tag}-linux-x86_64.zip")
+                signature = bundle.with_suffix(".zip.sig")
+                if proof.is_file() and not proof.is_symlink() and bundle.is_file() and signature.is_file():
+                    common.extend(["--ro-bind", str(bundle), "/bundle", "--ro-bind", str(signature), "/bundle.sig"])
+                for source in ("manager", "kit"):
+                    sp.run([*common, "/usr/bin/bash", "-c", setup + guest.MIGRATE_224, "test", source], check=True)
+            return
         sp.run([*args, "/usr/bin/bash", "-c", CHECK], check=True)
         for path, version in (
             (opts.previous_stable, "v1.0.0"),
@@ -477,6 +513,7 @@ def main():
             (opts.stable_221, "v2.2.1"),
             (opts.stable_222, "v2.2.2"),
             (opts.stable_223, "v2.2.3"),
+            (opts.stable_224, "v2.2.4"),
         ):
             if path:
                 previous = path.resolve(strict=True)

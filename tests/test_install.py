@@ -98,7 +98,11 @@ class Networks(unittest.TestCase):
         dns = files[Path("/etc/novpn-dns.conf")][0]
         self.assertEqual(dns.count(b"@ethernet"), 2)
         self.assertNotIn(b"{{", dns)
-        self.assertEqual(len(files), 35)
+        self.assertEqual(len(files), 37)
+        index = inst.integrity.parse_index(files[inst.integrity.INDEX][0])
+        self.assertEqual(len(index["files"]), 34)
+        self.assertNotIn(str(inst.CONF), index["files"])
+        self.assertEqual(files[inst.build_native.DIAG_DEST][0][:4], b"\x7fELF")
         self.assertNotIn(inst.OLD_TIMER, files)
         self.assertIn(Path("/etc/systemd/system/novpn-network.service"), files)
         self.assertIn(Path("/etc/systemd/system/novpn-domains.service"), files)

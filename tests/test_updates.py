@@ -358,7 +358,7 @@ class UpdateTests(unittest.TestCase):
             launch.assert_not_called()
             self.sign_installer()
             u.install_release("v1.0.0", self.expected, self.fail)
-            launch.assert_called_once_with(self.payload, self.tag, self.fail)
+            launch.assert_called_once_with(self.payload, self.tag, self.fail, signature=self.signature.read_bytes())
             launch.reset_mock()
             u.INSTALLED.write_text(self.tag)
             current = u.check(self.tag)

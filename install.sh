@@ -7,7 +7,7 @@ if [[ $# == 1 && $1 == --state ]]; then
     for file in /etc/systemd/system/novpn-{route,dns,mark@,steam@}.service \
                 /etc/systemd/user/novpn-anchor.service \
                 /usr/local/bin/{novpn,novpn-desktop,viavpn,novpn-manager} \
-                /usr/local/lib/novpn/novpn-{route,bpf,core,net-watch,first,steam-watch,steam-rs,dns-rules,steam-shell} \
+                /usr/local/lib/novpn/novpn-{route,bpf,core,diagnose,net-watch,first,steam-watch,steam-rs,dns-rules,steam-shell} \
                 /etc/NetworkManager/dispatcher.d/50-novpn; do
         if [[ -f $file ]]; then
             echo installed
