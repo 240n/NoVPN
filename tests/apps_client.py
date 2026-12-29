@@ -114,24 +114,32 @@ def nested():
     socket_check("direct")
 
 
-def strict():
-    inherit("strict")
+def verify_resolvers(ordinary=False):
+    inherit("direct" if ordinary else "strict")
     assert Path("/etc/resolv.conf").read_text() == "nameserver 127.0.0.53\n"
     for path in ("/run/systemd/resolve/io.systemd.Resolve", "/run/nscd/socket", "/run/dbus/system_bus_socket", "/tmp/dns-alias"):
         with socket.socket(socket.AF_UNIX) as so:
+            if ordinary and path == "/run/dbus/system_bus_socket":
+                so.connect(path)
+                continue
             try:
                 so.connect(path)
             except OSError as e:
                 assert e.errno == errno.ECONNREFUSED, (e, path)
             else:
                 raise AssertionError(path)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as so:
-        must_fail(lambda:so.sendto(b"not-a-query", "/run/avahi-daemon/socket"))
+    if not ordinary:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as so:
+            must_fail(lambda:so.sendto(b"not-a-query", "/run/avahi-daemon/socket"))
     # User IPC (Wayland, application D-Bus) must remain usable.
     with socket.socket(socket.AF_UNIX) as so:
         so.connect("/tmp/user-app.sock")
-    print("PASS strict DNS broker denial via socket and alias, benign IPC still works", flush=True)
+    print("PASS", "ordinary" if ordinary else "strict", "DNS broker denial via socket and alias, benign IPC still works", flush=True)
     assert socket.gethostbyname("seed.example.test") == D
+
+
+def strict():
+    verify_resolvers()
     addrs = socket.getaddrinfo("seed6.example.test", 443, 0, socket.SOCK_STREAM)
     assert {a[4][0] for a in addrs} == {D}, addrs
     for target in ("127.0.0.53", "127.0.0.54", "1.1.1.1", "203.0.113.53"):
@@ -211,6 +219,8 @@ def main():
         bad_exec(*args)
     elif kind == "strict":
         strict()
+    elif kind == "ordinary":
+        verify_resolvers(True)
     elif kind == "loss":
         loss()
     elif kind == "control":

@@ -46,7 +46,7 @@ def first(user_command, repeats, early=False):
             normal = ["/usr/bin/" + label] if early else [PROBE, "first", *arg]
             strict = ["/usr/bin/strict-" + label] if early else [PROBE_S, "first", *arg]
             for mode, cmd, expected, device in (
-                (1, normal, MARK, "-"),
+                (9 if SUITE=="desktop-timing" else 1, normal, MARK, "-"),
                 (2, [VIA, *normal], 0, "-"),
                 (3, strict, MARK, "labWan"),
             ):
@@ -95,10 +95,12 @@ def fixtures():
         out.write("direct\t/usr/bin/test-script\nstrict\t/usr/bin/nv-bad\nstrict\t/usr/bin/nv-nointerp\n")
         if Path("/usr/bin/qbittorrent").exists():
             out.write("strict\t/usr/bin/qbittorrent\n")
-        if SUITE == "timing":
+        if SUITE in ("timing","desktop-timing"):
             for family, kind in KINDS:
                 out.write(f"direct\t/usr/bin/early-{family}-{kind}\n")
                 out.write(f"strict\t/usr/bin/strict-early-{family}-{kind}\n")
+    if SUITE in ("desktop-timing","desktop-bench"):
+        RULES.write_text(RULES.read_text().replace("direct\t","routed\t"))
 
 
 def unsupported(user_command,service):
@@ -221,7 +223,10 @@ def verify(user_command, ip, wait, service):
         import apps_bench
 
         return apps_bench.churn(user_command, apps, service)
-    if SUITE in ("bench", "quick"):
+    if SUITE == "desktop":
+        import apps_migration
+        return apps_migration.verify(user_command, apps, ip, wait, service)
+    if SUITE in ("bench", "quick","desktop-bench"):
         import apps_bench
 
         return apps_bench.run(user_command, apps, SUITE == "quick")
@@ -236,8 +241,8 @@ def verify(user_command, ip, wait, service):
         for command, mode in (([APP], "direct"), ([VIA, APP], "via"), ([STRICT], "strict"), ([PY], "via")):
             cmd = user_command(*command, "-I", LIB / "apps_client.py", "labels", mode)
             sp.run(cmd, check=True, timeout=15)
-        first(user_command, 25 if SUITE == "timing" else 1)
-        if SUITE == "timing":
+        first(user_command, 25 if SUITE.endswith("timing") else 1)
+        if SUITE.endswith("timing"):
             first(user_command, 5, early=True)
         if SUITE == "full":
             import apps_network

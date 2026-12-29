@@ -13,6 +13,8 @@ import joy
 
 class DesktopPreference(unittest.TestCase):
     def setUp(self):
+        if os.path.lexists("/run/novpn") or os.path.lexists("/usr/local/bin/novpn"):
+            self.fail("Use sh tests/offline_desktop.sh -m unittest discover -s tests")
         tmp=self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp+"/config"))
         self.ids=("381210", "570")

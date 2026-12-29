@@ -102,8 +102,16 @@ pub(super) fn roles(user: u32, dir: &Path) -> io::Result<String> {
     let mut count = 0;
     members(user, |pid, _, start, _| {
         let row = linux::task(&map, pid)?;
-        let current = u32::from_ne_bytes(row[0..4].try_into().unwrap());
-        let next = u32::from_ne_bytes(row[4..8].try_into().unwrap());
+        // Both direct DNS policies are the same application role in the UI.
+        let shown = |v| {
+            if v == super::ROUTED as u32 {
+                super::DIRECT as u32
+            } else {
+                v
+            }
+        };
+        let current = shown(u32::from_ne_bytes(row[0..4].try_into().unwrap()));
+        let next = shown(u32::from_ne_bytes(row[4..8].try_into().unwrap()));
         if current == 0 && next == 0 {
             return Ok(());
         }

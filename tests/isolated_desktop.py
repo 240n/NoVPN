@@ -78,6 +78,7 @@ def install_window(root, installer):
         (lib / "joy-shell").write_bytes(entry("native/joy-shell"))
         (lib / "joy-shell").chmod(0o755)
         (lib / "VERSION").write_bytes(entry("VERSION"))
+        assert entry("gui/rules.py") == (lib / "rules.py").read_bytes()
         manager.write_bytes(entry("native/novpn-manager"))
         manager.chmod(0o755)
     qt_runtime(root)

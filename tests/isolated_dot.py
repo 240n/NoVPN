@@ -74,7 +74,7 @@ def tls_modules(root):
             dest.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(f,dest)
 
-def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False,happ=None):
+def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False,happ=None,app_rules=False):
     kernel=Path("/usr/lib/modules")/platform.release()/"vmlinuz"
     assert os.access("/dev/kvm",os.R_OK|os.W_OK) and kernel.is_file()
     with tempfile.TemporaryDirectory(prefix="vm-",dir=d) as folder:
@@ -119,6 +119,17 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
             variable, name = clients[provider]
             trusted(variable,root/name)
         lab.image(root,bins/"novpn-steam-rs",True,extra_tools=tools)
+        if app_rules:
+            assert resolved and not happ and not start_adapter and not restarts
+            (root/"with-app-rules").touch()
+            (root/"etc/novpn-apps").mkdir(mode=0o700)
+            (root/"etc/novpn-apps/1000.rules").write_text("")
+            for unit in (ROOT/"lab/systemd").glob("novpn-apps@.*"):
+                shutil.copyfile(unit,root/"etc/systemd/system"/unit.name)
+            for name in ("ktorrent", "pinokio"):
+                shutil.copy(root/"usr/bin/python3",root/"usr/bin"/name)
+            (root/"usr/share/applications/ktorrent.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=KTorrent\nExec=/usr/bin/ktorrent %U\n")
         if provider == "awg-kernel" or combine:
             trusted("NOVPN_LAB_AWG_MODULE", root/"modules/zz-amneziawg.ko", False)
         if resolved:
@@ -192,6 +203,9 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
             f'    runpy.run_path("/{guest_file}")["verify"](user_command,ip,service,wait)\n    return'))
         out=lab.boot(root,folder,kernel,True,timeout=260 if happ else 195)
         assert not any(x in out for x in ("Exception in thread", "AssertionError", "Traceback (most recent call last)"))
+        if app_rules:
+            for text in ("unwrapped DNS over TLS", "unwrapped fourth resolver", "unwrapped fail-closed"):
+                assert "PASS "+text in out, text
         if happ in ("auto","auto-cpu"):
             assert "PASS automatic DNS "+happ in out and "PASS no plain DNS on physical link" in out
             print("PASS isolated automatic DNS integration",happ,flush=True)
@@ -231,6 +245,7 @@ if __name__=="__main__":
     cold.add_argument("--start-adapter",action="store_true",help="Boot with the new single adapter DNS switch enabled")
     cold.add_argument("--start-secure",action="store_true",help="Boot with saved DNS over TLS and observe idle workers")
     arg.add_argument("--resolved",action="store_true",help="Include the native per-link Linux resolver in this disposable guest")
+    arg.add_argument("--app-rules",action="store_true",help="Test encrypted resolvers after migration without wrappers")
     arg.add_argument("--happ",choices=("auto","auto-cpu","faults","cpu","smoke","retry","transition","clients","reconnect","outage","sing","redirect","awg","sing-cpu","redirect-cpu","awg-cpu","awg-kernel","awg-kernel-cpu","handoff","redirect-custom","redirect-late"),help="Use a real isolated TUN pair, with --start-adapter --resolved")
     opt=arg.parse_args()
     os.umask(0o077)
@@ -239,4 +254,4 @@ if __name__=="__main__":
     else:
         assert folder.stat().st_uid==os.getuid() and folder.stat().st_mode&0o077==0
         if opt.action=="rebuild":build_private(folder)
-        else:test(folder,opt.bin.resolve(),opt.restarts,opt.start_secure,opt.resolved,opt.start_adapter,opt.happ)
+        else:test(folder,opt.bin.resolve(),opt.restarts,opt.start_secure,opt.resolved,opt.start_adapter,opt.happ,opt.app_rules)

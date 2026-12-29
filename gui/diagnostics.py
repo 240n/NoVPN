@@ -443,7 +443,8 @@ def connection_args(entries, args):
         raise ValueError("Выберите правило подключения.")
     if key:
         entry = entries.get(key)
-        if not key.endswith(".desktop") or not entry or entry["mode"] != index:
+        if (not key.endswith(".desktop") or not entry or entry.get("backend") in ("conflict", "offline")
+                or (4 if entry.get("routeReason") == "via" else entry["mode"]) != index):
             raise ValueError("Правило изменилось. Повторно выберите приложение.")
         if entry.get("category") == "vpn":
             raise ValueError("Для самого VPN используйте диагностику служб.")

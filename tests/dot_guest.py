@@ -161,7 +161,30 @@ def query(host="example.com",target=None,tcp=False,raw=False,dev=False):
         return socket.inet_ntoa(r[-4:])
 
 def client(kind):
-    if kind=="tunnel-dns":
+    if kind in ("file-direct", "file-strict", "file-failed"):
+        assert not os.getenv("NOVPN_ROUTE") and "novpn.slice" not in Path("/proc/self/cgroup").read_text()
+        with socket.socket(type=socket.SOCK_DGRAM) as so:
+            assert so.getsockopt(socket.SOL_SOCKET,socket.SO_MARK)==0x2024
+            # With protected DNS a strict socket chooses lo vs labWan at
+            # connect (or the first sendto), never by inspecting application data.
+            if kind!="file-direct":
+                so.connect(("198.51.100.40",6000))
+                assert so.getsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,32).rstrip(b"\0")==b"labWan"
+                with socket.socket(type=socket.SOCK_DGRAM) as dns_socket:
+                    dns_socket.connect((STUB,53))
+                    assert dns_socket.getsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,32).rstrip(b"\0")==b"lo"
+        if kind=="file-failed":
+            for tcp in (False,True):
+                try:
+                    answer=query(target=STUB,tcp=tcp,raw=not tcp)
+                except OSError:
+                    continue
+                assert answer=="rcode2",answer
+            return
+        assert query(target=STUB,raw=True)==SITE
+        assert query(target=STUB,tcp=True)==SITE
+        assert socket.gethostbyname("example.com")==SITE
+    elif kind=="tunnel-dns":
         for tcp in (False, True):
             assert query(target="203.0.113.1",tcp=tcp,raw=not tcp)=="203.0.113.53"
     elif kind.startswith("adapter"):
@@ -307,6 +330,30 @@ def verify(user,ip,ctl,wait):
     def probe(kind,*prefix):
         print("CHECK",kind,flush=True)
         return run(*user(*prefix,PY,"-IB","/dot_guest.py","client",kind))
+    file_rules = Path("/with-app-rules").is_file()
+    def unwrapped(kind):
+        executable = "/usr/bin/pinokio" if kind=="file-direct" else "/usr/bin/ktorrent"
+        return run(*user(executable,"-IB","/dot_guest.py","client",kind))
+    def migrate():
+        run(CORE,"apps","arm","1000")
+        ctl("start","novpn-apps@1000.socket")
+        run(*user(PY,"-IB","-c","""
+import sys
+sys.path.insert(0,"/usr/local/lib/novpn")
+import rules
+c=rules.Rules(b"")
+assert c.native
+t=rules.Changes()
+for key,n in (("t.desktop",3),("ktorrent.desktop",3),("box.desktop",1)):
+    c.shortcut(t,key,n)
+t.commit()
+result=c.migrate()
+assert result["migrated"]==3,result
+assert not list(c.local.glob("*.desktop"))
+assert {r for r in rules.route_call("list").splitlines()} == {
+    "strict\\t/usr/bin/qbittorrent","strict\\t/usr/bin/ktorrent","routed\\t/usr/bin/pinokio"}
+"""))
+        ctl("stop","novpn-apps@1000.service")
     def settings(value):
         run(CORE,"network","configure","--auto","1","--iface","","--domains","","--dns-tls",value)
         assert "NOVPN_DNS_TLS="+value+"\n" in CONF.read_text()
@@ -582,7 +629,18 @@ def verify(user,ip,ctl,wait):
             ctl("restart","novpn-dns.service")
             probe("direct",N)
             probe("strict",N,"--torrent")
-            print(probe("trackers",N,"--torrent"),flush=True)
+            if file_rules:
+                migrate()
+                before = counts("lab")
+                unwrapped("file-direct")
+                unwrapped("file-strict")
+                print(unwrapped("trackers"),flush=True)
+                after = counts("lab")
+                assert after["tls"]>before["tls"] and after["tracker"]>=before["tracker"]+2
+                quiet("unwrapped qBittorrent / libtorrent")
+                print("PASS unwrapped DNS over TLS and both trackers with no NoVPN launcher",flush=True)
+            else:
+                print(probe("trackers",N,"--torrent"),flush=True)
             assert Path("/run/answers").read_text().count("tracker-tls")>=2
             assert counts("lab")["tracker"]>=2
             print("PASS encrypted qBittorrent and libtorrent lookups, both trackers acknowledged",flush=True)
@@ -641,6 +699,12 @@ def verify(user,ip,ctl,wait):
             probe("strict-backup",N,"--torrent")
             probe("via",V)
             assert Path("/run/answers").read_text().splitlines()[len(old):] == [FILTERED[1]]*2
+            if file_rules:
+                old = Path("/run/answers").read_text().splitlines()
+                unwrapped("file-strict")
+                records=Path("/run/answers").read_text().splitlines()[len(old):]
+                assert len(records)>=3 and set(records)=={FILTERED[1]},records
+                print("PASS unwrapped fourth resolver only",flush=True)
             quiet("fourth-only strict TLS")
             print("PASS strict UDP and TCP on fourth TLS resolver, independent ViaVPN", flush=True)
             stopmode("wrong")
@@ -648,6 +712,8 @@ def verify(user,ip,ctl,wait):
             stopmode("drop")
             probe("tls-rejected",N)
             probe("strict-failure",N,"--torrent")
+            if file_rules:
+                unwrapped("file-failed")
             quiet("wrong identity and disconnected upstream")
             stopmode("ok")
             run("nft-real","delete","table","inet","novpn_dot")
@@ -658,6 +724,11 @@ def verify(user,ip,ctl,wait):
             ctl("stop","novpn-dns.service")
             probe("closed",N)
             probe("strict-failure",N,"--torrent")
+            if file_rules:
+                unwrapped("file-failed")
+                quiet("unwrapped with DNS service stopped")
+                print("PASS unwrapped fail-closed on TLS and daemon failures",flush=True)
+                run(CORE,"apps","disarm","1000")
             ctl("start","novpn-dns.service")
             probe("udp",N)
             # Stop the already queued repair too, before simulating a

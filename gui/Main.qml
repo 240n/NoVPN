@@ -258,6 +258,26 @@ ApplicationWindow {
     property var categories: []
     property string category: ""
     property string strictProblem: ""
+    property bool nativeRules: false
+    property string routeWarning: ""
+    property bool shortcutChecked: false
+    property bool autoReview: false
+    function offerShortcuts() {
+        if (shortcutChecked || !foreground || !nativeRules || !installed || !byFile ||
+            core!==version || busy || !!routeWarning || pending || dirty) return
+        shortcutChecked=true
+        autoReview=true
+        send("shortcutPreview",{automatic:true})
+    }
+    onForegroundChanged: if (foreground) Qt.callLater(offerShortcuts)
+    function ruleSource(item) {
+        if (item.backend==="file") return "По файлу"
+        if (item.backend==="manual") return item.routeReason==="via" ? "ViaVPN · по файлу" : "Отдельное правило"
+        if (item.backend==="shortcut") return "Через ярлык"
+        if (item.backend==="offline") return "Служба недоступна"
+        if (item.backend==="conflict") return "Проверьте правило"
+        return ""
+    }
     readonly property var members: category ? apps.filter(a=>a.category===category) : []
     readonly property bool torrents: category==="torrents"
     readonly property bool vpnClients: category==="vpn"
@@ -268,6 +288,7 @@ ApplicationWindow {
     function routeValues(item) {
         if (page===1) return [0,1,2]
         let active=mode(item)
+        if (["manual","conflict","offline"].includes(item.backend)) return [active]
         if (item.category==="vpn") return active ? [0,active] : [0]
         if (item.category==="torrents") {
             let options=[0]
@@ -375,7 +396,7 @@ ApplicationWindow {
     }
     readonly property bool canCompareSite: connection.canCompareGet===true &&
         connection.profile==="host" && lastTest.profile==="host" && currentTest(lastTest)
-    readonly property var testApps: apps.filter(a=>a.category!=="vpn")
+    readonly property var testApps: apps.filter(a=>a.category!=="vpn" && !["conflict","offline"].includes(a.backend))
     readonly property var testEntry: testApps.find(a=>a.key===testKey)
     readonly property var testModes: modeNames.concat(["ViaVPN · нужен туннель"])
     readonly property var testServices: ["steam","battle","rockstar","models","host"]
@@ -404,7 +425,8 @@ ApplicationWindow {
     property string routeLabel: ""
     property string scope: ""
     property var tasks: ({})
-    readonly property bool busy: joyWorking || !!(tasks.apply || tasks.configure || tasks.install || tasks.updatePlan || tasks.maintenance)
+    readonly property bool busy: joyWorking || !!(tasks.apply || tasks.configure || tasks.install || tasks.updatePlan ||
+        tasks.maintenance || tasks.shortcutPreview || tasks.shortcutDecision)
     property bool waitingForApps: false
     property var updateTarget: ({})
     function requestInstall(request) {
@@ -506,7 +528,7 @@ ApplicationWindow {
     property var rows: {
         let q = search.text.trim().toLowerCase()
         let all = page === 0 ? apps : games
-        return all.filter(a => (page!==0 || !category || a.category===category) && (!onlyRules || (page===0 ? mode(a)>0 : mode(a)!==0))
+        return all.filter(a => (page!==0 || !category || a.category===category) && (!onlyRules || (page===0 ? mode(a)>0 || a.backend==="manual" : mode(a)!==0))
                           && (a.title+" "+a.detail+" "+(a.categoryTitle || "")).toLowerCase().includes(q))
     }
     property var modified: apps.concat(games).filter(a => changes[a.key] !== undefined)
@@ -625,13 +647,38 @@ ApplicationWindow {
                     integratedBuild = !!data.integratedBuild
                     installerWindow = !!data.installerWindow
                     byFile = !!data.executableRules
+                    nativeRules = !!data.nativeRules
+                    routeWarning = data.routeWarning || ""
                     if (page===9 || page===10) { joyError=""; joySync() }
                     categories = data.categories || []
                     strictProblem = data.strictProblem || ""
                     if (!categories.some(group=>group.key===category)) category=""
                     support = data.steam; advanced = data.advanced; prefs = data.prefs
                     version = data.version; gh = data.gh
+                    if (nativeRules) Qt.callLater(offerShortcuts)
                     break
+                case "shortcutPreview":
+                    if (data.token) {
+                        shortcutOffer.plan=data
+                        shortcutOffer.open()
+                    } else if (!autoReview) {
+                        fileRules.failed=!!data.error
+                        fileRules.status=data.error || (data.skipped ?
+                            "Нет ярлыков для безопасного переноса. Пропущено — "+data.skipped+"." :
+                            "Ярлыки уже в исходном состоянии.")
+                    }
+                    autoReview=false
+                    break
+                case "shortcutDecision": {
+                    if (data.declined) break
+                    let result=data.error || "Перенесено приложений — "+data.migrated+". Перезапустите их, чтобы применить правила."
+                    if (fileRules.visible) {
+                        fileRules.failed=!!data.error
+                        fileRules.status=result
+                        if (!data.error) send("fileRules",{action:"list"})
+                    } else announce(result,!!data.error)
+                    break
+                }
                 case "fileRules": fileRules.updateRules(data); break
                 case "pickedFile": fileRules.chooseFile(data.path); break
                 case "network":
@@ -897,6 +944,62 @@ ApplicationWindow {
         ColumnLayout { id: columns; x: 27; width: view.availableWidth-55; spacing: 15 }
     }
     Dialog {
+        id: shortcutOffer
+        objectName: "shortcutOffer"
+        modal: true; padding: 23
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(544,win.width-70)
+        closePolicy: Popup.CloseOnEscape
+        property var plan: ({})
+        function decide(restore) {
+            if (!plan.token) return
+            let token=plan.token
+            plan=({})
+            close()
+            send("shortcutDecision",{token:token,restore:restore})
+        }
+        onRejected: decide(false)
+        background: Rectangle { radius: 15; color: win.paper; border.color: win.line }
+        contentItem: ColumnLayout {
+            spacing: 14
+            Heading { text: "Восстановить исходные ярлыки?"; font.pixelSize: 21 }
+            Body {
+                text: "NoVPN сможет узнавать эти приложения при запуске из меню, с рабочего стола и из терминала. Выбранные маршруты сохранятся."
+            }
+            Box {
+                inset: 14
+                Txt {
+                    text: "Приложений — "+(shortcutOffer.plan.migrated || 0)+"    ·    Ярлыков и записей автозапуска — "+(shortcutOffer.plan.files || 0)
+                    Layout.fillWidth: true; color: win.sub; font.pixelSize: 13
+                }
+                Body {
+                    objectName: "shortcutNames"; textFormat: Text.PlainText
+                    text: (shortcutOffer.plan.names || []).join(", ")
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 4; elide: Text.ElideRight
+                    font.weight: Font.Medium; color: win.ink
+                    ToolTip.visible: truncated && namesHover.hovered
+                    ToolTip.text: text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                    HoverHandler { id: namesHover }
+                }
+                Body {
+                    visible: !!shortcutOffer.plan.skipped
+                    text: "Изменённые и несовместимые ярлыки останутся как есть. Пропущено — "+(shortcutOffer.plan.skipped || 0)+"."
+                    font.pixelSize: 13; color: win.sub
+                }
+            }
+            Body {
+                text: "Сначала NoVPN проверит новые правила, затем вернёт исходные команды запуска. Это можно сделать позже в разделе «Приложения → По файлу»."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Btn { text: "Оставить как есть"; objectName: "keepShortcuts"; onClicked: shortcutOffer.decide(false) }
+                Btn { text: "Восстановить"; objectName: "confirmShortcuts"; primary: true; onClicked: shortcutOffer.decide(true) }
+            }
+        }
+    }
+    Dialog {
         id: fileRules
         objectName: "fileRules"
         modal: true
@@ -906,28 +1009,32 @@ ApplicationWindow {
         padding: 22
         closePolicy: tasks.fileRules ? Popup.NoAutoClose : Popup.CloseOnEscape
         property var rows: []
-        readonly property var actions: ["direct","via","strict"]
-        readonly property var labels: ["Напрямую", "ViaVPN", "Только напрямую"]
+        readonly property var actions: ["direct","via","strict","routed"]
+        readonly property var labels: ["Прямой · DNS системы", "ViaVPN", "Только напрямую", "Напрямую"]
         readonly property var explanations: [
             "Трафик пойдёт напрямую. DNS останется системным.",
             "Приложение использует обычный маршрут системы. Для работы через VPN включите туннель.",
-            "Для торрентов. Данные и DNS идут через прямой адаптер. При его отключении связь блокируется."
+            "Для торрентов. Данные и DNS идут через прямой адаптер. При его отключении связь блокируется.",
+            "Прямой маршрут и DNS NoVPN. Настройка шифрования сохраняется."
         ]
         property string status: ""
         property bool failed: false
         readonly property int existing: rows.findIndex(row=>row.path===filePath.text)
+        readonly property string owner: existing>=0 ? (rows[existing].application || "") : ""
         function chooseFile(path) {
             filePath.text=path
             let row=rows.find(item=>item.path===path)
-            fileMode.currentIndex=row ? actions.indexOf(row.mode) : 0
+            fileMode.currentIndex=row ? actions.indexOf(row.mode) : win.nativeRules ? 3 : 0
             status=""
         }
         function updateRules(data) {
+            let lastStatus=data.action==="list" ? status : ""
             failed=!!data.error
             if (failed) { status=data.error; return }
             rows=data.rows || []
             chooseFile("")
-            if (data.action==="remove") status="Правило удалено. Изменение вступит в силу после перезапуска приложения."
+            if (data.action==="list") status=lastStatus
+            else if (data.action==="remove") status="Правило удалено. Изменение вступит в силу после перезапуска приложения."
             else if (data.action!=="list") status="Правило сохранено. Полностью закройте и заново запустите приложение."
         }
         onOpened: {
@@ -939,9 +1046,18 @@ ApplicationWindow {
             spacing: 12
             RowLayout {
                 Heading { text: "Маршрут по файлу"; font.pixelSize: 21 }
-                Txt { text: "Тестовый сеанс"; color: win.blue; font.weight: Font.Medium }
+                Item { Layout.fillWidth: true }
+                Btn {
+                    objectName: "restoreShortcuts"
+                    visible: win.nativeRules
+                    text: tasks.shortcutPreview ? "Проверка…" : "Восстановить ярлыки"
+                    enabled: !tasks.fileRules && !busy
+                    onClicked: { autoReview=false; send("shortcutPreview",{automatic:false}) }
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Проверить перенос ещё раз и вернуть подтверждённые оригиналы."
+                }
             }
-            Body { text: "Выберите исполняемый файл. Правило сохраняется и действует со следующего запуска. Ярлыки не изменятся." }
+            Body { text: win.nativeRules ? "Можно вернуть исходные ярлыки, сохранив маршруты. Перед восстановлением NoVPN покажет список приложений." : "Правило для выбранного файла действует со следующего запуска." }
             RowLayout {
                 Field {
                     id: filePath; objectName: "appPath"
@@ -955,26 +1071,26 @@ ApplicationWindow {
             RowLayout {
                 Choice {
                     id: fileMode; objectName: "fileMode"
-                    model: fileRules.labels; currentIndex: 0
+                    model: win.nativeRules ? fileRules.labels : fileRules.labels.slice(0,3); currentIndex: 0
                     Accessible.name: "Режим соединений"
-                    Layout.preferredWidth: 204
-                    enabled: !tasks.fileRules
+                    Layout.preferredWidth: 224
+                    enabled: !tasks.fileRules && !fileRules.owner
                     onActivated: fileRules.status=""
                 }
-                Body { text: fileRules.explanations[fileMode.currentIndex] || ""; Layout.leftMargin: 8 }
+                Body { text: fileRules.owner ? "Измените правило для «"+fileRules.owner+"» во вкладке «Приложения»." : fileRules.explanations[fileMode.currentIndex] || ""; Layout.leftMargin: 8 }
             }
             RowLayout {
                 Btn {
                     objectName: "saveFileRule"
                     text: fileRules.existing<0 ? "Добавить правило" : "Сохранить"
                     primary: true
-                    enabled: !tasks.fileRules && filePath.text.startsWith("/") &&
+                    enabled: !tasks.fileRules && !fileRules.owner && filePath.text.startsWith("/") &&
                              (fileRules.existing<0 || fileRules.rows[fileRules.existing].mode!==fileRules.actions[fileMode.currentIndex])
                     onClicked: send("fileRules",{action:fileRules.actions[fileMode.currentIndex],path:filePath.text})
                 }
                 Btn {
                     objectName: "removeFileRule"; text: "Удалить правило"; fg: win.danger
-                    visible: fileRules.existing>=0; enabled: !tasks.fileRules
+                    visible: fileRules.existing>=0 && !fileRules.owner; enabled: !tasks.fileRules
                     onClicked: send("fileRules",{action:"remove",path:filePath.text})
                 }
                 Item { Layout.fillWidth: true }
@@ -1009,7 +1125,7 @@ ApplicationWindow {
                     contentItem: RowLayout {
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 1
-                            Txt { text: routeRow.modelData.name; font.weight: Font.Medium; Layout.fillWidth: true }
+                            Txt { text: routeRow.modelData.application || routeRow.modelData.name; font.weight: Font.Medium; Layout.fillWidth: true }
                             Txt { text: routeRow.modelData.path; elide: Text.ElideMiddle; color: win.sub; font.pixelSize: 12; Layout.fillWidth: true }
                         }
                         Txt {
@@ -1357,7 +1473,7 @@ ApplicationWindow {
             }
             Body { visible: skipped.length>0; text: "Пропущено недоступных программ и игр: "+skipped.length; color: win.warning }
             Body { visible: restoring; text: "Копия заменит пользовательские профили. Параметры сети откроются как черновик." }
-            Body { visible: modified.some(a=>a.key.endsWith(".desktop")); text: "Изменятся ярлыки меню и одноимённые записи автозапуска." }
+            Body { visible: modified.some(a=>a.key.endsWith(".desktop")); text: win.nativeRules && !win.routeWarning ? "NoVPN применит правила по файлу и вернёт исходные ярлыки после проверки. Для несовместимых команд сохранится запуск через ярлык." : "Изменятся ярлыки меню и одноимённые записи автозапуска." }
             Body { visible: modified.some(a=>!a.key.endsWith(".desktop") && mode(a)>0)
                 text: "Для игр будет установлен обработчик NoVPN в ~/.local/bin. Неизвестный обработчик останется без изменений." }
             Alert { caution: true
@@ -1481,9 +1597,11 @@ ApplicationWindow {
             }
             Body {
                 Layout.leftMargin: 27; Layout.rightMargin: 26; Layout.bottomMargin: 18
-                color: (!installed && page!==8) || (page===1 && (!steamDirect || !support)) ? win.warning : win.sub
+                color: (!installed && page!==8) || (page===0 && !!routeWarning) || (page===1 && (!steamDirect || !support)) ? win.warning : win.sub
                 font.pixelSize: 14
                 text: !installed && page!==8 ? "Установите NoVPN для управления правилами. Доступен только просмотр." :
+                      page===0 && routeWarning ? "Правила по файлу не подтверждены. "+routeWarning :
+                      page===0 && nativeRules ? "NoVPN распознаёт приложения по исполняемому файлу. Новые правила действуют после перезапуска приложения." :
                       page===1 && !support ? "Для игр нужен обработчик Steam из комплекта NoVPN." :
                       page===1 && !steamDirect ? "Для индивидуальных правил запустите клиент Steam через NoVPN." :
                       browserView ? "Группа задаёт правило для новых соединений. Выходной интерфейс виден только при передаче данных." :
@@ -1598,7 +1716,15 @@ ApplicationWindow {
                                 spacing: 3; Layout.fillWidth: true; Layout.preferredWidth: 1
                                 Txt { text: cell.item.title; font.weight: Font.DemiBold; font.pixelSize: 15; Layout.fillWidth: true
                                     ToolTip.visible: truncated && titleHover.hovered; ToolTip.text: text; HoverHandler { id: titleHover } }
-                                Txt { text: page===0 && !category && cell.item.categoryTitle ? cell.item.categoryTitle+"  ·  "+cell.item.detail : cell.item.detail; color: win.sub; font.pixelSize: 12; Layout.fillWidth: true }
+                                Txt {
+                                    property string sourceLabel: page===0 ? ruleSource(cell.item) : ""
+                                    text: [sourceLabel, page===0 && !category ? cell.item.categoryTitle : "", cell.item.detail].filter(Boolean).join("  ·  ")
+                                    color: ["offline","conflict"].includes(cell.item.backend) ? win.warning : win.sub
+                                    font.pixelSize: 12; Layout.fillWidth: true
+                                    ToolTip.visible: itemHelp.hovered && (truncated || !!sourceLabel)
+                                    ToolTip.text: cell.item.backend==="manual" ? "Измените это правило в разделе «По файлу»." : text
+                                    HoverHandler { id: itemHelp }
+                                }
                             }
                             Txt {
                                 visible: list.width>=745
@@ -1609,7 +1735,7 @@ ApplicationWindow {
                             Btn {
                                 visible: page===0 && cell.item.category!=="vpn"
                                 objectName: "probe-"+cell.item.key
-                                enabled: installed && !busy && !tasks.connection
+                                enabled: installed && !busy && !tasks.connection && !["offline","conflict"].includes(cell.item.backend)
                                 flatStyle: true; symbol: symbols[3]
                                 Accessible.name: "Проверить соединение · "+cell.item.title
                                 ToolTip.visible: hovered; ToolTip.text: "Проверить соединение"
@@ -1620,7 +1746,9 @@ ApplicationWindow {
                                 Layout.preferredWidth: page===1 ? 180 : 218
                                 property var availableModes: routeValues(cell.item)
                                 enabled: !busy && installed && (page!==1 || support) && availableModes.length>1
-                                model: availableModes.map(value=>page===1 ? gameModes[value] : modeNames[value])
+                                model: availableModes.map(value=>page===1 ? gameModes[value] :
+                                       cell.item.backend==="manual" && cell.item.routeReason==="via" ? "ViaVPN" :
+                                       ["conflict","offline"].includes(cell.item.backend) ? "Не подтверждено" : modeNames[value])
                                 currentIndex: Math.max(0,availableModes.indexOf(mode(cell.item)))
                                 onActivated: function(index) { change(cell.item,availableModes[index]) }
                                 changed: changes[cell.item.key]!==undefined
@@ -1763,7 +1891,7 @@ ApplicationWindow {
                     visible: browserUnavailable || (!browserRows.length && !tasks.browsers)
                     caution: browserUnavailable
                     message: browserUnavailable ? "Проверка недоступна. Проверьте версию служб и права на папку сеанса." :
-                        "Нет отслеживаемых запусков. Полностью закройте приложение, включая трей, и откройте его через ярлык NoVPN."
+                        "Нет отслеживаемых запусков. Полностью закройте приложение, включая трей, и запустите заново."
                 }
                 Repeater {
                     model: browserView ? browserRows : []
@@ -1944,7 +2072,7 @@ ApplicationWindow {
                                 property int manualMode: 0
                                 Layout.fillWidth: true; Layout.preferredWidth: 1
                                 enabled: !testEntry && !tasks.connection
-                                model: testModes; currentIndex: testEntry ? testEntry.mode : manualMode
+                                model: testModes; currentIndex: testEntry ? (testEntry.routeReason==="via" ? 4 : testEntry.mode) : manualMode
                                 onActivated: function(index) { manualMode=index; connection=({}) }
                             }
                         }
@@ -2522,7 +2650,7 @@ ApplicationWindow {
                 visible: page===5
                 Box {
                     Heading { text: "Профили запуска" }
-                    Body { text: "Выбор профиля покажет все изменения до применения. Профиль хранит режимы ярлыков, DNS и игр." }
+                    Body { text: "Выбор профиля покажет все изменения до применения. Профиль хранит режимы приложений, DNS и игр." }
                     Repeater {
                         model: profiles
                         ColumnLayout {

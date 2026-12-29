@@ -180,7 +180,7 @@ pub fn start(args: &[OsString], mounted: Option<bool>) -> io::Result<()> {
     Err(cmd.args(args).exec())
 }
 fn usage() -> ! {
-    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --apps {{list | inspect PATH | direct PATH | strict PATH | via PATH | remove PATH}}\n       novpn --list | --games | --browsers\n       novpn --diagnose RULE SERVICE");
+    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --apps {{list | verify | inspect PATH | direct PATH | routed PATH | strict PATH | via PATH | remove PATH}}\n       novpn --list | --games | --browsers\n       novpn --diagnose RULE SERVICE");
     process::exit(2)
 }
 #[cfg(test)]

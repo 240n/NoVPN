@@ -12,7 +12,8 @@ from pathlib import Path
 import isolated_kernel as lab
 
 SUITES = ("split","split-discovery","split-session","split-pairs","split-empty","split-live","split-reuse","split-load","split-load-fast","split-native","split-tun","split-downloads","split-ports","split-first","split-repair","split-library","split-login","split-light","split-mixed","split-bench","split-quick","split-timing","split-tail","split-fault","split-stress","split-dns","split-handover","smoke", "full", "bench", "bulk", "pinned", "churn", "compat", "quick", "handover", "timing", "unsupported")
-GUEST_MODULES = ("apps_split_checks","apps_split_bench","apps_split_client","apps_split","apps_guest", "apps_client", "apps_network", "apps_bench", "apps_bulk")
+SUITES += ("desktop", "desktop-timing", "desktop-bench")
+GUEST_MODULES = ("apps_migration","apps_split_checks","apps_split_bench","apps_split_client","apps_split","apps_guest", "apps_client", "apps_network", "apps_bench", "apps_bulk")
 
 
 def build_entry_probes(root):
@@ -82,8 +83,8 @@ def main():
     args = parser.parse_args()
     if args.protected_dns and args.suite != "split-downloads":
         parser.error("--protected-dns requires --suite split-downloads")
-    if args.desktop_installer and (args.suite != "split-downloads" or args.debug):
-        parser.error("--desktop-installer requires the release build and --suite split-downloads")
+    if args.desktop_installer and (args.suite not in ("split-downloads","desktop") or args.debug):
+        parser.error("--desktop-installer requires the release build and --suite split-downloads or desktop")
     if args.suite == "split-downloads" and not args.private:
         parser.error("--suite split-downloads requires an isolated TLS fixture (--private)")
     if not __debug__ or os.getuid() == 0 or os.getuid() != os.geteuid():
@@ -116,7 +117,7 @@ def main():
             (root / "test-handover").touch()
         if args.suite == "compat" or (args.suite.startswith("split") and args.launcher):
             lab.prepare_launcher(root, args.launcher)
-        if args.suite in ("timing","split-timing"):
+        if args.suite in ("timing","split-timing","desktop-timing"):
             build_entry_probes(root)
         for unit in (lab.ROOT / "lab/systemd").glob("novpn-*@.*"):
             shutil.copy(unit, root / "etc/systemd/system" / unit.name)
@@ -133,7 +134,7 @@ def main():
                 folder=lab.ROOT/"results/reference"
             shutil.copy(folder / binary, lib / binary)
             (lib / binary).chmod(0o755)
-        if args.suite.startswith("split") or args.suite=="unsupported":
+        if args.suite.startswith("split") or args.suite=="unsupported" or args.desktop_installer:
             local = lab.ROOT / "native/split/target/release"
             for name in ("joy-boy", "joy-dns"):
                 shutil.copy(local / name, lib / name)
@@ -165,6 +166,11 @@ def main():
             if args.desktop_installer:
                 import isolated_desktop
                 isolated_desktop.install_window(root, args.desktop_installer)
+        if args.suite == "desktop" and args.desktop_installer:
+            import isolated_desktop
+            shutil.copyfile(lab.ROOT/"native/novpn-diagnose", lib/"novpn-diagnose")
+            (lib/"novpn-diagnose").chmod(0o755)
+            isolated_desktop.install_window(root,args.desktop_installer)
         if args.suite == "split-session":
             shutil.copyfile(lab.ROOT / "tests/apps_session_stats.py", lib / "apps_session_stats.py")
             shutil.copyfile(lab.ROOT / "native/split/src/route.nft", lib / "route.nft")

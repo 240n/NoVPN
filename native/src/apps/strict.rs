@@ -122,15 +122,24 @@ impl Hooks<'_> {
         c.ret(-111);
         Ok(())
     }
+    // Without a wrapper there is no per-process resolver environment.
+    // Let libc fall back to DNS over its own marked socket. The existing
+    // NoVPN DNS rules select the direct stub (also for encrypted DNS).
+    pub(super) fn direct_dns(&self) -> io::Result<Program> {
+        self.stub_dns(super::ROUTED, "nv_direct_dns")
+    }
     pub(super) fn client_dns(&self) -> io::Result<Program> {
+        self.stub_dns(super::split::CLIENT, "nv_split_ipc")
+    }
+    fn stub_dns(&self, role: i32, name: &'static str) -> io::Result<Program> {
         let mut c = lsm(24);
         c.load(DW, 7, 1, 8);
         self.active_task(&mut c, "pass")?;
         c.load(W, 1, 0, 0);
-        c.ne(1, super::split::CLIENT, "pass");
+        c.ne(1, role, "pass");
         self.unix_peer(&mut c, PeerFilter::Steam)?;
         Program::load(
-            "nv_split_ipc",
+            name,
             Hook::Lsm(self.btf.symbol("bpf_lsm_unix_stream_connect")?),
             c,
         )

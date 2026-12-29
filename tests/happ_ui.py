@@ -158,6 +158,10 @@ def exercise(w):
         assert not w.property("happDns") and not w.property("dirty")
         click("happDnsSwitch")
         click("happImport")
+        # The second import is also asynchronous. Wait for the model and
+        # action, including when a guest is busy compiling or testing.
+        wait(lambda: len(imports) == 2 and w.property("happCount") == 1162
+             and control("configure").isEnabled())
         click("configure")
         click("dialogAction")
         wait(lambda: len(changes)==1 and not w.property("dirty") and variant("config").get("happDns"))

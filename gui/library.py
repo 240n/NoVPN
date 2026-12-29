@@ -6,7 +6,7 @@ import re
 import secrets
 
 from network import NAME, VIRTUAL, domains, happ_domains
-from rules import config, read, write
+from rules import config, editable, read, write
 from rules import snapshot as file_snapshot
 
 FORMAT = "NoVPN Desktop 2"
@@ -52,17 +52,18 @@ def validate_profiles(data):
 
 
 def snapshot(entries, changes=None):
-    modes = {k: v["mode"] for k, v in entries.items()}
+    modes = {k: v["mode"] for k, v in entries.items() if editable(v)}
     modes.update(changes or {})
     return validate_rules({k: v for k, v in modes.items() if v})
 
 
 def difference(entries, desired):
     validate_rules(desired)
+    available = {k: row for k, row in entries.items() if editable(row)}
     changes = {
-        key: desired.get(key, 0) for key, item in entries.items() if item["mode"] != desired.get(key, 0)
+        key: desired.get(key, 0) for key, item in available.items() if item["mode"] != desired.get(key, 0)
     }
-    return changes, sorted(set(desired) - set(entries))
+    return changes, sorted(set(desired) - set(available))
 
 
 def network_values():

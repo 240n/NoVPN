@@ -12,7 +12,7 @@ os.environ.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", LANG
                   XDG_CONFIG_HOME="/home/test/.config", XDG_CACHE_HOME="/home/test/.cache",
                   XDG_DATA_HOME="/home/test/.local/share")
 expected = sys.argv[1]
-assert expected in ("empty", "saved", "restored", "directory")
+assert expected in ("empty", "saved", "restored", "directory","routes")
 sys.argv = ["/usr/local/bin/novpn-manager"]
 sys.path.insert(0, sys.argv[0])
 
@@ -71,6 +71,38 @@ def exercise():
         w.resize(1020, 760)
         wait(lambda: info("integratedBuild") and not info("busy"), "integrated")
         assert not info("installerWindow")
+        if expected == "routes":
+            assert info("nativeRules") and not info("routeWarning"),info("routeWarning")
+            user_copy = Path.home() / "Рабочий стол/steam.desktop"
+            original = Path("/usr/share/applications/steam.desktop").read_bytes()
+            old = original.replace(b"/usr/bin/steam %U",b"novpn",1)
+            wait(lambda: get("keepShortcuts"),"first visible offer")
+            assert user_copy.read_bytes()==old and user_copy.stat().st_mode & 0o777==0o711
+            assert "steam" in get("shortcutNames").property("text").lower()
+            click("keepShortcuts")
+            wait(lambda: not info("busy") and not get("keepShortcuts"),"declined offer")
+            QTest.keyClick(w,Qt.Key_F5)
+            QTest.qWait(260)
+            assert not get("keepShortcuts") and user_copy.read_bytes()==old
+            rows={r["key"]: r for r in info("apps")}
+            assert rows["steam.desktop"]["backend"]=="file"
+            assert rows["t.desktop"]["mode"]==3
+            assert rows["shared.desktop"]["backend"]=="shortcut"
+            click("byFileButton")
+            wait(lambda: get("fileList") and get("fileList").property("count")==7,"file aliases")
+            click("fileRow-0")
+            assert not get("fileMode").isEnabled() and not get("removeFileRule")
+            click("restoreShortcuts")
+            wait(lambda: get("confirmShortcuts"),"manual offer")
+            assert user_copy.read_bytes()==old
+            click("confirmShortcuts")
+            wait(lambda: user_copy.read_bytes()==original and get("fileFeedback"),"repaired desktop")
+            assert "Перенесено приложений — 1" in get("fileFeedback").property("text")
+            click("fileDone")
+            assert user_copy.stat().st_mode & 0o777==0o711
+            print("PASS packaged UI first offer, decline, no duplicate, manual confirmation, file group and restoration",flush=True)
+            passed.append(True)
+            return
         click("nav-10")
         wait(lambda: info("joyReady"), "advanced")
         click("openJoy")

@@ -5,6 +5,7 @@ mod btf;
 mod control;
 pub(crate) use control::{client, managed_steam};
 mod dataplane;
+mod desktop;
 mod hooks;
 mod linux;
 mod preferred;
@@ -34,9 +35,14 @@ use std::{
 const DIRECT: i32 = 1;
 const VIA: i32 = 2;
 const STRICT: i32 = 3;
+// Mode 1 of the desktop editor keeps the normal direct DNS route. Manual
+// file rules from 2.4 retain DIRECT and their existing system resolver.
+const ROUTED: i32 = 9;
 const PATH_CAP: usize = 256;
 const MAX_RULES: usize = 512;
-const BASIC: &[&str] = &["nv_launch", "nv_witness", "nv_fork", "nv_create"];
+// nv_witness exists only in timing experiments and must not be required
+// to verify live profiles on an ordinary installation.
+const BASIC: &[&str] = &["nv_launch", "nv_fork", "nv_create"];
 const STRICT_PINS: &[&str] = &[
     "nv_connect4",
     "nv_send4",
@@ -70,6 +76,7 @@ fn rules(text: &str) -> io::Result<BTreeMap<PathBuf, i32>> {
             "direct" => DIRECT,
             "via" => VIA,
             "strict" => STRICT,
+            "routed" => ROUTED,
             _ => return Err(invalid()),
         };
         if !Path::new(path).is_absolute() || path.chars().any(|c| c.is_control()) {
@@ -224,11 +231,32 @@ fn ensure_guards(dir: &Path, uid: u32, index: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 fn publish(uid: u32, dir: &Path, index: &OwnedFd, rules: &OwnedFd) -> io::Result<()> {
-    if linux::entries::<{ PATH_CAP + 4 }>(rules, MAX_RULES)?
-        .iter()
-        .any(|(_, mode)| *mode == STRICT as u32)
-    {
+    let rows = linux::entries::<{ PATH_CAP + 4 }>(rules, MAX_RULES)?;
+    if rows.iter().any(|(_, mode)| *mode == STRICT as u32) {
         ensure_guards(dir, uid, index)?;
+    }
+    if rows.iter().any(|(_, mode)| *mode == ROUTED as u32) {
+        let link = dir.join("nv_direct_dns");
+        if !link.exists() {
+            let tasks = linux::get(&dir.join("tasks"))?;
+            let btf = btf::Kernel::running()?;
+            let group = File::open(group(uid))?;
+            let prog = hooks::Hooks {
+                btf: &btf,
+                tasks: &tasks,
+                sockets: &linux::get(&dir.join("sockets"))?,
+                steam: &linux::get(&dir.join("steam"))?,
+                tunnel: &linux::get(&dir.join("tunnel"))?,
+                rules: index,
+                device: &linux::get(&dir.join("device"))?,
+                group: &group,
+                group_id: group.metadata()?.ino(),
+                user: uid,
+                measure: false,
+            }
+            .direct_dns()?;
+            linux::pin(&prog.link()?, &link)?;
+        }
     }
     if split::active(dir)? {
         split::Profile::parse(&split::stored(uid)?)?.check(&control::active(rules)?)?;
@@ -258,6 +286,7 @@ fn detach(dir: &Path) -> io::Result<()> {
     dataplane::cleanup(dir)?;
     for name in BASIC
         .iter()
+        .chain(["nv_witness", "nv_direct_dns"].iter())
         .chain(STRICT_PINS)
         .chain(split::FILES)
         .chain(MAPS)

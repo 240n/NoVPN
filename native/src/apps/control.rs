@@ -1,8 +1,8 @@
 //! Per-user application rules API. systemd starts a tiny worker on demand. Peer
-//! credentials select one UID. Requests contain a verb and one path, never a
+//! credentials select one UID. Requests contain typed path rules, never a
 //! UID, PID, cgroup, executable command, BPF program or a network parameter.
 //! Incoming paths are opaque map keys. Root never opens a client-supplied path.
-use super::{build, linux, publish, DIRECT, MAX_RULES, PATH_CAP, STRICT, VIA};
+use super::{build, linux, publish, DIRECT, MAX_RULES, PATH_CAP, ROUTED, STRICT, VIA};
 use crate::{config, euid, invalid, support, uid};
 use std::{
     collections::BTreeMap,
@@ -22,21 +22,23 @@ use std::{
 };
 
 const MAX_REPLY: u64 = 160 * 1024;
-type Book = BTreeMap<PathBuf, i32>;
+pub(super) type Book = BTreeMap<PathBuf, i32>;
 
-fn mode_name(mode: i32) -> io::Result<&'static str> {
+pub(super) fn mode_name(mode: i32) -> io::Result<&'static str> {
     match mode {
         DIRECT => Ok("direct"),
         VIA => Ok("via"),
         STRICT => Ok("strict"),
+        ROUTED => Ok("routed"),
         _ => Err(invalid()),
     }
 }
-fn mode_id(value: &str) -> io::Result<i32> {
+pub(super) fn mode_id(value: &str) -> io::Result<i32> {
     match value {
         "direct" => Ok(DIRECT),
         "via" => Ok(VIA),
         "strict" => Ok(STRICT),
+        "routed" => Ok(ROUTED),
         _ => Err(invalid()),
     }
 }
@@ -205,7 +207,17 @@ fn response(user: u32, dir: &Path, index: &OwnedFd, request: &str) -> io::Result
     }
     let (_, live) = super::current(dir, index)?.ok_or_else(invalid)?;
     let mut map = active(&live)?;
-    if request != "list" {
+    if request == "verify" {
+        // A read-only check for the editor. It must not publish the book,
+        // repair missing links, switch the active index, or launch a client.
+        super::desktop::ready(user, dir, &map, true)?;
+        return render(&map);
+    }
+    let batch = request.strip_prefix("batch\n");
+    if let Some(changes) = batch {
+        super::desktop::apply_patch(&mut map, changes, false)?;
+        super::desktop::ready(user, dir, &map, false)?;
+    } else if request != "list" {
         let (op, raw) = request.split_once('\t').ok_or_else(invalid)?;
         let path = exact(raw)?;
         if op == "remove" {
@@ -216,6 +228,8 @@ fn response(user: u32, dir: &Path, index: &OwnedFd, request: &str) -> io::Result
             eligible(path)?;
             map.insert(path.to_owned(), mode_id(op)?);
         }
+    }
+    if request != "list" {
         if super::split::active(dir)? {
             super::split::Profile::parse(&super::split::stored(user)?)?.check(&map)?;
         }
@@ -223,8 +237,25 @@ fn response(user: u32, dir: &Path, index: &OwnedFd, request: &str) -> io::Result
         let base = super::source(user)?;
         let path = book_path(user);
         support::store(&path, &snapshot(&base, &render(&map)?), 0o600)?;
-        if let Err(e) = publish(user, dir, index, &next) {
+        let switched = publish(user, dir, index, &next);
+        let verified = switched.is_ok();
+        if let Err(e) = switched.and_then(|()| {
+            if batch.is_some() {
+                super::desktop::ready(user, dir, &map, true)?;
+                let (_, new) = super::current(dir, index)?.ok_or_else(invalid)?;
+                if active(&new)? != map {
+                    return Err(invalid());
+                }
+            }
+            Ok(())
+        }) {
+            let undo = if verified {
+                publish(user, dir, index, &live)
+            } else {
+                Ok(())
+            };
             support::store(&path, &snapshot(&base, &render(&active(&live)?)?), 0o600)?;
+            undo?;
             return Err(e);
         }
     }
@@ -236,7 +267,9 @@ fn request(conn: &mut UnixStream, user: u32, dir: &Path) -> io::Result<String> {
     let mut text = String::new();
     let limit = super::split::MAX + 11;
     conn.take((limit + 1) as u64).read_to_string(&mut text)?;
-    if text.len() > limit || (text.len() > 280 && !text.starts_with("steam-sync\n")) {
+    if text.len() > limit
+        || (text.len() > 280 && !text.starts_with("steam-sync\n") && !text.starts_with("batch\n"))
+    {
         return Err(invalid());
     }
     let _lock = super::lock(user)?;
@@ -280,7 +313,7 @@ pub(super) fn serve(user: u32, dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn normalized(path: &str) -> io::Result<String> {
+pub(super) fn normalized(path: &str) -> io::Result<String> {
     let target = fs::canonicalize(path)?;
     let m = target.metadata()?;
     if !m.is_file() || m.mode() & 0o111 == 0 || m.mode() & 0o6000 != 0 {
@@ -309,6 +342,17 @@ pub(crate) fn client(args: &[OsString]) -> io::Result<()> {
             return super::updates::client(user, strings[0]);
         }
         [] | ["list"] => "list".to_owned(),
+        ["verify"] => "verify".to_owned(),
+        ["desktop-plan"] => return super::desktop::client_plan(),
+        ["restore-match"] => return super::desktop::restore::check(),
+        ["batch"] => {
+            let mut rows = String::new();
+            io::stdin()
+                .take((super::split::MAX + 1) as u64)
+                .read_to_string(&mut rows)?;
+            super::desktop::apply_patch(&mut Book::new(), &rows, true)?;
+            format!("batch\n{rows}")
+        }
         ["steam-state"] => "steam-state".into(),
         ["steam-stats"] => "steam-stats".into(),
         ["steam-denials"] => "steam-denials".into(),

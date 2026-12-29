@@ -122,7 +122,7 @@ def servers(ip, wait, split=False):
 
 
 @contextlib.contextmanager
-def brokers():
+def brokers(ordinary=False):
     sockets = []
     user = None
     try:
@@ -145,8 +145,13 @@ def brokers():
         Path("/tmp/dns-alias").symlink_to("/run/systemd/resolve/io.systemd.Resolve")
         yield
         assert select.select([user], [], [], 0)[0], "user IPC failed"
+        if ordinary:
+            bus = next(s for s in sockets if s.getsockname() == "/run/dbus/system_bus_socket")
+            assert select.select([bus], [], [], 0)[0], "system D-Bus unavailable to ordinary application"
+            bus.accept()[0].close()
         assert not select.select(sockets, [], [], 0)[0], "a resolver broker was reached"
     finally:
+        Path("/tmp/dns-alias").unlink(missing_ok=True)
         for s in [*sockets, user]:
             if s:
                 p = Path(s.getsockname())

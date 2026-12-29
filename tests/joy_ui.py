@@ -38,6 +38,10 @@ def setup(folder):
 
 
 def command(action, args=()):
+    # The release helper synchronizes settings with the service by UID.
+    # A fake HOME does not prevent it from modifying a real Steam session.
+    if os.path.lexists("/run/novpn") or os.path.lexists("/usr/local/bin/novpn"):
+        raise RuntimeError("Run this test through sh tests/offline_desktop.sh")
     if action == "preference":
         assert Path(os.environ["XDG_CONFIG_HOME"])==ui.home/"cfg"
         return raw(action, args)

@@ -30,7 +30,7 @@ sys.path.insert(0, str(HERE))
 import isolated_kernel as lab  # noqa: E402
 
 VERSIONS = ("v2.0.0-rc.1", "v2.1.0-rc.2", "v2.1.0-rc.3", "v2.1.0-rc.4")
-NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3", "v2.2.4", "v2.3.0-rc.1", "v2.3.0", "v2.3.1", "v2.3.2-rc.1", "v2.3.2-rc.2", "v2.3.2-rc.3", "v2.3.2-rc.4", "v2.3.2-rc.5", "v2.3.2-rc.7", "v2.3.2-rc.8", "v2.3.2-rc.9", "v2.3.2", "v2.4.0-rc.3", "v2.4.0-rc.4", "v2.4.0-rc.5", "v2.4.0", "v2.4.1-rc.1", "v2.4.1")
+NATIVE_CORE = ("v2.2.0-rc.1", "v2.2.0", "v2.2.1", "v2.2.2", "v2.2.3", "v2.2.4", "v2.3.0-rc.1", "v2.3.0", "v2.3.1", "v2.3.2-rc.1", "v2.3.2-rc.2", "v2.3.2-rc.3", "v2.3.2-rc.4", "v2.3.2-rc.5", "v2.3.2-rc.7", "v2.3.2-rc.8", "v2.3.2-rc.9", "v2.3.2", "v2.4.0-rc.3", "v2.4.0-rc.4", "v2.4.0-rc.5", "v2.4.0", "v2.4.1-rc.1", "v2.4.1", "v2.5.0-rc.1", "v2.5.0")
 FIRST = ("v2.1.0-rc.4", "v2.1.0-rc.5", "v2.1.0-rc.6", "v2.1.0-rc.7", "v2.1.0-rc.8", *NATIVE_CORE)
 FIRST_CASES = ("pre_marked", "standard", "new_service", "at_commit", "via")
 EXTRA = "dirname stat rm mktemp mv head tr".split()

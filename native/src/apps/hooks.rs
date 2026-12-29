@@ -5,7 +5,7 @@ use super::{
     asm::*,
     btf::Kernel,
     linux::{Hook, Program},
-    split, DIRECT, PATH_CAP, STRICT, VIA,
+    split, DIRECT, PATH_CAP, ROUTED, STRICT, VIA,
 };
 use std::{fs::File, io, os::fd::OwnedFd};
 
@@ -146,6 +146,7 @@ impl Hooks<'_> {
         c.eq(0, 0, "overlay");
         c.load(W, 8, 0, 0);
         // Explicit VPN and strict policy always precede the Steam overlay.
+        c.eq(8, ROUTED, "overlay");
         c.ne(8, DIRECT, "inherited");
         c.label("overlay");
         slot(&mut c, self.steam);
@@ -168,6 +169,7 @@ impl Hooks<'_> {
         c.load(W, 7, 0, 0); // keep parent policy across fork and exec
         c.label("scope");
         c.eq(7, split::CLIENT, "scope_name");
+        c.eq(8, ROUTED, "scope_name");
         c.lt(8, split::AUTO, "scope_name");
         c.load(W, 8, FP, -8);
         c.label("scope_name");
@@ -213,8 +215,10 @@ impl Hooks<'_> {
         c.eq(8, VIA, "via");
         c.eq(7, STRICT, "strict");
         c.eq(8, STRICT, "save");
+        c.eq(7, ROUTED, "normal_parent");
         c.gt(7, split::CLIENT, "inherit_class"); // live matches keep their class
         c.eq(7, split::CLIENT, "steam_child");
+        c.label("normal_parent");
         c.ne(8, 0, "save");
         c.eq(7, 0, "pass");
         c.jump("inherit_class");
@@ -321,6 +325,7 @@ impl Hooks<'_> {
         self.active_task(&mut c, "allow")?;
         c.r(7, 0);
         c.load(W, 8, 7, 0);
+        c.eq(8, ROUTED, "configured");
         c.lt(8, split::CLIENT, "regular");
         // On cold login the profile can precede the VPN. Arm no socket
         // until filtering and DNS are ready. Retry in the same process.

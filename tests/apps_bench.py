@@ -124,7 +124,8 @@ def run(user_command, apps, quick=False):
     # samples. It adds measurement overhead even to unrelated kernel programs.
     profiles = Path("/etc/novpn-apps/1000.rules")
     full = profiles.read_text()
-    light = f"direct\t{PROBE}\n"
+    native = Path("/apps-suite").read_text()=="desktop-bench"
+    light = ("routed" if native else "direct") + f"\t{PROBE}\n"
     paced = 30 if quick else 1200
     flag.write_text("1")
     try:
@@ -133,7 +134,7 @@ def run(user_command, apps, quick=False):
         apps("arm")
         try:
             idle(True, duration)
-            assert len(stats()) == 3
+            assert len(stats()) == 3 + native
             row = trial(True, "auto", "paced", paced, True)
             row["profile"] = "light"
             show("APP_HOOKS", row)
@@ -143,7 +144,7 @@ def run(user_command, apps, quick=False):
         apps("arm")
         try:
             idle(True, duration)
-            assert len(stats()) == 16
+            assert len(stats()) == 16 + native
             for key in ("auto", "strict"):
                 row = trial(True, key, "paced", paced, True)
                 row["profile"] = "full"

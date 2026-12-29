@@ -123,7 +123,8 @@ def _steam_files(client):
 def _purge_files(client, archive, tx):
     """Never recurse through the home directory. Unknown files are reported."""
     yield from _steam_files(client)
-    for path in (archive.log, archive.profiles, archive.prefs):
+    for path in (archive.log, archive.profiles, archive.prefs, client.state / "executable-bindings.tsv",
+                 client.state / "executable-change.json", client.state / "shortcut-offer"):
         if path.is_file() and not path.is_symlink():
             yield path
     for path in _files(archive.backups):

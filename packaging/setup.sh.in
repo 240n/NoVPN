@@ -262,7 +262,13 @@ if (( EUID != 0 )); then
             notice msgbox 'Системные компоненты NoVPN удалены. Настройки и резервные копии сохранены.'
         fi
     else
-        notice msgbox "$result Включите «Разделение Steam» в настройках NoVPN. Изменять ярлык не требуется."
+        notice msgbox "$result После смены маршрута полностью перезапустите выбранные приложения."
+        # Never inspect HOME as root. The installed window also handles this
+        # offer when no interactive front end is available after installation.
+        if [[ $mode == install && -f /usr/local/lib/novpn/rules.py ]]; then
+            /usr/bin/python3 -IB /usr/local/lib/novpn/rules.py --after-install "$version" ||
+                printf '%s\n' 'Проверить ярлыки можно в менеджере NoVPN.' >&2
+        fi
     fi
     exit 0
 fi

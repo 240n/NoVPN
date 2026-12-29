@@ -466,6 +466,7 @@ class Manager(QObject):
         self.review = None
         self.repair_tag = None
         self.update_review = None
+        self.shortcut_review = None
         self.active = False
         self.jobs = set()
         self.imported = None
@@ -607,10 +608,12 @@ class Manager(QObject):
             if row["key"].isdigit():
                 row["system"] = row["key"] in exceptions or cfg.get("STEAM_GAMES") == "0"
                 games.append(row)
-            else:
+            elif row["icon"]:
                 index = hashlib.sha256(row["icon"].encode()).hexdigest()[:20]
                 self.icons.icons[index] = row["icon"]
                 row["icon"] = "image://apps/" + index
+                apps.append(row)
+            else:
                 apps.append(row)
         counts = {key: 0 for key in CATEGORIES}
         for item in apps:
@@ -623,7 +626,9 @@ class Manager(QObject):
             integratedBuild=joy.INSTALLED,
             installerWindow=bool(PIN) and not joy.INSTALLED,
             executableRules=executable_rules_available(),
-            strictProblem=strict_support(),
+            nativeRules=self.rules.native,
+            routeWarning=self.rules.route_warning,
+            strictProblem="" if self.rules.online else strict_support(),
             apps=apps,
             games=games,
             steam=os.access(STEAM, os.X_OK),
@@ -695,7 +700,18 @@ class Manager(QObject):
             return
         if self.removed or "maintenance" in self.jobs:
             return
+        if kind == "shortcutPreview":
+            self.shortcut_review = result if result.get("token") else None
+            self.delivered.emit(kind, result)
+            return
+        if kind == "shortcutDecision":
+            if result.get("migrated") or result.get("error"):
+                self.scan()
+            self.delivered.emit(kind, result)
+            return
         if kind == "fileRules":
+            if not result.get("error") and result.get("action") != "list":
+                self.scan()
             self.delivered.emit(kind, result)
             return
         if kind == "connection":
@@ -890,10 +906,10 @@ class Manager(QObject):
 
     def apply(self, changes):
         if not os.access(NOVPN, os.X_OK):
-            raise ValueError("Установите NoVPN перед изменением ярлыков.")
+            raise ValueError("Установите NoVPN перед изменением правил.")
         if any(k.endswith(".desktop") and v == 2 for k, v in changes.items()) and not available_network():
             raise ValueError("Для выбора DNS нужно обновить системные службы NoVPN.")
-        if 3 in changes.values():
+        if 3 in changes.values() and not self.rules.native:
             check_torrent()
         if any(k.isdecimal() and v for k, v in changes.items()) and not os.access(STEAM, os.X_OK):
             raise ValueError("Не найден системный скрипт запуска Steam.")
@@ -916,7 +932,7 @@ class Manager(QObject):
             )
         if 3 in changes.values():
             return dict(
-                message="Сохранено. Закройте торрент-клиент в трее и запустите его заново из меню. Проверьте раздел «Активность»."
+                message="Сохранено. Полностью закройте торрент-клиент, включая трей, и запустите заново."
             )
         if any(k.isdecimal() for k in changes):
             if (Path("/run/novpn") / f"apps-{os.getuid()}.sock").is_socket():
@@ -1040,6 +1056,22 @@ class Manager(QObject):
             if kind == "exit" and self.removed:
                 self.exitApproved.emit()
             return
+        if kind in ("shortcutPreview", "shortcutDecision"):
+            if not self.rules.native or updates.installed() != VERSION or self.portable:
+                self.emit(kind, error="Откройте установленный менеджер NoVPN.")
+                return
+            if not self.jobs.isdisjoint({"install", "apply", "configure", "fileRules",
+                                        "shortcutPreview", "shortcutDecision"}):
+                self.emit(kind, error="Дождитесь окончания предыдущей операции.")
+                return
+            previous, self.shortcut_review = self.shortcut_review, None
+            if kind == "shortcutPreview":
+                self.work(kind, lambda: self.rules.review_shortcuts(args.get("automatic") is True))
+            elif previous and args.get("token") == previous["token"] and type(args.get("restore")) is bool:
+                self.work(kind, lambda: self.rules.answer_shortcuts(previous, args["restore"]))
+            else:
+                self.emit(kind, error="Проверьте список ярлыков заново.")
+            return
         if kind == "pickFile":
             path, _ = QFileDialog.getOpenFileName(None, "Выберите исполняемый файл", str(Path.home()))
             if path:
@@ -1047,7 +1079,7 @@ class Manager(QObject):
             return
         if kind == "fileRules":
             action, path = args.get("action"), args.get("path", "")
-            self.work(kind, lambda: executable_rules(action, path))
+            self.work(kind, lambda: self.rules.file_rules(action, path, executable_rules))
             return
         if kind in joy.JOBS:
             self.joy_task(kind, args)
@@ -1147,10 +1179,10 @@ class Manager(QObject):
         elif kind == "happImport":
             self.work(kind, import_happ)
         elif kind == "torrentCheck":
-            self.work(kind, check_torrent)
+            self.work(kind, self.rules.check_torrent_bindings if self.rules.online else check_torrent)
         elif kind == "group":
             choices, skipped = category_choices(self.rules.entries, args["key"], args["mode"])
-            if args["mode"] == 3 and (problem := strict_support()):
+            if args["mode"] == 3 and not self.rules.online and (problem := strict_support()):
                 raise ValueError(problem)
             self.emit("group", choices=choices, skipped=skipped)
         elif kind == "apply":
