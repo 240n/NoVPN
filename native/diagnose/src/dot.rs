@@ -4,6 +4,7 @@
 //! The workers sleep on sockets/channels when idle. Queries are never logged.
 use crate::{
     assignments,
+    cloudflare::{Pool, SERVERS},
     transport::{self, Timed},
 };
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
@@ -22,7 +23,6 @@ use std::{
 pub(crate) mod happ;
 
 pub const STUB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 56);
-const SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 const NAME: &str = "one.one.one.one";
 const MAX: usize = 4096;
 const DIRECT_WORKERS: usize = 8;
@@ -287,16 +287,22 @@ pub(crate) fn exchange(tls: &mut Secure, request: &[u8], end: Instant) -> io::Re
 // One pool per immutable direct configuration. Never shared with the
 // tunnel resolver or between service generations. An active stream is
 // owned by a single request. No lock is held during network operations.
-struct DirectPool<T>(Mutex<Vec<(usize, T)>>);
+struct DirectPool<T> {
+    idle: Mutex<Vec<(usize, T)>>,
+    health: Pool<()>,
+}
 impl<T> DirectPool<T> {
     fn new() -> Self {
-        Self(Mutex::new(Vec::with_capacity(DIRECT_WORKERS)))
+        Self {
+            idle: Mutex::new(Vec::with_capacity(DIRECT_WORKERS)),
+            health: Pool::new(),
+        }
     }
     fn take(&self) -> Option<(usize, T)> {
-        self.0.lock().unwrap().pop()
+        self.idle.lock().unwrap().pop()
     }
     fn save(&self, server: usize, stream: T) {
-        let mut idle = self.0.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap();
         if idle.len() < DIRECT_WORKERS {
             idle.push((server, stream));
         }
@@ -313,44 +319,55 @@ fn after_reuse_error(server: usize, cause: io::ErrorKind) -> usize {
 struct Relay {
     config: Settings,
     pool: Arc<DirectPool<Box<Secure>>>,
-    next: usize,
 }
 impl Relay {
-    fn fresh(&self, end: Instant) -> io::Result<Box<Secure>> {
+    fn fresh(&self, server: usize, end: Instant) -> io::Result<Box<Secure>> {
         let socket = self.config.socket()?;
         // The first short DNS frame can follow the final handshake record
         // immediately, even when the peer delays its acknowledgement.
         socket.set_tcp_nodelay(true)?;
-        connect(socket, SERVERS[self.next], end).map(Box::new)
+        connect(socket, SERVERS[server], end).map(Box::new)
     }
     fn answer(&mut self, query: &[u8], end: Instant) -> Vec<u8> {
-        let deadline = || end.min(Instant::now() + Duration::from_millis(1400));
-        if remaining(end).is_err() {
+        let deadline = |at| end.min(at + Duration::from_millis(1400));
+        let at = Instant::now();
+        if at >= end {
             return reply(query, 2, false);
         }
+        let mut start = None;
         if let Some((server, mut tls)) = self.pool.take() {
-            match exchange(&mut tls, query, deadline()) {
+            match exchange(&mut tls, query, deadline(at)) {
                 Ok(body) => {
                     self.pool.save(server, tls);
                     return body;
                 }
-                Err(e) => self.next = after_reuse_error(server, e.kind()),
+                Err(e) => {
+                    let next = after_reuse_error(server, e.kind());
+                    if next != server {
+                        self.pool.health.observe((), server, at, false);
+                        start = Some(next);
+                    }
+                }
             }
         }
         // A stale connection does not consume either fresh attempt.
         // Queue time, reuse and both endpoints share the original budget.
-        for _ in 0..SERVERS.len() {
-            let until = deadline();
-            if remaining(until).is_err() {
+        let first = start.unwrap_or_else(|| self.pool.health.first((), Instant::now()));
+        for offset in 0..SERVERS.len() {
+            let server = (first + offset) % SERVERS.len();
+            let at = Instant::now();
+            let until = deadline(at);
+            if at >= until {
                 break;
             }
-            if let Ok(mut tls) = self.fresh(until) {
+            if let Ok(mut tls) = self.fresh(server, until) {
                 if let Ok(body) = exchange(&mut tls, query, until) {
-                    self.pool.save(self.next, tls);
+                    self.pool.health.observe((), server, at, true);
+                    self.pool.save(server, tls);
                     return body;
                 }
             }
-            self.next = (self.next + 1) % SERVERS.len();
+            self.pool.health.observe((), server, at, false);
         }
         reply(query, 2, false)
     }
@@ -428,11 +445,7 @@ pub fn serve() -> io::Result<()> {
         thread::Builder::new()
             .name("dns-tls".into())
             .spawn(move || {
-                let mut relay = Relay {
-                    config: conf,
-                    pool,
-                    next: 0,
-                };
+                let mut relay = Relay { config: conf, pool };
                 loop {
                     let job = match q.lock() {
                         Ok(g) => g.recv(),
@@ -618,6 +631,9 @@ mod tests {
         let q = question("example.org");
         let answer = reply(&q, 0, false);
         assert!(matches_answer(&q, &answer));
+        for rcode in [0, 2, 3, 5] {
+            assert!(matches_answer(&q, &reply(&q, rcode, false)));
+        }
         let truncated = reply(&q, 0, true);
         assert!(!matches_answer(&q, &truncated));
         assert_eq!(truncated[2] & 0x82, 0x82);

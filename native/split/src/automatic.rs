@@ -83,21 +83,56 @@ fn request(profile: Option<&str>) -> Result<State> {
         };
         return Err(io::Error::other(reason));
     }
-    match out.stdout.as_slice() {
-        b"on\n" => Ok(State::On),
-        b"off\n" => Ok(State::Off),
-        b"waiting\n" => Ok(State::Waiting),
-        b"degraded\n" => Ok(State::Degraded),
-        b"dns-down\n" => Ok(State::DnsDown),
-        b"unsupported\n" => Ok(State::Unsupported),
+    state(&out.stdout)
+}
+fn state(raw: &[u8]) -> Result<State> {
+    match raw.strip_suffix(b"\n").unwrap_or(raw) {
+        b"on" => Ok(State::On),
+        b"off" => Ok(State::Off),
+        b"waiting" => Ok(State::Waiting),
+        b"degraded" => Ok(State::Degraded),
+        b"dns-down" => Ok(State::DnsDown),
+        b"unsupported" => Ok(State::Unsupported),
         _ => Err(io::Error::other("Некорректный ответ обработчика Steam.")),
     }
 }
+// The desktop gets the timer and the routing state in one local call.
+// Older services still expose the state alone. No network test here.
+pub(super) fn overview() -> Result<(State, u64)> {
+    if present()?
+        && let Ok(data) =
+            out(Command::new("/usr/local/bin/novpn").args(["--apps", "steam-overview"]))
+        && let Some((name, raw)) = data.split_once(' ')
+        && let Ok(ttl @ 0..=600) = raw.parse::<u64>()
+    {
+        return Ok((state(name.as_bytes())?, ttl));
+    }
+    status().map(|state| (state, 0))
+}
 // Optional, read-only snapshot for the desktop. An outdated worker or a lost
 // table must not change the routing status, approval or launch permissions.
-pub(super) fn protection() -> Option<meter::Protection> {
+pub(super) fn protection() -> Option<(meter::Protection, serde_json::Value)> {
+    if let Ok(data) = out(Command::new("/usr/local/bin/novpn").args(["--apps", "steam-denials"])) {
+        return parse_protection(&data);
+    }
+    // A previous worker may still be serving this user during an upgrade.
     let data = out(Command::new("/usr/local/bin/novpn").args(["--apps", "steam-stats"])).ok()?;
-    meter::breakdown(serde_json::from_str(&data).ok()?)
+    Some((
+        meter::breakdown(serde_json::from_str(&data).ok()?)?,
+        serde_json::Value::Null,
+    ))
+}
+fn parse_protection(data: &str) -> Option<(meter::Protection, serde_json::Value)> {
+    use serde_json::Value;
+    let Value::Object(mut snapshot) = serde_json::from_str(data).ok()? else {
+        return None;
+    };
+    let counts = serde_json::from_value(snapshot.remove("counts")?).ok()?;
+    let reasons = snapshot
+        .remove("reasons")
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null);
+    Some((meter::breakdown(counts)?, reasons))
 }
 pub(super) fn status() -> Result<State> {
     if present()? {
@@ -340,6 +375,36 @@ pub(super) fn command(sync_now: bool) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_protection_snapshot_cannot_change_or_abort_the_plan() {
+        for malformed in [
+            "",
+            "false",
+            "null",
+            "[]",
+            "42",
+            "{}",
+            r#"{"counts":[[1,49],[2,51],[0,0]]}"#,
+            r#"{"counts":[[2,"46"],[0,0],[0,0]]}"#,
+        ] {
+            assert!(parse_protection(malformed).is_none());
+        }
+        let (totals, reasons) = parse_protection(
+            r#"{"counts":[[3,356],[1,196],[4,784]],"reasons":{"ipv6_vpn_syn":[2,160]}}"#,
+        )
+        .unwrap();
+        assert_eq!(totals, [[1, 196], [4, 784], [2, 160]]);
+        assert_eq!(reasons["ipv6_vpn_syn"], serde_json::json!([2, 160]));
+        for fallback in [
+            r#"{"counts":[[3,356],[1,196],[4,784]]}"#,
+            r#"{"counts":[[3,356],[1,196],[4,784]],"reasons":12}"#,
+        ] {
+            assert_eq!(
+                parse_protection(fallback),
+                Some((totals, serde_json::Value::Null))
+            );
+        }
+    }
     #[test]
     fn shared_runners_do_not_become_game_rules() {
         use std::os::unix::fs::PermissionsExt;

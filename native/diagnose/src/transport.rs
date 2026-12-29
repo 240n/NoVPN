@@ -100,6 +100,7 @@ fn headers(stream: &mut impl Read) -> Result<u16, Failure> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method<'a> {
     Head,
+    SteamDirect,
     Get(&'a str),
 }
 
@@ -122,7 +123,7 @@ fn http(
     sent: &mut bool,
 ) -> Result<u16, Failure> {
     let verb = match method {
-        Method::Head => "HEAD",
+        Method::Head | Method::SteamDirect => "HEAD",
         Method::Get(_) => "GET",
     };
     write!(
@@ -169,6 +170,18 @@ impl Endpoint<'_> {
         attempt.device = None;
         let s = net.socket(false)?;
         let dev = net.check(&s, ip)?;
+        if method == Method::SteamDirect {
+            if net.mode != crate::Mode::Direct || dev != net.wan {
+                return Err(Failure::Route);
+            }
+            s.bind_device(Some(dev.as_bytes()))
+                .map_err(|_| Failure::Binding)?;
+            if s.mark().ok() != Some(net.mark)
+                || s.device().ok().flatten().as_deref() != Some(dev.as_bytes())
+            {
+                return Err(Failure::Binding);
+            }
+        }
         // A GET is meaningful only on the same first interface. Verify both
         // the kernel's intended route and the connected socket before TLS.
         method.check_device(Some(&dev))?;
@@ -189,6 +202,13 @@ impl Endpoint<'_> {
         attempt.device = net.interface(&s);
         connected.map_err(Failure::transport)?;
         method.check_device(attempt.device.as_deref())?;
+        if method == Method::SteamDirect
+            && (attempt.device.as_deref() != Some(&dev)
+                || s.mark().ok() != Some(net.mark)
+                || s.device().ok().flatten().as_deref() != Some(dev.as_bytes()))
+        {
+            return Err(Failure::Binding);
+        }
         if net.mode.marked() && attempt.device.as_deref().is_some_and(|d| d != dev) {
             return Err(Failure::Route);
         }
@@ -237,8 +257,44 @@ impl Endpoint<'_> {
         let t = Instant::now();
         let result = http(&mut stream, host, kind, method, &mut attempt.http_sent);
         attempt.http_ms = Some(t.elapsed().as_millis() as u64);
+        if method == Method::SteamDirect {
+            let socket = socket2::SockRef::from(&stream.sock.stream);
+            if socket.mark().ok() != Some(net.mark)
+                || socket.device().ok().flatten().as_deref() != Some(dev.as_bytes())
+                || net.interface(&socket).as_deref() != Some(&dev)
+                || net.check(&socket, ip)? != dev
+            {
+                return Err(Failure::Route);
+            }
+        }
         result
     }
+}
+
+/// Exactly one authenticated HEAD to the selected SteamPipe address.
+/// The server name and the certificate always belong to the same host.
+pub(crate) fn steam_head(
+    net: &Network,
+    host: &str,
+    ip: std::net::Ipv4Addr,
+    deadline: Instant,
+) -> Result<u16, Failure> {
+    if !crate::downloads::wire::content(host) {
+        return Err(Failure::Protocol);
+    }
+    Endpoint {
+        net,
+        host,
+        ip,
+        port: 443,
+        kind: Check::Content,
+    }
+    .request(
+        Method::SteamDirect,
+        false,
+        deadline,
+        &mut Attempt::new(host),
+    )
 }
 
 pub fn service(

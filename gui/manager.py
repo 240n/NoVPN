@@ -531,6 +531,16 @@ class Manager(QObject):
         if self.jobs.intersection({"apply", "configure", "install", "maintenance", "connection", "compare"}):
             self.emit(kind, error="Дождитесь окончания других операций.")
             return
+        if kind in ("joyDownloads", "joyForget"):
+            if not joy.INSTALLED or set(args) != {"confirmed"} or args["confirmed"] is not True:
+                self.emit(kind, error="Откройте установленный менеджер NoVPN.")
+                return
+            if kind == "joyForget":
+                self.work(kind, joy.forget_downloads)
+                return
+            cancel = self.connection_cancel = threading.Event()
+            self.work(kind, lambda: diag.connection(["direct", "steam-downloads"], cancel))
+            return
         ids = joy.games_for(self.rules.entries)
         approval, self.joy_stamp = self.joy_stamp, None
         if kind == "joySet":
@@ -1043,7 +1053,7 @@ class Manager(QObject):
             self.update_review = None
             return
         if kind in ("apply", "configure", "install", "updatePlan", "repairFiles", "removeSystem") and (
-                self.jobs.intersection({"joyCheck", "joyStart", "joySet"}) or joy.RUNTIME.is_dir()):
+                self.jobs.intersection({"joyCheck", "joyStart", "joySet", "joyDownloads", "joyForget"}) or joy.RUNTIME.is_dir()):
             raise ValueError("Дождитесь окончания проверки или завершите сеанс Steam через меню «Выход».")
         if kind in ("integrity", "removalPlan", "repairFiles", "removeSystem"):
             if self.github_busy() or self.jobs.intersection(
@@ -1078,7 +1088,7 @@ class Manager(QObject):
         elif kind == "route":
             self.work(kind, lambda: dict(result=diag.inspect_route(args["target"])))
         elif kind == "connection":
-            if self.jobs.intersection({"connection", "install", "configure", "apply", "maintenance"}):
+            if self.jobs.intersection({"connection", "install", "configure", "apply", "maintenance", "joyDownloads", "joyForget"}):
                 return
             try:
                 request = diag.connection_args(self.rules.entries, args)
@@ -1090,7 +1100,7 @@ class Manager(QObject):
         elif kind == "stopConnection":
             self.connection_cancel.set()
         elif kind == "compare":
-            if "install" in self.jobs:
+            if self.jobs.intersection({"install", "joyDownloads"}):
                 return
             self.work(kind, lambda: diag.compare(args["action"], args["target"]))
         elif kind == "meter":

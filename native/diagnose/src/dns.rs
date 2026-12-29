@@ -84,6 +84,19 @@ fn ask(
     deadline: Instant,
     attempt: &mut Attempt,
 ) -> Result<Ipv4Addr, Failure> {
+    let (query, answer) = ask_wire(net, host, ip, deadline, attempt)?;
+    parse(host, u16::from_be_bytes([query[0], query[1]]), &answer)
+}
+
+// The manual Steam check must validate the complete CNAME and A set
+// instead of losing all but the first address in parse().
+pub(crate) fn ask_wire(
+    net: &Network,
+    host: &str,
+    ip: Ipv4Addr,
+    deadline: Instant,
+    attempt: &mut Attempt,
+) -> Result<(Vec<u8>, Vec<u8>), Failure> {
     let end = deadline
         .min(Instant::now() + Duration::from_millis(if ip.is_loopback() { 3200 } else { 1800 }));
     let mut bytes = [0u8; 2];
@@ -144,9 +157,9 @@ fn ask(
         t.set_read_timeout(Some(left(end)?))
             .map_err(Failure::dns_io)?;
         t.read_exact(&mut body).map_err(Failure::dns_io)?;
-        return parse(host, id, &body);
+        return Ok((req, body));
     }
-    parse(host, id, &b[..len])
+    Ok((req, b[..len].to_vec()))
 }
 
 pub fn audit(net: &Network, host: &str, deadline: Instant) -> ResultRow {

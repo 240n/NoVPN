@@ -14,6 +14,7 @@ from unittest.mock import patch
 import install
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = (ROOT / "VERSION").read_text().strip()
 
 
 class ReleaseTests(unittest.TestCase):
@@ -53,7 +54,7 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "release test"
             script = dest / "NoVPN-Linux.sh"
-            cmd = ["python3", str(ROOT / "packaging/build.py"), "v2.3.2", "--output", str(dest)]
+            cmd = ["python3", str(ROOT / "packaging/build.py"), VERSION, "--output", str(dest)]
             sp.run(cmd, check=True, capture_output=True)
             data = script.read_bytes()
             sp.run(cmd, check=True, capture_output=True)
@@ -64,7 +65,7 @@ class ReleaseTests(unittest.TestCase):
             )
             self.assertEqual((dest / "SHA256SUMS").read_text(), expected)
             self.assertEqual(
-                sp.check_output(["bash", script, "--version"], text=True).strip(), "NoVPN v2.3.2"
+                sp.check_output(["bash", script, "--version"], text=True).strip(), "NoVPN " + VERSION
             )
             encoded = data.split(b"<<'NOVPN_PAYLOAD'\n")[1].split(b"\nNOVPN_PAYLOAD\n")[0]
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode="r:gz") as tar:
@@ -72,7 +73,7 @@ class ReleaseTests(unittest.TestCase):
                 index = tar.extractfile("integrity.json").read()
                 fixed = {path: (tar.extractfile(src).read(), mode)
                          for src, (path, mode) in install.integrity.layout().items()}
-                self.assertEqual(index, install.integrity.make_index("v2.3.2", fixed))
+                self.assertEqual(index, install.integrity.make_index(VERSION, fixed))
                 assembled=install.payload("demo0")
                 self.assertEqual(index,assembled[install.integrity.INDEX][0])
                 with zipfile.ZipFile(io.BytesIO(tar.extractfile("native/novpn-manager").read())) as desktop:
@@ -100,39 +101,39 @@ class ReleaseTests(unittest.TestCase):
                         probe = Path(tmp) / "novpn-diagnose"
                         probe.write_bytes(tar.extractfile(entry).read())
                         probe.chmod(0o755)
-                        self.assertEqual(sp.check_output([probe, "--version"]), b"NoVPN Diagnostics v2.3.2\n")
+                        self.assertEqual(sp.check_output([probe, "--version"]), f"NoVPN Diagnostics {VERSION}\n".encode())
                         continue
                     if entry.name == "native/novpn-core":
                         self.assertEqual(entry.mode, 0o755)
                         core = Path(tmp) / "core"
                         core.write_bytes(tar.extractfile(entry).read())
                         core.chmod(0o755)
-                        self.assertEqual(sp.check_output([core, "--version"]), b"NoVPN Core v2.3.2\n")
+                        self.assertEqual(sp.check_output([core, "--version"]), f"NoVPN Core {VERSION}\n".encode())
                         continue
                     if entry.name == "native/novpn-net-watch":
                         self.assertEqual(entry.mode, 0o755)
                         watch = Path(tmp) / "network"
                         watch.write_bytes(tar.extractfile(entry).read())
                         watch.chmod(0o755)
-                        self.assertEqual(sp.check_output([watch, "--version"]), b"NoVPN Network v2.3.2\n")
+                        self.assertEqual(sp.check_output([watch, "--version"]), f"NoVPN Network {VERSION}\n".encode())
                         continue
                     if entry.name == "native/novpn-first":
                         self.assertEqual(entry.mode, 0o755)
                         first = Path(tmp) / "novpn-first"
                         first.write_bytes(tar.extractfile(entry).read())
                         first.chmod(0o755)
-                        self.assertEqual(sp.check_output([first, "--version"]), b"NoVPN First v2.3.2\n")
+                        self.assertEqual(sp.check_output([first, "--version"]), f"NoVPN First {VERSION}\n".encode())
                         self.assertNotIn("INTERP", sp.check_output(["readelf", "-l", first], text=True))
                         continue
                     if entry.name in install.build_native.PROGRAMS:
                         self.assertEqual(entry.mode, 0o755)
                         binary = tar.extractfile(entry).read()
                         self.assertEqual(binary[:4], b"\x7fELF")
-                        self.assertEqual(binary,install.build_native.payload("v2.3.2",entry.name))
+                        self.assertEqual(binary,install.build_native.payload(VERSION,entry.name))
                         continue
                     self.assertEqual(
                         tar.extractfile(entry).read(),
-                        b"v2.3.2\n" if entry.name == "VERSION" else (ROOT / entry.name).read_bytes(),
+                        (VERSION + "\n").encode() if entry.name == "VERSION" else (ROOT / entry.name).read_bytes(),
                     )
             script.write_bytes(data.replace(encoded, b"A" + encoded[1:], 1))
             res = sp.run(

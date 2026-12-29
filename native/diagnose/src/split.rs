@@ -2,7 +2,9 @@
 //! the sender over the *same* authenticated TLS stream, once per route.
 //! Only a comparison leaves the process. Do not log addresses or DNS data.
 use crate::{
-    assignments, dns, dot, launch_command,
+    assignments,
+    cloudflare::SERVERS,
+    dns, dot, launch_command,
     measure::{self, Meter, Network},
     report::{Failure, Mode},
 };
@@ -23,7 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SERVER: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 const REFLECT: &str = "whoami.cloudflare";
 const HELLO: &[u8; 6] = b"NVSP1\n";
 const MAX_WIRE: u64 = 2048;
@@ -75,24 +76,57 @@ pub(crate) fn reflected(tls: &mut dot::Secure, id: u16, deadline: Instant) -> Op
 }
 
 fn snapshot() -> Option<(String, u32)> {
-    let device = measure::device(SERVER, 0)?;
+    let device = measure::device(SERVERS[0], 0)?;
     if !measure::tunnel(&device) {
         return None;
     }
     let id = fs::read_to_string(Path::new("/sys/class/net").join(&device).join("ifindex")).ok()?;
     Some((device, id.trim().parse().ok()?))
 }
-fn bound(net: &Network, dev: &str, s: &Socket) -> bool {
+fn bound(net: &Network, dev: &str, s: &Socket, server: Ipv4Addr) -> bool {
     s.mark().ok() == Some(net.mark)
         && s.device().ok().flatten().as_deref() == Some(dev.as_bytes())
         && net.interface(s).as_deref() == Some(dev)
-        && measure::device(SERVER, net.mark).as_deref() == Some(dev)
+        && measure::device(server, net.mark).as_deref() == Some(dev)
 }
 fn probe(mode: Mode) -> Result<Value, Failure> {
     let baseline = snapshot().ok_or(Failure::Tunnel)?;
     let net = Network::verified(mode)?;
+    let start = Instant::now();
+    for (slot, server) in SERVERS.into_iter().enumerate() {
+        // A second connection is only meaningful on the same route.
+        // Never retry on a new tunnel, after a scope failure or because
+        // a valid DNS response contained no address for this test name.
+        if slot > 0 && snapshot().as_ref() != Some(&baseline) {
+            return Err(Failure::Route);
+        }
+        let answer = attempt(&net, mode, &baseline, start, server);
+        if slot == 0
+            && matches!(
+                answer,
+                Err(Failure::Timeout
+                    | Failure::DnsTimeout
+                    | Failure::Tcp
+                    | Failure::TlsTimeout
+                    | Failure::Tls
+                    | Failure::Dns)
+            )
+        {
+            continue;
+        }
+        return answer;
+    }
+    Err(Failure::Deadline)
+}
+fn attempt(
+    net: &Network,
+    mode: Mode,
+    baseline: &(String, u32),
+    start: Instant,
+    server: Ipv4Addr,
+) -> Result<Value, Failure> {
     let s = net.socket(false)?;
-    let dev = net.check(&s, SERVER)?;
+    let dev = net.check(&s, server)?;
     if mode == Mode::Direct {
         if dev == baseline.0
             || dev != net.wan
@@ -108,11 +142,10 @@ fn probe(mode: Mode) -> Result<Value, Failure> {
     } else if mode != Mode::Vpn || dev != baseline.0 {
         return Err(Failure::Tunnel);
     }
-    let mut meter = Meter::open(&net);
-    let at = Instant::now();
-    let deadline = at + Duration::from_secs(6);
-    let mut tls = dot::connect(s, SERVER, deadline).map_err(Failure::transport)?;
-    if !bound(&net, &dev, &SockRef::from(&tls.sock.stream)) {
+    let mut meter = Meter::open(net);
+    let deadline = (Instant::now() + Duration::from_secs(5)).min(start + Duration::from_secs(10));
+    let mut tls = dot::connect(s, server, deadline).map_err(Failure::transport)?;
+    if !bound(net, &dev, &SockRef::from(&tls.sock.stream), server) {
         return Err(Failure::Binding);
     }
     let mut bytes = [0u8; 2];
@@ -124,10 +157,10 @@ fn probe(mode: Mode) -> Result<Value, Failure> {
     let query = dns::query(name, id)?;
     let body = dot::exchange(&mut tls, &query, deadline).map_err(Failure::dns_io)?;
     dns::parse(name, id, &body)?;
-    let ms = at.elapsed().as_millis();
+    let ms = start.elapsed().as_millis();
     let result = reflected(&mut tls, id.wrapping_add(1), deadline);
-    if !bound(&net, &dev, &SockRef::from(&tls.sock.stream))
-        || snapshot().as_ref() != Some(&baseline)
+    if !bound(net, &dev, &SockRef::from(&tls.sock.stream), server)
+        || snapshot().as_ref() != Some(baseline)
     {
         return Err(Failure::Route);
     }
@@ -146,7 +179,7 @@ fn probe(mode: Mode) -> Result<Value, Failure> {
     }
     Ok(
         json!({"ok":true,"device":dev,"tls":version,"ms":ms,"egress":result.map(u32::from),
-       "meter":measured.is_some(),"tunnel":baseline.0,"index":baseline.1}),
+       "backup":server != SERVERS[0],"meter":measured.is_some(),"tunnel":baseline.0,"index":baseline.1}),
     )
 }
 
@@ -210,12 +243,18 @@ fn row(mode: Mode, wire: &Value, start: &(String, u32)) -> Value {
         && wire["index"] == start.1
         && device.is_some_and(|s| (mode == Mode::Vpn) == (s == start.0))
         && matches!(wire["tls"].as_str(), Some("TLS 1.2" | "TLS 1.3"))
+        && wire["backup"].is_boolean()
         && wire["ms"].is_u64();
     let detail = if ok {
         format!(
-            "{} · {} мс",
+            "{} · {} мс{}",
             wire["tls"].as_str().unwrap_or_default(),
-            wire["ms"]
+            wire["ms"],
+            if wire["backup"] == true {
+                " · резерв"
+            } else {
+                ""
+            }
         )
     } else {
         wire["error"]
@@ -264,6 +303,12 @@ fn summarize(
             "incomplete",
             "Проверка DNS не завершена",
             "Не удалось подтвердить оба маршрута. Переход на открытый DNS запрещён.",
+        )
+    } else if direct["backup"] != vpn["backup"] {
+        (
+            "unknown",
+            "Оба DNS-ответа получены по TLS",
+            "На маршрутах ответили разные серверы Cloudflare. Адреса выходов не сравнивались.",
         )
     } else if let (Some(a), Some(b)) = (sender(direct), sender(vpn)) {
         if a == b {
@@ -582,7 +627,7 @@ mod tests {
         );
     }
     fn leg(dev: &str, who: u32) -> Value {
-        json!({"ok":true,"device":dev,"tls":"TLS 1.3","ms":100,"egress":who,"meter":true,
+        json!({"ok":true,"device":dev,"tls":"TLS 1.3","ms":100,"egress":who,"meter":true,"backup":false,
          "tunnel":"tun0","index":12})
     }
     fn check(d: &Value, v: &Value) -> Value {
@@ -607,6 +652,22 @@ mod tests {
         no["egress"] = Value::Null;
         assert_eq!(check(&a, &no)["comparison"], "unknown");
         assert_eq!(check(&a, &leg("tun0", 0x7f000001))["comparison"], "unknown");
+    }
+    #[test]
+    fn backup_must_be_the_same_for_comparison() {
+        let mut a = leg("eth0", 0x01010101);
+        let mut b = leg("tun0", 0x08080808);
+        a["backup"] = true.into();
+        let mixed = check(&a, &b);
+        assert_eq!(mixed["comparison"], "unknown");
+        assert!(mixed["rows"][0]["result"]
+            .as_str()
+            .unwrap()
+            .ends_with("резерв"));
+        b["backup"] = true.into();
+        assert_eq!(check(&a, &b)["comparison"], "different");
+        b["backup"] = Value::Null;
+        assert_eq!(check(&a, &b)["comparison"], "incomplete");
     }
     #[test]
     fn route_change_scope_error_and_unverified_tls_are_inconclusive() {

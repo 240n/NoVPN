@@ -73,6 +73,49 @@ class Bridge(unittest.TestCase):
         self.current.update(automatic="off")
         self.assertNotIn("protection", plan([[0,0]]*3))
 
+    def test_all_filter_denial_categories_have_unique_display_labels(self):
+        lines = (ROOT / "native/src/apps/split.nft").read_text().splitlines()
+        names = {line.strip().split()[1].removeprefix("deny_")
+                 for line in lines if line.strip().startswith("counter deny_")}
+        self.assertEqual(names, set(joy.DENIAL_LABELS))
+        self.assertEqual(len(names),len(set(joy.DENIAL_LABELS.values())))
+        full = joy.protection([[0,0],[0,0],[len(names),len(names)*196]],
+                              {key:[1,196] for key in names})
+        self.assertEqual(len(full["reasons"]),len(names))
+        self.assertTrue(full["hasIpv6"])
+        self.assertTrue(full["hasOther"])
+
+    def test_denial_labels_are_complete_consistent_and_transient(self):
+        self.current.update(automatic="on", canStart=False, canTest=False,
+                            protection=[[1,196],[2,392],[2,320]])
+        original = joy.plan(self.ids, self.opts)
+        for malformed in [None, [], {}, {"unknown":[2,320]}, {"dns_stub":[2,319]},
+                          {"mdns":[True,200]}, {"tcp":[0,0],"web":[2,320]},
+                          {"mdns":[2,2**64]}, {"udp":[2]}, {"mdns":"2,320"}]:
+            self.current["protectionReasons"] = malformed
+            self.assertEqual(original,joy.plan(self.ids,self.opts))
+        self.current["protectionReasons"] = {"tcp":[1,80],"mdns":[1,240]}
+        valid = joy.plan(self.ids, self.opts)
+        self.assertEqual(original["stamp"], valid["stamp"])
+        self.assertNotIn("protectionReasons",valid)
+        self.assertEqual(len(valid["protection"]["reasons"]),2)
+        self.assertIn("mDNS",valid["protection"]["reasons"][0]["text"])
+        self.assertIn("80 Б",valid["protection"]["reasons"][1]["value"])
+        self.current.update(automatic="off")
+        self.assertNotIn("protection",joy.plan(self.ids,self.opts))
+
+    def test_temporary_download_preference_is_not_a_route_or_a_new_approval(self):
+        original = joy.plan(self.ids, self.opts)
+        for seconds in (0, 1, 597, 600):
+            self.current["downloadTtl"] = seconds
+            current = joy.plan(self.ids, self.opts)
+            self.assertEqual(current["downloadTtl"], seconds)
+            self.assertEqual(current["stamp"], original["stamp"])
+        for bad in (True, 601, -1, "100", []):
+            self.current["downloadTtl"] = bad
+            with self.assertRaises(ValueError):
+                joy.plan(self.ids, self.opts)
+
     def test_tokens(self):
         self.assertEqual(joy.tokens(self.ids, self.opts), ["42=direct", "570"])
         for bad in ["0","-3"," 5","+4","5 ","42=auto","3\n","88;id","--help","1/1","012",

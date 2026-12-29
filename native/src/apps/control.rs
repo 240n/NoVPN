@@ -85,7 +85,9 @@ pub(super) fn eligible(path: &Path) -> io::Result<()> {
             .strip_prefix("python")
             .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
     {
-        return Err(io::Error::other("Выберите файл самого приложения. Общая программа запуска затронет и другие приложения."));
+        return Err(io::Error::other(
+            "Выберите файл самого приложения. Общая программа запуска затронет и другие приложения.",
+        ));
     }
     Ok(())
 }
@@ -162,24 +164,41 @@ fn response(user: u32, dir: &Path, index: &OwnedFd, request: &str) -> io::Result
         };
         return Ok(super::split::status(state));
     }
-    if request == "steam-stats" {
+    if request == "steam-network" {
+        return Ok(format!("{}\n", super::preferred::generation()?));
+    }
+    if let Some(data) = request.strip_prefix("steam-prefer\t") {
+        return super::preferred::save(user, data);
+    }
+    if request == "steam-forget" {
+        super::preferred::clear(user)?;
+        return Ok("cleared\n".into());
+    }
+    if matches!(request, "steam-stats" | "steam-denials") {
         if !super::split::active(dir)? {
             return Err(io::Error::other("Разделение Steam выключено."));
         }
-        return super::dataplane::statistics(user);
+        return super::dataplane::statistics(user, request == "steam-denials");
     }
-    if request == "steam-state" {
+    if matches!(request, "steam-state" | "steam-overview") {
         let active = super::split::active(dir)?;
-        if active && !super::dataplane::initialized(dir)? {
-            return Ok("waiting\n".into());
+        let state = if active && !super::dataplane::initialized(dir)? {
+            "waiting\n".into()
+        } else if active && !super::dataplane::complete(dir)? {
+            "degraded\n".into()
+        } else if active && !super::resolver::running(user)? {
+            "dns-down\n".into()
+        } else {
+            super::split::status(active)
+        };
+        if request == "steam-overview" {
+            return Ok(format!(
+                "{} {}\n",
+                state.trim_end(),
+                super::preferred::remaining(user)
+            ));
         }
-        if active && !super::dataplane::complete(dir)? {
-            return Ok("degraded\n".into());
-        }
-        if active && !super::resolver::running(user)? {
-            return Ok("dns-down\n".into());
-        }
-        return Ok(super::split::status(active));
+        return Ok(state);
     }
     if let Some(text) = request.strip_prefix("steam-sync\n") {
         return super::split::publish(user, dir, text, false);
@@ -227,6 +246,9 @@ fn request(conn: &mut UnixStream, user: u32, dir: &Path) -> io::Result<String> {
     if !dir.join("index").exists() && !super::runtime::supported() {
         if text == "steam-sync\noff\n" && super::runtime::installed() {
             return super::split::disable_unavailable(user);
+        }
+        if text == "steam-overview" {
+            return Ok("unsupported 0\n".into());
         }
         if text == "steam-state" || text.starts_with("steam-sync\n") {
             return Ok("unsupported\n".into());
@@ -289,6 +311,21 @@ pub(crate) fn client(args: &[OsString]) -> io::Result<()> {
         [] | ["list"] => "list".to_owned(),
         ["steam-state"] => "steam-state".into(),
         ["steam-stats"] => "steam-stats".into(),
+        ["steam-denials"] => "steam-denials".into(),
+        ["steam-network"] => "steam-network".into(),
+        ["steam-overview"] => "steam-overview".into(),
+        ["steam-forget"] => "steam-forget".into(),
+        ["steam-prefer"] => {
+            let mut keys = String::new();
+            let limit = super::preferred::INPUT_LIMIT;
+            io::stdin()
+                .take(limit as u64 + 1)
+                .read_to_string(&mut keys)?;
+            if keys.len() > limit {
+                return Err(invalid());
+            }
+            format!("steam-prefer\t{keys}")
+        }
         ["steam-sync"] => {
             let mut profile = String::new();
             io::stdin()

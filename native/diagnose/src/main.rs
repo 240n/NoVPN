@@ -2,6 +2,9 @@
 //! the installed launcher before any DNS or service request is allowed.
 #[path = "../../src/assignments.rs"]
 mod assignments;
+#[path = "../../src/cloudflare.rs"]
+mod cloudflare;
+mod directory;
 mod dns;
 #[path = "../../src/dns_policy.rs"]
 mod dns_policy;
@@ -16,6 +19,7 @@ fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
 }
 mod dot;
+mod downloads;
 mod happ_import;
 #[path = "../../src/happ_rules.rs"]
 mod happ_rules;
@@ -264,8 +268,19 @@ fn main() {
     let inside = args.first().is_some_and(|x| x == "--scoped");
     let args = &args[usize::from(inside)..];
     if args == ["--help"] {
-        println!("novpn --diagnose RULE SERVICE\nnovpn --diagnose auto dns-split  (vk.ru напрямую, example.com через VPN, два запроса whoami.cloudflare по TLS)\nRULE: system, direct, system-dns, strict, vpn\nSERVICE: steam, battle, rockstar, models или host ИМЯ-ДОМЕНА [--compare-get]\nПо умолчанию используется HEAD. С --compare-get только при ответе 405, 418 или 501 дополнительно запрашивается GET / по тому же адресу без переходов.");
+        println!("novpn --diagnose RULE SERVICE\nnovpn --diagnose direct steam-downloads  (ручная проверка SteamPipe без скачивания файлов)\nnovpn --diagnose auto dns-split  (vk.ru напрямую, example.com через VPN, два запроса whoami.cloudflare по TLS)\nRULE: system, direct, system-dns, strict, vpn\nSERVICE: steam, battle, rockstar, models или host ИМЯ-ДОМЕНА [--compare-get]\nПо умолчанию используется HEAD. С --compare-get только при ответе 405, 418 или 501 дополнительно запрашивается GET / по тому же адресу без переходов.");
         return;
+    }
+    if args == ["direct", "steam-downloads"] && measure::user() {
+        println!("{}", downloads::check(inside));
+        return;
+    }
+    if inside && args == ["vpn", "--steam-sources"] && measure::user() {
+        if let Ok(rows) = downloads::vpn_names() {
+            println!("{rows}");
+            return;
+        }
+        process::exit(1)
     }
     if !inside && args == ["auto", "dns-split"] && measure::user() {
         println!("{}", split::diagnose());

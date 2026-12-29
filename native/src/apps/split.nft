@@ -12,6 +12,32 @@ table inet nv_split_@U@ {
  counter ssdp_blocked {}
  counter ssdp_vpn {}
  counter refused {}
+ # One exclusive reason per non-SSDP drop. Never log endpoints or payloads.
+ counter deny_ipv6_dns {}
+ counter deny_ipv6_mdns {}
+ counter deny_ipv6_lan_steam {}
+ counter deny_ipv6_vpn_syn {}
+ counter deny_ipv6_vpn {}
+ counter deny_ipv6_syn {}
+ counter deny_ipv6 {}
+ counter deny_alias_use {}
+ counter deny_alias_map {}
+ counter deny_dns_stub {}
+ counter deny_dns_path {}
+ counter deny_direct {}
+ counter deny_game {}
+ counter deny_mdns {}
+ counter deny_llmnr {}
+ counter deny_lan_steam {}
+ counter deny_broadcast {}
+ counter deny_multicast {}
+ counter deny_lan_udp {}
+ counter deny_lan_tcp {}
+ counter deny_lan_other {}
+ counter deny_web {}
+ counter deny_tcp {}
+ counter deny_udp {}
+ counter deny_route {}
  # NAT remembers a UDP 5-tuple after close. Isolate Steam's redirected
  # DNS from ViaVPN and the upstream resolver when ports are recycled.
  # Assign the same zone to the stub's replies before output conntrack.
@@ -29,12 +55,18 @@ table inet nv_split_@U@ {
    meta mark < 0x4a420004 return
    meta mark > 0x4a420007 return
    meta skuid != @U@ return
-   meta nfproto ipv6 oifname != "lo" counter name refused drop
+   meta nfproto ipv6 oifname != "lo" meta l4proto { tcp,udp } th dport 53 counter name deny_ipv6_dns counter name refused drop
+   ip6 daddr ff02::fb oifname != "lo" udp dport 5353 counter name deny_ipv6_mdns counter name refused drop
+   ip6 daddr ff00::/8 oifname != "lo" udp dport 27036 counter name deny_ipv6_lan_steam counter name refused drop
+   meta nfproto ipv6 oifname "@VPN@" tcp flags & (syn | ack) == syn counter name deny_ipv6_vpn_syn counter name refused drop
+   meta nfproto ipv6 oifname "@VPN@" counter name deny_ipv6_vpn counter name refused drop
+   meta nfproto ipv6 oifname != "lo" tcp flags & (syn | ack) == syn counter name deny_ipv6_syn counter name refused drop
+   meta nfproto ipv6 oifname != "lo" counter name deny_ipv6 counter name refused drop
    meta nfproto ipv6 return
    meta l4proto { tcp,udp } th dport 53 return
    oifname "lo" return
    ip daddr 198.18.96.0/21 meta mark 0x4a420004 tcp dport { 80,443 } meta mark set @M@ counter name download return
-   ip daddr 198.18.96.0/21 counter name refused drop
+   ip daddr 198.18.96.0/21 counter name deny_alias_use counter name refused drop
    meta mark 0x4a420006 meta l4proto tcp meta mark set @M@ counter name direct return
    meta mark 0x4a420006 meta l4proto udp ct original zone 0x4e57 meta mark set @M@ counter name direct return
    meta mark != 0x4a420005 return
@@ -53,7 +85,7 @@ table inet nv_split_@U@ {
    type filter hook output priority -95; policy accept;
    ip daddr != @DNS@ return
    meta skuid @U@ socket mark 0x4a420004 return
-   meta l4proto { tcp,udp } th dport 53 counter name refused drop
+   meta l4proto { tcp,udp } th dport 53 counter name deny_dns_stub counter name refused drop
  }
  chain stub_local {
    type nat hook postrouting priority srcnat - 5; policy accept;
@@ -61,21 +93,34 @@ table inet nv_split_@U@ {
  }
  chain confirm {
    type filter hook output priority -90; policy accept;
-   meta mark @M@ ip daddr 198.18.96.0/21 meta skuid @U@ socket mark 0x4a420004 counter name refused drop
+   meta mark @M@ ip daddr 198.18.96.0/21 meta skuid @U@ socket mark 0x4a420004 counter name deny_alias_map counter name refused drop
    meta mark < 0x4a420004 return
    meta mark > 0x4a420007 return
    meta skuid != @U@ return
    # A partial flush of choose or translate must not turn a mandatory
    # direct flow into a VPN connection or use an unrelated DNS stub.
-   ip daddr 198.18.96.0/21 counter name refused drop
-   meta mark 0x4a420004 ip daddr != @DNS@ meta l4proto { tcp,udp } th dport 53 counter name refused drop
+   ip daddr 198.18.96.0/21 counter name deny_alias_use counter name refused drop
+   meta mark 0x4a420004 ip daddr != @DNS@ meta l4proto { tcp,udp } th dport 53 counter name deny_dns_path counter name refused drop
    oifname "lo" meta mark set 0x4a42f001 return
-   meta nfproto ipv6 counter name refused drop
-   meta mark 0x4a420006 meta l4proto { tcp,udp } th dport != 53 counter name refused drop
-   meta mark 0x4a420005 udp dport 1024-65535 udp dport != { 1900,5353,5355 } ip daddr != @local4 counter name refused drop
+   meta nfproto ipv6 counter name deny_ipv6 counter name refused drop
+   meta mark 0x4a420006 meta l4proto { tcp,udp } th dport != 53 counter name deny_direct counter name refused drop
+   meta mark 0x4a420005 udp dport 1024-65535 udp dport != { 1900,5353,5355 } ip daddr != @local4 counter name deny_game counter name refused drop
    ip daddr 239.255.255.250 udp dport 1900 meta mark 0x4a420004 oifname "@VPN@" counter name ssdp_vpn
    oifname "@VPN@" meta mark set 0x4a42f001 counter name vpn return
-   ip daddr 239.255.255.250 udp dport 1900 meta mark 0x4a420004 counter name ssdp_blocked
-   counter name refused drop
+   ip daddr 239.255.255.250 udp dport 1900 meta mark 0x4a420004 counter name ssdp_blocked counter name refused drop
+   # Already rejected by the VPN egress guard. Split the old final
+   # drop by destination class, retaining an unconditional last drop.
+   ip daddr 224.0.0.251 udp dport 5353 counter name deny_mdns counter name refused drop
+   ip daddr 224.0.0.252 udp dport 5355 counter name deny_llmnr counter name refused drop
+   ip daddr @local4 udp dport 27031-27036 counter name deny_lan_steam counter name refused drop
+   ip daddr 255.255.255.255 counter name deny_broadcast counter name refused drop
+   ip daddr 224.0.0.0/4 counter name deny_multicast counter name refused drop
+   ip daddr @local4 meta l4proto udp counter name deny_lan_udp counter name refused drop
+   ip daddr @local4 meta l4proto tcp counter name deny_lan_tcp counter name refused drop
+   ip daddr @local4 counter name deny_lan_other counter name refused drop
+   tcp dport { 80,443 } counter name deny_web counter name refused drop
+   meta l4proto tcp counter name deny_tcp counter name refused drop
+   meta l4proto udp counter name deny_udp counter name refused drop
+   counter name deny_route counter name refused drop
  }
 }

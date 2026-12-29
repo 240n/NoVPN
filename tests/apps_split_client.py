@@ -213,6 +213,27 @@ def discovery(kind):
             send(wan, target="192.0.2.1", drop=True)
             send(vpn, port=5353)
             send(vpn, target="239.255.255.251")
+        elif kind == "causes":
+            send(wan, target="224.0.0.251", port=5353, drop=True)
+            send(wan, target="224.0.0.252", port=5355, drop=True)
+            send(wan, target="239.255.255.250", port=27036, drop=True)
+        elif kind == "ipv6":
+            import errno
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as dgram:
+                assert dgram.getsockopt(socket.SOL_SOCKET,socket.SO_MARK)==roles["client"]
+                wan_index = socket.if_nametoindex("labWan")
+                for target in [("ff02::fb",5353,0,wan_index),("ff02::1",27036,0,wan_index),
+                               ("2001:db8:40::1",443),("2001:db8:40::1",53)]:
+                    try:
+                        dgram.sendto(bytes(17),target)
+                    except PermissionError:
+                        continue
+                    raise AssertionError(("IPv6 unexpectedly allowed",target))
+            for network in ("40","41"):
+                with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as tcp:
+                    tcp.setblocking(False)
+                    err=tcp.connect_ex((f"2001:db8:{network}::1",443))
+                    assert err in (errno.EINPROGRESS,errno.EPERM,errno.EACCES),err
         elif kind == "size":
             send(wan, size=7, drop=True)
             send(vpn, size=311)

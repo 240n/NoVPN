@@ -91,6 +91,9 @@ esac
                 service("stop","novpn-apps@1000.service","novpn-apps@1000.socket")
                 apps("disarm")
         return
+    if suite == "split-downloads":
+        import apps_downloads
+        return apps_downloads.verify(user, user_command, ip, wait, service, apps, cli)
     if suite == "split-tun":
         import apps_tun
         return apps_tun.verify(user, client, ip, wait, service, apps, game, cli)
@@ -191,7 +194,14 @@ esac
                     return json.loads(user(JOY, "plan"))["protection"]
                 zero = [[0,0],[0,0],[0,0]]
                 assert counts() == display() == zero
+                def details(want):
+                    data = json.loads(user(APP, "--apps", "steam-denials"))
+                    assert data == {"counts":counts(), "reasons":want}, data
+                    panel = json.loads(user(JOY, "plan"))
+                    assert panel["protectionReasons"] == want,panel
+                details({})
                 user(APP, "--apps", "steam-stats", "1001", ok=False)
+                user(APP, "--apps", "steam-denials", "1001", ok=False)
                 client(STEAM,"discovery","cycles")
                 expected = [[18,3528],[24,4704],[0,0]]
                 seen = display()
@@ -211,15 +221,38 @@ esac
                 assert counts() == [[23,4347],*sized[:2]]
                 client(STEAM,"content")
                 assert display() == sized
+                other = {"multicast":[3,588], "udp":[1,196]}
+                details(other)
+                client(STEAM,"discovery","causes")
+                other.update(mdns=[1,196], llmnr=[1,196], lan_steam=[1,196])
+                details(other)
+                assert display() == [*sized[:2],[7,1372]]
+                ip("-6","addr","add","2001:db8:40::2/64","dev","labVpn","nodad")
+                ip("-6","addr","add","2001:db8:41::2/64","dev","labWan","nodad")
+                service("start","novpn-maintain.service")
+                details(other)
+                client(STEAM,"discovery","ipv6")
+                snap = json.loads(user(APP, "--apps", "steam-denials"))["reasons"]
+                for key in ("ipv6_mdns","ipv6_lan_steam","ipv6_dns","ipv6_vpn"):
+                    other[key] = [1,65]
+                for key in ("ipv6_vpn_syn","ipv6_syn"):
+                    assert snap.get(key,[0])[0] == 1 and snap[key][1] >= 60,snap
+                    other[key] = snap[key]
+                details(other)
+                assert display()[2] == [13,sum(v[1] for v in other.values())]
+                print("PASS IPv6 DNS, local, VPN and WAN drops stay distinct after route refresh",flush=True)
+                print("PASS exact drop reasons via authenticated CLI and desktop, unchanged totals",flush=True)
                 service("stop","novpn-network.service")
                 # Drain a pending one-shot requested just before the observer
                 # stopped. Do not repair the table between injection and read.
                 service("start","novpn-maintain.service")
                 nw.nft("delete table inet nv_split_1000\n")
                 user(APP,"--apps","steam-stats",ok=False)
+                user(APP,"--apps","steam-denials",ok=False)
                 assert display() is None
                 apps("restore")
                 assert display() == zero
+                details({})
                 print("PASS counters independent of size, no stale data after table loss and restore",flush=True)
                 print("SPLIT_DISCOVERY",json.dumps([seen,mixed,sized,zero]),flush=True)
                 return

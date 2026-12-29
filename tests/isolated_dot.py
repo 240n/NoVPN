@@ -28,7 +28,8 @@ def prepare(d):
             "-noenc","-x509","-days","2","-keyout","ca.key","-out","ca.pem",
             "-subj","/CN=Local offline NoVPN tests","-addext","basicConstraints=critical,CA:TRUE")
     openssl("x509","-in","ca.pem","-outform","DER","-out","ca.der")
-    for label,host in [("dns","one.one.one.one"),("https","example.com")]:
+    for label,host in [("dns","one.one.one.one"),("https","example.com"),
+                       ("edge","cache1-fra1.steamcontent.com"), ("directory","api.steampowered.com")]:
         openssl("req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
             "-noenc","-keyout",label+".key","-out",label+".csr","-subj","/CN="+host)
         (d/"ext").write_text("subjectAltName=DNS:"+host+"\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n")
@@ -43,9 +44,11 @@ def build_private(d):
     for name in ("Cargo.toml","Cargo.lock"):
         shutil.copyfile(ROOT/"native/diagnose"/name,src/name)
     shutil.copytree(ROOT/"native/diagnose/src",src/"src",dirs_exist_ok=True)
+    (d/"native/split/src").mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(ROOT/"native/split/src/wire.rs",d/"native/split/src/wire.rs")
     (d/"native/src").mkdir(exist_ok=True)
     (d/"native/src/sys").mkdir(exist_ok=True)
-    for n in ("assignments.rs","dns_policy.rs","happ_rules.rs","dns_tunnels.rs","sys/rtnl.rs"):
+    for n in ("assignments.rs","cloudflare.rs","dns_policy.rs","happ_rules.rs","dns_tunnels.rs","sys/rtnl.rs"):
         shutil.copyfile(ROOT/"native/src"/n,d/"native/src"/n)
     p=src/"src/transport.rs"
     s=p.read_text()
@@ -57,6 +60,18 @@ def build_private(d):
     sp.run(["cargo","build","--locked","--release","--offline","-j","3"],cwd=src,check=True,
            env={**os.environ,"CARGO_TARGET_DIR":str(d/"target")})
     print("TEST ONLY",digest(d/"target/release/novpn-diagnose"))
+
+def tls_modules(root):
+    dy=Path(sysconfig.get_path("stdlib"))/"lib-dynload"
+    mods=[p for key in ("_ssl","_socket","_hashlib","_struct","_bisect","_random","_queue","fcntl","_statistics","resource")
+          for p in dy.glob(key+".*.so")]
+    deps=sp.check_output(["ldd",*map(str,mods)],text=True)
+    for f in mods+[Path(k) for k in re.findall(r"(/[^\s]+) \(0x[0-9a-f]+\)",deps)]:
+        assert f.resolve().is_relative_to("/usr/lib") and f.parts[1] in ("usr","lib","lib64"),f
+        dest=root/f.relative_to("/")
+        if not dest.exists():
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(f,dest)
 
 def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False,happ=None):
     kernel=Path("/usr/lib/modules")/platform.release()/"vmlinuz"
@@ -155,16 +170,7 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
             (root/name).chmod(0o600)
         # Python TLS code is only the fake server, on the far side of the
         # virtual cables. It cannot change the client's trust configuration.
-        dy=Path(sysconfig.get_path("stdlib"))/"lib-dynload"
-        mods=[p for key in ("_ssl","_socket","_hashlib","_struct","_bisect","_random","_queue","fcntl","_statistics","resource")
-              for p in dy.glob(key+".*.so")]
-        deps=sp.check_output(["ldd",*map(str,mods)],text=True)
-        for f in mods+[Path(k) for k in re.findall(r"(/[^\s]+) \(0x[0-9a-f]+\)",deps)]:
-            assert f.resolve().is_relative_to("/usr/lib") and f.parts[1] in ("usr","lib","lib64"),f
-            dest=root/f.relative_to("/")
-            if not dest.exists():
-                dest.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copyfile(f,dest)
+        tls_modules(root)
         shutil.copyfile(ROOT/"tests/dot_guest.py",root/"dot_guest.py")
         guest=root/"guest.py"
         text=guest.read_text()

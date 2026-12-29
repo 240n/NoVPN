@@ -7,6 +7,7 @@ pub(crate) use control::{client, managed_steam};
 mod dataplane;
 mod hooks;
 mod linux;
+mod preferred;
 mod proton;
 mod resolver;
 mod runtime;
@@ -386,6 +387,7 @@ pub(crate) fn network(online: bool) -> io::Result<()> {
         if !item.path().join("nv_launch").exists() {
             continue;
         }
+        preferred::prune(uid, online);
         let update = latest.get_or_insert_with(|| {
             if online {
                 if let Ok(live) = live_route() {
@@ -495,7 +497,10 @@ pub fn run(args: &[&str]) -> io::Result<()> {
             split::publish(uid, &dir, &split::stored(uid)?, true).map(|_| ())
         }
         ["resume", _] => arm(uid, &dir, false),
-        ["disarm", _] => detach(&dir),
+        ["disarm", _] => {
+            preferred::clear(uid)?;
+            detach(&dir)
+        }
         ["sample", _, pid] => {
             let pid = id(pid).ok_or_else(invalid)?;
             let info = linux::task(&linux::get(&dir.join("tasks"))?, pid)?;

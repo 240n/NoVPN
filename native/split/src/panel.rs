@@ -208,12 +208,14 @@ pub fn plan(args: &[String]) -> Result<Value> {
     let home = PathBuf::from(var("HOME")?);
     let global = settings()?;
     let active = scoped(uid);
-    let service = automatic::status().map_or("error", automatic::State::name);
-    let protection = if !active && matches!(service, "on" | "degraded" | "dns-down") {
+    let (service, ttl) =
+        automatic::overview().map_or(("error", 0), |(state, ttl)| (state.name(), ttl));
+    let (protection, reasons) = if !active && matches!(service, "on" | "degraded" | "dns-down") {
         automatic::protection()
     } else {
         None
-    };
+    }
+    .unzip();
     let running = steam_running()?;
     let mut recorded = false;
     if active {
@@ -290,10 +292,10 @@ pub fn plan(args: &[String]) -> Result<Value> {
         .unwrap_or_default();
     let (wan, vpn) = links.map_or_else(|_| (String::new(), String::new()), |l| (l.wan, l.vpn));
     Ok(json!({
-        "version":VERSION, "schema":1,"generation":generation,"automatic":service,"wan":wan,"vpn":vpn,"active":active,
+        "version":VERSION, "schema":1,"generation":generation,"automatic":service,"downloadTtl":ttl,"wan":wan,"vpn":vpn,"active":active,
         "recorded":recorded,"running":running,"canTest":allowed,
         "canStart":allowed && !running && steam && !damaged,
-        "message":reason, "games":rows,"protection":protection,
+        "message":reason, "games":rows,"protection":protection, "protectionReasons":reasons,
     }))
 }
 

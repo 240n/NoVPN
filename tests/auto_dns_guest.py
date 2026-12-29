@@ -386,7 +386,10 @@ def faults(h, wait, ctl, pid):
             return False
 
     initial = pid()
-    for single in ("only-first", "only-second"):
+    failures = Path("/run/auto-unavailable")
+    failures.touch()
+    for single in ("only-first", "only-second", "only-first"):
+        before = failures.stat().st_size
         h.set_mode(single)
         retired = Path("/run/closed-" + single)
         for i in range(8):
@@ -395,8 +398,30 @@ def faults(h, wait, ctl, pid):
             assert label in h.seen("lab") and label not in h.seen("auto-vpn")
             assert h.ask(f"vpn-{label}", limit=1) == REMOTE
         assert retired.stat().st_size >= 8 and pid() == initial
+        missed = failures.stat().st_size - before
+        print("AUTO-POOL", single, "queries", 8, "unavailable", missed, flush=True)
+        assert missed <= 1, (single, missed)
+    # After one request has established a working backup, parallel
+    # workers should know to use it too, even with no reusable session.
+    h.set_mode("only-second")
+    assert h.ask("warm.auto.test", target=EXTRA, limit=2) == h.DIRECT
+    before = failures.stat().st_size
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        burst = [pool.submit(h.ask, f"burst-{i}.auto.test", target=EXTRA, limit=2) for i in range(6)]
+        assert all(job.result() == h.DIRECT for job in burst)
+    misses = failures.stat().st_size - before
+    print("AUTO-BURST queries 6 unavailable", misses, flush=True)
+    assert misses == 0, misses
+    before = failures.stat().st_size
+    assert h.ask("absent.auto.test", target=EXTRA, limit=2) == "rcode3"
+    assert failures.stat().st_size == before
+    assert h.seen("lab").count("absent.auto.test")==1
+    assert h.ask("return.auto.test", limit=1) == REMOTE
+    assert "absent.auto.test" not in h.seen("auto-vpn")
+    print("PASS existing negative DNS answer preserved, no extra connection", flush=True)
     assert h.no_plain()["vpn"] == 0
-    print("PASS 16 direct answers after TLS expiry with only one server, both orders, VPN DNS intact", flush=True)
+    print("PASS 24 direct answers after TLS expiry with only one server, recovery in both directions, VPN DNS intact", flush=True)
     h.set_mode("drop-lab")
     isolated_failure()
     h.set_mode("ok")

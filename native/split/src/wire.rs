@@ -1,8 +1,21 @@
 //! Shared wire format of the two DNS backends. Only exact, verified
 //! download names are eligible. No TLS data or process arguments are read.
 use std::net::Ipv4Addr;
+
+/// The manual checker and its bounded ranking record use identical limits.
+pub const CHECK_NAMES: usize = 4;
+pub const CHECK_ADDRESSES: usize = 3;
+
 fn number(s: &str, n: usize) -> bool {
     !s.is_empty() && s.len() <= n && s.bytes().all(|c| c.is_ascii_digit())
+}
+/// Short-lived ranking key only. This never grants access or encodes a
+/// destination. The actual address must still come from *this* DNS answer.
+pub fn edge_key(owner: &str, ip: Ipv4Addr) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (owner, ip).hash(&mut h);
+    h.finish().max(1)
 }
 pub fn cache_host(name: &str) -> bool {
     let Some(c) = name
@@ -98,7 +111,7 @@ pub fn public(a: Ipv4Addr) -> bool {
         || a.is_documentation()
         || (x == 100 && (64..128).contains(&y))
         || (x == 198 && (18..=19).contains(&y))
-        || (x == 192 && y == 0 && z == 0))
+        || (x == 192 && ((y == 0 && z == 0) || (y == 88 && z == 99))))
 }
 /// Decode bounded DNS names. Pointers must refer to an earlier label.
 /// Never recurse, follow an attacker-controlled cycle or skip a truncated RR.
@@ -156,7 +169,10 @@ pub fn matches_query(q: &[u8], a: &[u8], end: usize) -> bool {
         && a[12..end].eq_ignore_ascii_case(&q[12..end])
 }
 
-pub fn content_address(q: &[u8], a: &[u8]) -> Option<(Ipv4Addr, u32)> {
+/// Validate the entire answer before using any address. Only the terminal
+/// owner of this question's unique CNAME chain contributes candidates. DNS
+/// record order matters within the A set, never between the chain's hops.
+pub fn content_addresses(q: &[u8], a: &[u8]) -> Option<(Vec<Ipv4Addr>, u32)> {
     let (mut owner, kind, mut pos) = question(q)?;
     if kind != 1 || !content(&owner) || !matches_query(q, a, pos) || a[2] & 2 != 0 || a[3] & 15 != 0
     {
@@ -166,41 +182,113 @@ pub fn content_address(q: &[u8], a: &[u8]) -> Option<(Ipv4Addr, u32)> {
     if count > 96 {
         return None;
     }
-    let mut ttl = 45;
-    let mut hops = 0;
+    enum Record {
+        Address(Ipv4Addr),
+        Canonical(String),
+    }
+    let mut records = Vec::new();
     for _ in 0..count {
         let label = name(a, &mut pos)?;
         let head = a.get(pos..pos + 10)?;
         pos += 10;
         let size = u16::from_be_bytes([head[8], head[9]]) as usize;
         let value = a.get(pos..pos + size)?;
-        if label == owner && head[2..4] == [0, 1] {
-            ttl = ttl.min(u32::from_be_bytes(head[4..8].try_into().ok()?));
-            match &head[..2] {
-                [0, 1] if size == 4 => {
-                    let ip = Ipv4Addr::from(<[u8; 4]>::try_from(value).ok()?);
-                    if public(ip) {
-                        return Some((ip, ttl));
+        let ttl = u32::from_be_bytes(head[4..8].try_into().ok()?);
+        match &head[..4] {
+            [0, 1, 0, 1] => {
+                let ip = Ipv4Addr::from(<[u8; 4]>::try_from(value).ok()?);
+                records.push((label, Record::Address(ip), ttl));
+            }
+            [0, 5, 0, 1] => {
+                let mut end = pos;
+                let next = name(a, &mut end)?;
+                if next.is_empty() || end != pos + size {
+                    return None;
+                }
+                records.push((label, Record::Canonical(next), ttl));
+            }
+            _ => {}
+        }
+        pos += size;
+    }
+    // Authority and additional sections may contain other addresses
+    // (e.g. glue, or an OPT record). Check their framing, never use them
+    // as candidates. Do not rank even a good prefix of a broken response.
+    let authority = u16::from_be_bytes([a[8], a[9]]) as usize;
+    let more = u16::from_be_bytes([a[10], a[11]]) as usize;
+    if authority + more > 128 {
+        return None;
+    }
+    let mut opt = false;
+    for index in 0..authority + more {
+        let owner = name(a, &mut pos)?;
+        let head = a.get(pos..pos + 10)?;
+        let size = u16::from_be_bytes([head[8], head[9]]) as usize;
+        if head[..2] == [0, 41] {
+            // At most one root-owned OPT, EDNS version zero and no
+            // extended RCODE. A valid terminal A is still mandatory.
+            if index < authority || opt || !owner.is_empty() || head[4..6] != [0, 0] {
+                return None;
+            }
+            opt = true;
+        }
+        pos += 10 + size;
+        if pos > a.len() {
+            return None;
+        }
+    }
+    if pos != a.len() {
+        return None;
+    }
+    let mut ttl = 45;
+    let mut seen = Vec::new();
+    for _ in 0..=8 {
+        if seen.contains(&owner) {
+            return None;
+        }
+        let mut next = None;
+        let mut ips = Vec::new();
+        let mut has_address = false;
+        for (label, record, lifetime) in &records {
+            if *label != owner {
+                continue;
+            }
+            ttl = ttl.min(*lifetime);
+            match record {
+                Record::Address(ip) => {
+                    has_address = true;
+                    if public(*ip) && !ips.contains(ip) {
+                        ips.push(*ip);
                     }
                 }
-                [0, 5] if hops < 8 => {
-                    let mut end = pos;
-                    owner = name(a, &mut end)?;
-                    if owner.is_empty() || end != pos + size {
+                Record::Canonical(cname) => {
+                    if next.is_some_and(|previous| previous != cname) {
                         return None;
                     }
-                    hops += 1;
+                    next = Some(cname);
                 }
-                _ => {}
             }
         }
-        pos += size
+        match next {
+            None => return (!ips.is_empty()).then_some((ips, ttl)),
+            Some(_) if has_address => return None,
+            Some(next) => {
+                seen.push(owner);
+                owner = next.clone();
+            }
+        }
     }
     None
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn content_address(q: &[u8], a: &[u8]) -> Option<(Ipv4Addr, u32)> {
+        let (ips, ttl) = content_addresses(q, a)?;
+        Some((ips[0], ttl))
+    }
+
     fn query() -> Vec<u8> {
         let mut q = vec![42, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         q.extend_from_slice(b"\x0bcache1-fra1\x0csteamcontent\x03com\x00\x00\x01\x00\x01");
@@ -231,6 +319,65 @@ mod tests {
             bad[index] ^= 0xff;
             assert!(content_address(&q, &bad).is_none());
         }
+    }
+    fn add(a: &mut Vec<u8>, owner: &[u8], kind: u8, ttl: u8, data: &[u8]) {
+        a[7] += 1;
+        a.extend_from_slice(owner);
+        a.extend([0, kind, 0, 1, 0, 0, 0, ttl, 0, data.len() as u8]);
+        a.extend_from_slice(data);
+    }
+    #[test]
+    fn only_deduplicated_public_addresses_of_the_terminal_owner() {
+        let q = query();
+        let mut a = answer(&q, q.len(), None, false);
+        let target = b"\x01x\x03org\x00";
+        add(&mut a, b"\x01y\x03org\x00", 1, 0, &[9, 1, 1, 5]);
+        add(&mut a, target, 1, 8, &[10, 0, 0, 1]);
+        add(&mut a, target, 1, 20, &[11, 0, 0, 2]);
+        add(&mut a, b"\xc0\x0c", 5, 6, target);
+        add(&mut a, target, 1, 12, &[11, 0, 0, 2]);
+        add(&mut a, target, 1, 32, &[11, 0, 0, 1]);
+        let ips = vec![Ipv4Addr::new(11, 0, 0, 2), Ipv4Addr::new(11, 0, 0, 1)];
+        assert_eq!(content_addresses(&q, &a), Some((ips.clone(), 6)));
+        for i in 0..a.len() {
+            assert!(content_addresses(&q, &a[..i]).is_none());
+        }
+        add(&mut a, target, 1, 0, &[11, 0, 0, 1]);
+        assert_eq!(content_addresses(&q, &a), Some((ips, 0)));
+        add(&mut a, b"\xc0\x0c", 1, 1, &[11, 0, 0, 4]);
+        assert!(content_addresses(&q, &a).is_none());
+    }
+    #[test]
+    fn ignore_other_sections_but_reject_partial_or_invalid_messages() {
+        let q = query();
+        let ip = Ipv4Addr::new(84, 4, 4, 4);
+        let mut a = answer(&q, q.len(), Some(ip), false);
+        a[11] = 2;
+        a.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x02\x00\x04\x09\x09\x09\x09");
+        a.extend_from_slice(b"\0\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00");
+        assert_eq!(content_addresses(&q, &a), Some((vec![ip], 45)));
+        for i in q.len()..a.len() {
+            assert!(content_addresses(&q, &a[..i]).is_none());
+        }
+        let mut bad = a.clone();
+        bad.push(0);
+        assert!(content_addresses(&q, &bad).is_none());
+        let err = a.len() - 6;
+        a[err] = 1;
+        assert!(content_addresses(&q, &a).is_none());
+    }
+    #[test]
+    fn reject_ambiguous_chains_and_cycles() {
+        let q = query();
+        let mut a = answer(&q, q.len(), None, false);
+        let x = b"\x01x\x03org\x00";
+        add(&mut a, b"\xc0\x0c", 5, 6, x);
+        let mut cycle = a.clone();
+        add(&mut cycle, x, 5, 4, b"\xc0\x0c");
+        assert!(content_addresses(&q, &cycle).is_none());
+        add(&mut a, x, 1, 9, &[11, 2, 3, 4]);
+        add(&mut a, b"\xc0\x0c", 5, 7, b"\x01y\x03org\x00");
+        assert!(content_addresses(&q, &a).is_none());
     }
     #[test]
     fn cname_chain() {

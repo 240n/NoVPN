@@ -2,7 +2,9 @@
 //! parses wire data. Its child drops uid, gid and supplementary groups before
 //! exec, and may only request a bounded, typed public IPv4 mapping. DNS
 //! upstream sockets are bound to the tunnel before sending any bytes.
-use super::dataplane;
+use super::{dataplane, preferred};
+#[path = "../cloudflare.rs"]
+mod cloudflare;
 use crate::{invalid, nft::Client, read, support};
 use std::{
     collections::BTreeMap,
@@ -21,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path = "../../split/src/wire.rs"]
-mod wire;
+pub(super) mod wire;
 
 const SERVICE: u32 = 65534;
 const TIMEOUT: Duration = Duration::from_millis(850);
@@ -167,6 +169,7 @@ pub(super) fn run(uid: u32) -> io::Result<()> {
             return Err(invalid());
         }
         channel.set_read_timeout(None)?;
+        let mut priority = preferred::Snapshot::default();
         // Held exclusively after the unprivileged child confirms its
         // tunnel socket. The kernel releases this even after SIGKILL.
         let _ready = support::lock(&readiness(uid), true)?;
@@ -176,6 +179,12 @@ pub(super) fn run(uid: u32) -> io::Result<()> {
         }
         loop {
             channel.read_exact(&mut buf)?;
+            // The all-zero sentinel cannot name a public address. Only
+            // opaque rankings cross back into the unprivileged resolver.
+            if buf == [0; 4] {
+                channel.write_all(&priority.bytes(uid))?;
+                continue;
+            }
             let alias = publisher
                 .publish(buf.into())
                 .unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -217,64 +226,165 @@ fn query_udp(vpn: &str, server: Ipv4Addr, q: &[u8], end: usize) -> io::Result<Ve
     }
     Ok(buf[..n].to_vec())
 }
-fn upstream(vpn: &str, q: &[u8], end: usize, tcp: bool) -> io::Result<Vec<u8>> {
-    for server in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)] {
+// A VPN can recreate a tunnel under an identical name while the old
+// resolver service and its alias journal remain alive. Keep the immutable
+// aliases; never carry a DNS answer or upstream preference across that cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Link(u32, u64);
+fn link(vpn: &str) -> Option<Link> {
+    let dir = std::path::Path::new("/sys/class/net").join(vpn);
+    Some(Link(
+        read(dir.join("ifindex")).ok()?.parse().ok()?,
+        read(dir.join("carrier_changes")).ok()?.parse().ok()?,
+    ))
+}
+fn upstream(vpn: &str, epoch: Link, q: &[u8], end: usize, tcp: bool) -> io::Result<Vec<u8>> {
+    // This worker belongs to one fixed VPN. Never share results with
+    // either TLS route or move a Steam lookup to a physical interface.
+    static POOL: cloudflare::Pool<Link> = cloudflare::Pool::new();
+    let first = POOL.first(epoch, Instant::now());
+    for offset in 0..cloudflare::SERVERS.len() {
+        if offset > 0 && link(vpn) != Some(epoch) {
+            return Err(invalid());
+        }
+        let slot = (first + offset) % cloudflare::SERVERS.len();
+        let server = cloudflare::SERVERS[slot];
+        let began = Instant::now();
         let reply = if tcp {
             query_tcp(vpn, server, q)
         } else {
             query_udp(vpn, server, q, end)
         };
-        let Ok(buf) = reply else { continue };
-        if wire::matches_query(q, &buf, end) && buf[2] & 2 == 0 && buf[3] & 15 != 2 {
-            return Ok(buf);
+        if let Ok(buf) = reply {
+            if wire::matches_query(q, &buf, end) && buf[2] & 2 == 0 {
+                // A domain-specific SERVFAIL may be retried, but is not
+                // evidence of a broken transport. Preserve other RCODEs.
+                if buf[3] & 15 != 2 {
+                    if link(vpn) != Some(epoch) {
+                        return Err(invalid());
+                    }
+                    POOL.observe(epoch, slot, began, true);
+                    return Ok(buf);
+                }
+                continue;
+            }
         }
+        POOL.observe(epoch, slot, began, false);
     }
     Err(io::ErrorKind::TimedOut.into())
 }
+#[derive(Clone)]
+struct Answers {
+    link: Link,
+    ips: Arc<[Ipv4Addr]>,
+    expires: Instant,
+}
 struct Cache {
     control: UnixStream,
-    saved: BTreeMap<String, (Ipv4Addr, Instant)>,
+    saved: BTreeMap<String, Answers>,
+    aliases: BTreeMap<Ipv4Addr, Ipv4Addr>,
+}
+
+fn choose(name: &str, ips: &[Ipv4Addr], keys: &[u8; preferred::COUNT * 8]) -> Option<Ipv4Addr> {
+    // A check can affect ordering, never membership. No hint may introduce
+    // an address absent from the current, validated response for this name.
+    let mut best = *ips.first()?;
+    let ranks = keys.as_chunks::<8>().0;
+    if ips.len() == 1 || ranks[0] == [0; 8] {
+        return Some(best);
+    }
+    // Preserve the checked order even if the resolver rotates its answer.
+    // Once the first address disappears, use the next checked address for
+    // this owner. An unverified IP is never preferred over a verified one.
+    let mut limit = ranks
+        .iter()
+        .position(|k| *k == [0; 8])
+        .unwrap_or(ranks.len());
+    for &ip in ips {
+        let key = wire::edge_key(name, ip).to_le_bytes();
+        if let Some(position) = ranks[..limit].iter().position(|k| *k == key) {
+            best = ip;
+            if position == 0 {
+                break;
+            }
+            limit = position;
+        }
+    }
+    Some(best)
+}
+impl Cache {
+    fn alias(&mut self, name: &str, ips: &[Ipv4Addr]) -> io::Result<Ipv4Addr> {
+        let mut keys = [0; preferred::COUNT * 8];
+        if ips.len() > 1 {
+            self.control.write_all(&[0; 4])?;
+            self.control.read_exact(&mut keys)?;
+        }
+        let ip = choose(name, ips, &keys).ok_or_else(invalid)?;
+        if let Some(alias) = self.aliases.get(&ip) {
+            return Ok(*alias);
+        }
+        self.control.write_all(&ip.octets())?;
+        let mut response = [0; 4];
+        self.control.read_exact(&mut response)?;
+        let alias = Ipv4Addr::from(response);
+        if alias.is_unspecified() {
+            return Err(invalid());
+        }
+        self.aliases.insert(ip, alias);
+        Ok(alias)
+    }
 }
 fn respond(vpn: &str, shared: &Mutex<Cache>, q: &[u8], tcp: bool) -> Option<Vec<u8>> {
     let (name, kind, end) = wire::question(q)?;
     let fail = || wire::answer(q, end, None, true);
+    let Some(epoch) = link(vpn) else {
+        return Some(fail());
+    };
     if !wire::content(&name) {
-        return Some(upstream(vpn, q, end, tcp).unwrap_or_else(|_| fail()));
+        return Some(upstream(vpn, epoch, q, end, tcp).unwrap_or_else(|_| fail()));
     }
     if kind != 1 {
         return Some(wire::answer(q, end, None, false));
     }
-    let cached = shared.lock().ok()?.saved.get(&name).copied();
-    let mut found = cached.filter(|(_, t)| *t > Instant::now());
-    if found.is_none() {
-        let real = upstream(vpn, q, end, tcp)
-            .ok()
-            .and_then(|a| wire::content_address(q, &a));
-        let Some((ip, ttl)) = real else {
-            return Some(fail());
-        };
-        let mut cache = shared.lock().ok()?;
-        cache.control.write_all(&ip.octets()).ok()?;
-        let mut response = [0; 4];
-        cache.control.read_exact(&mut response).ok()?;
-        let alias = Ipv4Addr::from(response);
-        if alias.is_unspecified() {
-            return Some(fail());
+    let cached = shared.lock().ok()?.saved.get(&name).cloned();
+    let answer = match cached.filter(|rr| rr.link == epoch && rr.expires > Instant::now()) {
+        Some(rr) => rr,
+        None => {
+            let Some((ips, ttl)) = upstream(vpn, epoch, q, end, tcp)
+                .ok()
+                .and_then(|a| wire::content_addresses(q, &a))
+            else {
+                return Some(fail());
+            };
+            let now = Instant::now();
+            let rr = Answers {
+                link: epoch,
+                ips: ips.into(),
+                expires: now + Duration::from_secs(ttl.into()),
+            };
+            let mut cache = shared.lock().ok()?;
+            if cache.saved.len() >= MAX {
+                cache.saved.retain(|_, entry| entry.expires > now);
+            }
+            if ttl > 0 && cache.saved.len() < MAX {
+                cache.saved.insert(name.clone(), rr.clone());
+            }
+            rr
         }
-        let t = Instant::now() + Duration::from_secs(ttl.into());
-        if cache.saved.len() >= MAX {
-            cache
-                .saved
-                .retain(|_, (_, expiry)| *expiry > Instant::now())
-        }
-        if ttl > 0 && cache.saved.len() < MAX {
-            cache.saved.insert(name, (alias, t));
-        }
-        found = Some((alias, t));
+    };
+    // A manual check can therefore select another alias on the very next
+    // lookup. Existing alias mappings and open download sockets never change.
+    let Ok(alias) = shared.lock().ok()?.alias(&name, &answer.ips) else {
+        return Some(fail());
+    };
+    if link(vpn) != Some(epoch) {
+        return Some(fail());
     }
-    let (alias, t) = found?;
     let mut out = wire::answer(q, end, Some(alias), false);
-    let remain = t.saturating_duration_since(Instant::now()).as_secs() as u32;
+    let remain = answer
+        .expires
+        .saturating_duration_since(Instant::now())
+        .as_secs() as u32;
     out[end + 6..end + 10].copy_from_slice(&remain.to_be_bytes());
     Some(out)
 }
@@ -338,6 +448,7 @@ pub(super) fn child(vpn: &str) -> io::Result<()> {
     let shared = Arc::new(Mutex::new(Cache {
         control,
         saved: BTreeMap::new(),
+        aliases: BTreeMap::new(),
     }));
     let tcp_cache = shared.clone();
     let name = vpn.to_owned();
@@ -381,6 +492,42 @@ pub(super) fn child(vpn: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_owner_only_and_only_while_present() {
+        let first = Ipv4Addr::new(12, 3, 5, 6);
+        let other = Ipv4Addr::new(12, 3, 7, 8);
+        let name = "cache1-fra1.steamcontent.com";
+        let ips = [first, other];
+        let mut keys = [0; preferred::COUNT * 8];
+        assert_eq!(choose(name, &ips, &keys), Some(first));
+        keys[..8].copy_from_slice(&wire::edge_key(name, other).to_le_bytes());
+        assert_eq!(choose(name, &ips, &keys), Some(other));
+        assert_eq!(choose(name, &ips[..1], &keys), Some(first));
+        assert_eq!(
+            choose("cache2-fra1.steamcontent.com", &ips, &keys),
+            Some(first)
+        );
+        assert_eq!(choose(name, &[], &keys), None);
+    }
+    #[test]
+    fn retain_verified_alternative_across_dns_rotation() {
+        let name = "cache1-fra1.steamcontent.com";
+        let [failed, best, next, new] = [7, 8, 9, 10].map(|n| Ipv4Addr::new(151, 8, 8, n));
+        let mut keys = [0; preferred::COUNT * 8];
+        for (slot, (host, ip)) in keys.as_chunks_mut::<8>().0.iter_mut().zip([
+            ("cache2-fra1.steamcontent.com", failed),
+            (name, best),
+            ("cache3-fra1.steamcontent.com", new),
+            (name, next),
+        ]) {
+            *slot = wire::edge_key(host, ip).to_le_bytes();
+        }
+        assert_eq!(choose(name, &[failed, next, best], &keys), Some(best));
+        assert_eq!(choose(name, &[new, failed, next], &keys), Some(next));
+        assert_eq!(choose(name, &[new, failed], &keys), Some(new));
+        assert_eq!(choose(name, &[failed], &keys), Some(failed));
+        assert_eq!(choose(name, &[], &keys), None);
+    }
     #[test]
     fn tcp_frame_has_exact_size_and_prompt_eof() {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

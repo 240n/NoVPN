@@ -65,6 +65,7 @@ def server(ns):
                     return
                 if CASE=="auto" and ns=="lab" and mode in ("only-first","only-second"):
                     if ip!=(H1 if mode=="only-first" else H2):
+                        with open("/run/auto-unavailable","ab") as f:f.write(b"x")
                         return
                 wrong=mode=="wrong-"+ns
                 s.settimeout(90)
@@ -118,6 +119,13 @@ def server(ns):
                             gate=Path("/run/hold-"+ns)
                             end=time.monotonic()+6
                             while gate.exists() and time.monotonic()<end:time.sleep(.01)
+                        if CASE=="auto" and ns=="lab" and mode=="only-second":
+                            if name.startswith(b"burst-"):
+                                # Hold each TLS channel long enough to make
+                                # different workers open their own connection.
+                                time.sleep(.15)
+                            if name==b"absent.auto.test":
+                                a=q[:2]+bytes.fromhex("81830001000000000000")+question
                         if name==b"bad-answer.example": a=bytes([a[0]^0xff])+a[1:]
                         if mode=="failover" and ns=="vpn" and ip==H1 and answered:
                             Path("/run/lost-first").touch()
@@ -600,6 +608,14 @@ def faults(user,ip,ctl,wait,spawn,up,t,restart):
     assert "vk.ru" in stats["adapterHint"] and "example.com" in stats["adapterHint"]
     assert "9.9.9.9" not in repr(stats) and "8.8.8.8" not in repr(stats)
     print("PASS integrated comparison, real scope metadata and no exit IP in output",flush=True)
+    set_mode("primary")
+    stats=json.loads(cmd(*user(N,"--diagnose","auto","dns-split")))
+    assert stats.get("comparison")=="different" and len(stats["rows"])==2,stats
+    assert all("резерв" in row["result"] for row in stats["rows"]),stats
+    assert "9.9.9.9" not in repr(stats) and "8.8.8.8" not in repr(stats)
+    no_plain()
+    print("PASS diagnostic on backup only, same exits protected, no plaintext",flush=True)
+    set_mode("ok")
     assert "vk.ru" not in seen("vpn")
     remove_tunnel(t,wait)
     assert ask("last.example")==DIRECT

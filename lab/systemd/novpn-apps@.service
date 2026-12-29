@@ -1,5 +1,9 @@
 [Unit]
 Description=NoVPN session application rules for test UID %i
+# Same on-demand activation window as the shipped service. A manual check
+# can outlive the 450 ms idle timeout several times across UI launches.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
 Requires=novpn-apps@%i.socket
 BindsTo=user@%i.service
 ConditionKernelCommandLine=novpn.lab=1

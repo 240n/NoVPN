@@ -19,7 +19,7 @@ INSTALLED = PACKED and Path(sys.argv[0]).resolve() == Path("/usr/local/bin/novpn
 ROOT = Path("/usr/local/lib/novpn") if INSTALLED else (
     Path(sys.argv[0]).resolve().parent if PACKED else Path(__file__).resolve().parents[1] / "native/split")
 BINARIES = ("joy-boy", "joy-shell", "joy-dns")
-JOBS = ("joyPlan", "joyCheck", "joyStart", "joySet")
+JOBS = ("joyPlan", "joyCheck", "joyStart", "joySet", "joyDownloads", "joyForget")
 MODES = ("auto", "direct", "vpn")
 SOURCES = ("novpn", "novpn-vpn", "default", "session", "invalid")
 REASONS = (*SOURCES, "Blizzard/Overwatch", "Rockstar", "EA", "Battle.net", "Ubisoft",
@@ -126,7 +126,36 @@ def call(action, args=()):
     return data
 
 
-def protection(rows):
+DENIAL_LABELS = {
+    "ipv6_dns": "Внешний DNS по IPv6",
+    "ipv6_mdns": "Поиск устройств по mDNS через IPv6",
+    "ipv6_lan_steam": "Локальный поиск Steam по IPv6, UDP 27036",
+    "ipv6_vpn_syn": "Попытки TCP по IPv6 через VPN",
+    "ipv6_vpn": "Другие пакеты IPv6 по маршруту VPN",
+    "ipv6_syn": "Попытки TCP по IPv6 вне VPN",
+    "ipv6": "Другой трафик IPv6 вне локального узла",
+    "alias_use": "Адрес загрузки запрошен не по правилам Steam",
+    "alias_map": "Прямой адрес загрузки не подтверждён",
+    "dns_stub": "Обращение к DNS Steam без метки клиента",
+    "dns_path": "DNS Steam не попал в его обработчик",
+    "direct": "Прямой маршрут приложения не подтверждён",
+    "game": "Прямой маршрут игры не подтверждён",
+    "mdns": "Локальный поиск mDNS вне VPN",
+    "llmnr": "Локальный поиск LLMNR вне VPN",
+    "lan_steam": "Локальный UDP на порты 27031–27036 вне VPN",
+    "broadcast": "Широковещательные пакеты вне VPN",
+    "multicast": "Многоадресные пакеты вне VPN",
+    "lan_udp": "UDP на локальные адреса вне VPN",
+    "lan_tcp": "TCP на локальные адреса вне VPN",
+    "lan_other": "Другой локальный трафик вне VPN",
+    "web": "TCP на порт 80 или 443 вне VPN",
+    "tcp": "Другие подключения TCP вне VPN",
+    "udp": "Другие пакеты UDP вне VPN",
+    "route": "Другой выход вне VPN",
+}
+
+
+def protection(rows, reasons=None):
     """SSDP drops, SSDP via VPN, other drops. Keep exact u64s out of Qt's JS numbers."""
     if not isinstance(rows, list) or len(rows) != 3:
         return None
@@ -150,7 +179,25 @@ def protection(rows):
                 word = "пакета"
         return f"{number(n)} {word}  ·  {number(size)} Б"
 
-    return {key: label(*pair) for key, pair in zip(("blocked", "vpn", "other"), rows)}
+    summary = {key: label(*pair) for key, pair in zip(("blocked", "vpn", "other"), rows)}
+    if rows[2][0]:
+        summary["hasOther"] = True
+    # Older services only return totals. Never display arbitrary external
+    # strings, partial breakdowns or a second count of the same packets.
+    if not isinstance(reasons, dict) or not reasons or not reasons.keys() <= DENIAL_LABELS.keys():
+        return summary
+    for pair in reasons.values():
+        if (not isinstance(pair, list) or len(pair) != 2 or
+                any(type(x) is not int for x in pair) or not 0 < pair[0] <= pair[1] < 2**64):
+            return summary
+    if [sum(column) for column in zip(*reasons.values())] == rows[2]:
+        if any(key == "ipv6" or key.startswith("ipv6_") for key in reasons):
+            summary["hasIpv6"] = True
+        summary["reasons"] = [
+            {"text": name, "value": label(*reasons[key])}
+            for key, name in DENIAL_LABELS.items() if key in reasons
+        ]
+    return summary
 
 
 def plan(ids, choices):
@@ -181,10 +228,14 @@ def plan(ids, choices):
             need(row["requested"] == choices.get(key, ""))
     data["unit"] = UNIT + ".service"
     # Packet counts are transient. Only routing and user choices bind consent.
+    ttl = data.pop("downloadTtl", 0)
+    need(type(ttl) is int and 0 <= ttl <= 600)
     counts = data.pop("protection", None)
+    reasons = data.pop("protectionReasons", None)
     data["stamp"] = hashlib.sha256(json.dumps([data, choices], sort_keys=True).encode()).hexdigest()
+    data["downloadTtl"] = ttl
     if not data["active"] and data.get("automatic") in ("on", "degraded", "dns-down"):
-        data["protection"] = protection(counts)
+        data["protection"] = protection(counts, reasons)
     return data
 
 
@@ -224,6 +275,18 @@ def preference(args=()):
     need(isinstance(info["games"], dict) and len(info["games"]) <= 2048)
     need(all(valid_id(k) and v in MODES for k, v in info["games"].items()))
     return info
+
+
+def forget_downloads():
+    """Only retire the current user's hint. Existing aliases are immutable."""
+    need(INSTALLED, "Откройте установленный менеджер NoVPN.")
+    try:
+        run = sp.run(["/usr/local/bin/novpn", "--apps", "steam-forget"],
+                     stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=5)
+        need(run.returncode == 0 and run.stdout == b"cleared\n", "Не удалось сбросить выбор адресов.")
+    except (OSError, sp.TimeoutExpired) as exc:
+        raise ValueError("Нет ответа службы разделения Steam.") from exc
+    return {"cleared": True}
 
 
 def change(ids, request):

@@ -54,7 +54,7 @@ def command(action, args=()):
                     "Откройте меню Steam и выберите «Выход». Затем обновите состояние." if state["running"] else "")
         if state.get("automatic"):
             data.update(automatic=state["automatic"],canStart=False,canTest=False,
-                        protection=state.get("protection"),
+                        protection=state.get("protection"),protectionReasons=state.get("protectionReasons"),
                         message="Готово. Откройте Steam из меню, автозапуска, терминала или по ссылке steam://." if state["automatic"]=="on" else
                         "DNS Steam недоступен. Запросы не перенаправляются другому серверу." if state["automatic"]=="dns-down" else
                         "Ждём сеть. До подтверждения VPN и прямого адаптера новые сетевые подключения Steam заблокированы.")
@@ -187,9 +187,41 @@ def exercise(w):
     refresh()
     assert "0 пакетов" in control("joyDiscoveryBlocked").property("text")
     assert "4 пакета" in control("joyOtherBlocked").property("text")
+    assert not get("joyDropReason-0") and get("joyReasonsMissing")
+    state["protectionReasons"] = {"mdns":[1,196],"lan_steam":[3,588]}
+    refresh()
+    assert "mDNS" in control("joyDropReason-0").property("text")
+    assert "3 пакета" in control("joyDropCount-1").property("text")
+    assert "27036" in control("joyDropReason-1").property("text")
+    w.resize(930,640)
+    ui.QTest.qWait(120)
+    def right_edge(key):
+        item=control(key)
+        return item.mapToScene(ui.QPointF(item.width(),0)).x()
+    for k in ("joyDropReason-0","joyDropReason-1","joyDropCount-0","joyDropCount-1"):
+        assert not control(k).property("truncated"), k
+    assert abs(right_edge("joyDropCount-0")-right_edge("joyOtherBlocked"))<2
+    assert not get("joyIpv6Note") and not get("joyReasonsMissing")
+    w.resize(1120,900)
+    state["protection"] = [[3,588],[4,784],[36,2136]]
+    state["protectionReasons"] = {"ipv6_vpn_syn":[6,480],"ipv6_vpn":[24,1248],"mdns":[6,408]}
+    refresh()
+    assert "IPv4" in control("joyIpv6Note").property("text")
+    assert "VPN" in control("joyDropReason-0").property("text")
+    assert "mDNS" in control("joyDropReason-2").property("text")
+    assert "36 пакетов" in control("joyOtherBlocked").property("text")
+    assert not get("joyReasonsMissing")
+    ui.QTest.qWait(120)
+    assert abs(right_edge("joyDropCount-2")-right_edge("joyOtherBlocked"))<2
+    shoot("denials")
+    state["protectionReasons"]["mdns"] = [6,407]
+    refresh()
+    assert not get("joyIpv6Note") and not get("joyDropReason-0") and get("joyReasonsMissing")
+    w.resize(1120,768)
+    state.pop("protectionReasons")
     state.pop("protection")
     refresh()
-    assert get("joyNoStats") and not get("joyOtherBlocked")
+    assert get("joyNoStats") and not get("joyOtherBlocked") and not get("joyDropReason-0")
     print("PASS SSDP and other drops separated, no polling, stale counters cleared",flush=True)
     state["automatic"]="waiting"
     refresh()

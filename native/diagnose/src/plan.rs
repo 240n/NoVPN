@@ -183,6 +183,44 @@ fn node(line: &str, cm: bool) -> Option<(&str, u16, &str)> {
     }
     Some((host, port, region))
 }
+// Use the same exact host policy as the splitter. Only entries from
+// Steam's transfer counters are eligible; a URL or a connection attempt
+// elsewhere in the log must never turn into a request.
+fn transferred(line: &str) -> Option<&str> {
+    let (meta, data) = line.split_once("stats: (")?.1.split_once(") ")?;
+    let (kind, id) = meta.split_once(", ")?;
+    if !matches!(kind, "SteamCache" | "CDN")
+        || id.is_empty()
+        || id.len() > 10
+        || !id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (host, rest) = data.split_once(": ")?;
+    let bytes = rest.split_once(" Bytes")?.0.parse::<u64>().ok()?;
+    (bytes > 0 && crate::downloads::wire::content(host)).then_some(host)
+}
+fn download_candidates(log: &str) -> (bool, Vec<String>) {
+    let mut names = Vec::new();
+    for host in log.lines().rev().filter_map(transferred) {
+        if !names.iter().any(|name| name == host) {
+            names.push(host.to_owned());
+            if names.len() == crate::downloads::wire::CHECK_NAMES {
+                break;
+            }
+        }
+    }
+    if names.is_empty() {
+        // With no transfer history, use the same fixed SteamCache examples
+        // as standard diagnostics. Never generate names or scan an IP range.
+        return (true, points("", false).into_iter().map(|p| p.0).collect());
+    }
+    (false, names)
+}
+pub(crate) fn download_names() -> (bool, Vec<String>) {
+    download_candidates(&recent("content_log.txt"))
+}
+
 fn points(log: &str, cm: bool) -> Vec<(String, u16)> {
     let fallback = if cm {
         [
@@ -275,8 +313,37 @@ mod tests {
         }
     }
     #[test]
+    fn only_actual_downloads_or_fallback_examples() {
+        let line = |name: &str| format!("stats: (CDN, 12) {name}: 2 Bytes\n");
+        let a = "cache1-fra1.steamcontent.com";
+        let b = "steampipe.akamaized.net";
+        let c = "google2.cdn.steampipe.steamcontent.com";
+        let d = "fastly.cdn.steampipe.steamcontent.com";
+        let e = "cache8-fra1.steamcontent.com";
+        let noise = [
+            line("store.steampowered.com"),
+            line("x.y.cdn.steampipe.steamcontent.com"),
+            line("-x.cdn.steampipe.steamcontent.com"),
+            line("steampipe.akamaized.net.example"),
+            line(c).replace("2 Bytes", "0 Bytes"),
+            line(c).replace(", 12", ", not-an-id"),
+            line(c).replace("CDN", "unknown"),
+            line(a).replace("stats: ", ""),
+        ]
+        .join("");
+        let (example, names) = download_candidates(&noise);
+        assert!(example && names.len() == 2);
+        let one = line(a).replace("CDN", "SteamCache");
+        assert_eq!(download_candidates(&one), (false, vec![a.to_owned()]));
+        let many = one + &[b, c, d, b, e].map(line).join("") + &noise;
+        assert_eq!(
+            download_candidates(&many),
+            (false, [e, b, d, c].map(str::to_owned).to_vec())
+        );
+    }
+    #[test]
     fn safe_pairs() {
-        let log="stats: (SteamCache, 7) cache1-hkg1.steamcontent.com: 5 Bytes\nstats: (SteamCache, 2) cache2-hkg1.steamcontent.com: 9 Bytes\nstats: (SteamCache, 2) cache2-fi1.steamcontent.com.evil.org: 5 Bytes";
+        let log = "stats: (SteamCache, 7) cache1-hkg1.steamcontent.com: 5 Bytes\nstats: (SteamCache, 2) cache2-hkg1.steamcontent.com: 9 Bytes\nstats: (SteamCache, 2) cache2-fi1.steamcontent.com.evil.org: 5 Bytes";
         let d = points(log, false);
         assert_eq!(d[0].0, "cache2-hkg1.steamcontent.com");
         assert_eq!(d.len(), 2);

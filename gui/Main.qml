@@ -54,6 +54,51 @@ ApplicationWindow {
         joyEnabled ? "Автозапуск через eBPF недоступен. Запускайте Steam в разделе «Дополнительно → Разделение Steam»." :
         "Ярлыки и автозапуск Steam работают как раньше."
     property var joyTest: ({})
+    property var joyDownloads: ({})
+    property bool downloadDetails: false
+    property string choiceUntil: ""
+    function showDownloadChoice(seconds) {
+        downloadLifetime.stop()
+        choiceUntil=""
+        if (seconds > 0) {
+            downloadLifetime.interval=seconds*1000
+            choiceUntil=Qt.formatTime(new Date(Date.now()+downloadLifetime.interval), "hh:mm:ss")
+            downloadLifetime.start()
+        }
+    }
+    readonly property bool checkingDownloads: !!tasks.joyDownloads
+    readonly property bool canCheckDownloads: integratedBuild && !installerWindow && !busy &&
+        !pending && !dirty && !tasks.connection && !tasks.compare && !tasks.joyPlan
+    function checkDownloads() {
+        if (!canCheckDownloads) return
+        joyDownloads=({})
+        downloadDetails=false
+        send("joyDownloads", {confirmed:true})
+    }
+    Timer {
+        id: downloadLifetime
+        interval: 600000
+        onTriggered: {
+            win.choiceUntil=""
+            if (win.joyDownloads.state==="saved")
+                win.joyDownloads=Object.assign({},win.joyDownloads,{state:"expired"})
+        }
+    }
+    function downloadMessage() {
+        const d=joyDownloads
+        if (checkingDownloads) return "Ищем серверы и проверяем прямое подключение по HTTPS. Файлы игр не скачиваются."
+        if (d.error) return d.error
+        if (d.state==="reset") return "Для новых подключений восстановлен порядок адресов DNS. Текущие загрузки продолжатся."
+        if (!d.time && choiceUntil) return "Действует выбор адресов по предыдущей проверке. Подробности не сохраняются после закрытия окна."
+        if (!d.time) return "Проверка необязательна. Если в журнале нет серверов, NoVPN получит список у Valve через VPN. Без VPN и истории проверит два примера. Серверы загрузки увидят ваш обычный IP. Приоритет действует до 10 минут."
+        if (d.state==="expired") return "Срок приоритета истёк. Чтобы обновить данные, запустите проверку ещё раз."
+        if (d.state==="changed") return "Сеть изменилась. Повторите проверку, чтобы выбрать адреса для этой сети."
+        if (d.state==="offline") return "Проверено без VPN с DNS по TLS. Для выбора адресов подключите VPN и повторите проверку."
+        if (d.state==="unsaved") return "Приоритет не сохранён. Проверьте службу разделения Steam и повторите проверку."
+        if (!d.available) return "Доступность не подтверждена. Сохраняется обычный порядок адресов Steam."
+        if (d.passed > d.available) return "Если выбранный IP исчезнет из DNS, NoVPN попробует следующий проверенный адрес того же сервера. Текущие загрузки сохранят свой маршрут."
+        return "NoVPN выбрал первый доступный адрес каждого сервера в порядке DNS. Текущие загрузки сохранят свой маршрут."
+    }
     property string joyError: ""
     property string joyStatsTime: ""
     property bool joyQueued: false
@@ -61,7 +106,7 @@ ApplicationWindow {
     property bool joyDetails: false
     readonly property bool inSession: !!joy.active
     readonly property int joyCount: Object.keys(joyChoices).length
-    readonly property bool joyWorking: !!(tasks.joyCheck || tasks.joyStart || tasks.joySet)
+    readonly property bool joyWorking: checkingDownloads || !!(tasks.joyCheck || tasks.joyStart || tasks.joySet || tasks.joyForget)
     readonly property bool joyReady: !!joy.stamp && !busy && !tasks.joyPlan && !joyQueued &&
                                      !pending && !dirty && !tasks.connection && !tasks.compare
     readonly property var joyTitles: games.filter(g=>g.available && /^[1-9][0-9]{0,9}$/.test(g.key) && Number(g.key)<=4294967295)
@@ -121,11 +166,19 @@ ApplicationWindow {
         joyStatsTime=data.protection ? Qt.formatTime(new Date(), "hh:mm:ss") : ""
         joyPreferences=data.preferences || {}
         if (data.error) {
+            showDownloadChoice(0)
+            joyDownloads=({}); downloadDetails=false
             joy={games:{}}; joyError=data.error; joyTest=({}); return
         }
-        if (joy.vpn!==data.vpn || joy.wan!==data.wan || !!joy.active!==!!data.active ||
-            (joy.generation || []).join(",")!==(data.generation || []).join(","))
-            joyTest=({})
+        const networkChanged=joy.vpn!==data.vpn || joy.wan!==data.wan ||
+            (joy.generation || []).join(",")!==(data.generation || []).join(",")
+        showDownloadChoice(data.downloadTtl || 0)
+        if (networkChanged && joyDownloads.time) {
+            joyDownloads=Object.assign({},joyDownloads,{state:"changed"})
+        } else if (!choiceUntil && joyDownloads.state==="saved") {
+            joyDownloads=Object.assign({},joyDownloads,{state:"expired"})
+        }
+        if (networkChanged || !!joy.active!==!!data.active) joyTest=({})
         joy=data
         const choices={}
         for (const g of joyTitles) {
@@ -513,6 +566,21 @@ ApplicationWindow {
                     if (data.error) announce(data.error,true)
                     else if (!joyOnPage) announce("Настройки Steam сохранены.",false)
                     joySync()
+                    break
+                case "joyDownloads":
+                    joyDownloads=data.error ? data : Object.assign({},data,{time:Qt.formatTime(new Date(),"hh:mm:ss")})
+                    downloadDetails=!data.error && !data.available
+                    if (!data.error) showDownloadChoice(data.state==="saved" ? 600 : 0)
+                    if (page!==9) announce(data.error || "Проверка серверов загрузки завершена. Результаты в разделе «Разделение Steam».",!!data.error)
+                    if ((data.error || joyQueued) && joyOnPage) joySync()
+                    break
+                case "joyForget":
+                    if (data.error || !data.cleared) announce(data.error || "Не удалось сбросить выбор адресов.",true)
+                    else {
+                        showDownloadChoice(0)
+                        joyDownloads=Object.assign({},joyDownloads,{state:"reset"})
+                    }
+                    if (joyQueued && joyOnPage) joySync()
                     break
                 case "joyCheck":
                     joyError=data.error || ""
@@ -1075,7 +1143,7 @@ ApplicationWindow {
         property string route
         title: "Сравнить маршруты DNS?"
         action: "Сравнить"
-        description: "NoVPN запросит у Cloudflare адрес vk.ru напрямую и example.com через VPN. Оба запроса шифруются.\n\n"+
+        description: "NoVPN запросит у Cloudflare адрес vk.ru напрямую и example.com через VPN. Оба запроса шифруются. Если первый DNS-сервер не ответит, NoVPN попробует второй на том же маршруте.\n\n"+
             "Чтобы сравнить выходы в интернет, модуль запросит whoami.cloudflare на каждом соединении. Cloudflare увидит оба IP. NoVPN сравнит их в памяти и не сохранит. Проверка не меняет сеть и не открывает сайты."
         onAccepted: {
             if (dirty || !installed || busy || tasks.connection || tasks.network ||
@@ -2311,7 +2379,8 @@ ApplicationWindow {
                         visible: autoDns && happCount>0
                         text: "Список доменов сохранится. В режиме «Авто» он не применяется."
                     }
-                    Body { text: "NoVPN передаёт обычные запросы (TCP и UDP, порт 53) в Cloudflare по TLS. Маршруты сайтов и собственный защищённый DNS программ сохраняются." }
+                    Body { text: "Для защищённого DNS NoVPN выбирает между 1.1.1.1 и 1.0.0.1 Cloudflare по ответам на обычные запросы. Отдельных фоновых проверок нет." }
+                    Body { text: "Передача по TLS защищает обычные запросы на порт 53. Маршруты сайтов и собственный защищённый DNS программ сохраняются." }
                     Body {
                         objectName: "adapterDnsState"
                         text: !config.canAdapterDns ? "Для этой функции обновите системные службы NoVPN." :
@@ -2535,6 +2604,108 @@ ApplicationWindow {
                     Body { visible: !!joyError; text: joyError; color: win.warning }
                 }
                 Box {
+                    objectName: "downloadBox"
+                    visible: win.integratedBuild && !win.installerWindow
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Heading { text: "Серверы загрузки Steam"; wrapMode: Text.Wrap }
+                        Btn {
+                            objectName: "downloadCheck"
+                            text: checkingDownloads ? "Проверяем…" : joyDownloads.time || choiceUntil ? "Проверить ещё раз" : "Проверить напрямую"
+                            enabled: win.canCheckDownloads
+                            primary: !joyDownloads.time
+                            Accessible.description: "Проверить доступность серверов Steam напрямую по HTTPS. Разделение включать не обязательно."
+                            onClicked: win.checkDownloads()
+                        }
+                    }
+                    RowLayout {
+                        visible: !!joyDownloads.time; Layout.fillWidth: true; spacing: 8
+                        Rectangle {
+                            width: 8; height: 8; radius: 4
+                            color: joyDownloads.state==="saved" && joyDownloads.available===joyDownloads.servers ? win.mint : win.warning
+                        }
+                        Body {
+                            objectName: "downloadSummary"; color: win.ink; font.weight: Font.Medium
+                            text: !joyDownloads.time ? "" : ("Серверы  " + joyDownloads.available + " из " + joyDownloads.servers +
+                                (joyDownloads.tested ? "   ·   IP-адреса  " + joyDownloads.passed + " из " + joyDownloads.tested : "") +
+                                "   ·   " + joyDownloads.time)
+                        }
+                        Btn {
+                            objectName: "downloadExpand"; flatStyle: true
+                            text: downloadDetails ? "Свернуть" : "Подробнее"
+                            symbol: downloadDetails ? "M5 15l7-7 7 7" : "M5 9l7 7 7-7"
+                            onClicked: downloadDetails=!downloadDetails
+                        }
+                    }
+                    Body {
+                        objectName: "downloadMessage"; text: win.downloadMessage()
+                        color: joyDownloads.error || (joyDownloads.time && !["saved","reset"].includes(joyDownloads.state)) ? win.warning : win.sub
+                    }
+                    RowLayout {
+                        visible: !!choiceUntil && !checkingDownloads
+                        Layout.fillWidth: true; spacing: 8
+                        Body { objectName: "downloadUntil"; text: "Приоритет до " + choiceUntil; color: win.mint }
+                        Btn {
+                            objectName: "downloadForget"; flatStyle: true
+                            text: tasks.joyForget ? "Сбрасываем…" : "Вернуть порядок DNS"
+                            enabled: win.canCheckDownloads
+                            Accessible.description: "Забыть выбор адресов без новой проверки и без перезапуска Steam."
+                            onClicked: win.send("joyForget", {confirmed:true})
+                        }
+                    }
+                    Body {
+                        objectName: "downloadSource"
+                        visible: !!joyDownloads.time && !joyDownloads.examples
+                        color: win.ink
+                        text: joyDownloads.source==="directory" ? "Список из каталога Valve · получен через VPN" : "Серверы из журнала загрузок Steam"
+                    }
+                    Body {
+                        objectName: "downloadExamples"; visible: !!joyDownloads.examples
+                        text: "В журнале нет загрузок. Проверены два встроенных примера Steam."
+                    }
+                    ColumnLayout {
+                        visible: !!joyDownloads.time && downloadDetails
+                        Layout.fillWidth: true; spacing: 9
+                        Divider {}
+                        Body {
+                            text: (joyDownloads.via==="vpn" ? "DNS через VPN" : "Прямой DNS по TLS") +
+                                  "   ·   Проверка серверов напрямую по HTTPS. Время включает проверку сертификата и ответ."
+                        }
+                        Repeater {
+                            model: downloadDetails ? joyDownloads.rows || [] : []
+                            delegate: ColumnLayout {
+                                required property var modelData
+                                required property int index
+                                id: downloadRow
+                                objectName: "downloadRow-" + index
+                                Layout.fillWidth: true; spacing: 5
+                                Body {
+                                    visible: downloadRow.index===0 ||
+                                             win.joyDownloads.rows?.[downloadRow.index-1]?.host!==downloadRow.modelData.host
+                                    text: downloadRow.modelData.host; color: win.ink
+                                    font.weight: Font.Medium; wrapMode: Text.WrapAnywhere
+                                    Layout.topMargin: downloadRow.index>0 ? 5 : 0
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 12
+                                    Body { text: downloadRow.modelData.address || "Запрос IPv4" }
+                                    Body {
+                                        Layout.preferredWidth: 165; Layout.fillWidth: false
+                                        horizontalAlignment: Text.AlignRight
+                                        text: downloadRow.modelData.ok && ["expired","reset","changed"].includes(joyDownloads.state) ?
+                                            "Был доступен" : downloadRow.modelData.label
+                                        color: downloadRow.modelData.ok ? win.mint : win.warning
+                                    }
+                                    Txt {
+                                        Layout.preferredWidth: 77; horizontalAlignment: Text.AlignRight
+                                        text: downloadRow.modelData.elapsed || "—"; font.pixelSize: 13; color: win.sub
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Box {
                     visible: joyEnabled || inSession
                     inset: 18
                     RowLayout {
@@ -2567,6 +2738,7 @@ ApplicationWindow {
                         visible: !!text; objectName: "joyMessage"
                         text: (pending || dirty) ? "Сначала сохраните или отмените изменения в NoVPN." :
                               tasks.joySet ? "Сохраняем настройку…" :
+                              checkingDownloads ? "Правила Steam во время проверки сохраняются." :
                               joyWorking ? "Временная сеть не меняет системные маршруты. Дождитесь окончания проверки." :
                               joy.message || ""
                         color: inSession || joyWorking ? win.sub : win.warning
@@ -2735,7 +2907,7 @@ ApplicationWindow {
                         Txt {
                             objectName: "joyDiscovery"; Layout.fillWidth: true
                             Layout.preferredWidth: 225; wrapMode: Text.Wrap; elide: Text.ElideNone
-                            text: "Поиск локальных устройств"; font.weight: Font.Medium
+                            text: "Поиск устройств (SSDP)"; font.weight: Font.Medium
                         }
                         Body {
                             objectName: "joyDiscoveryBlocked"; horizontalAlignment: Text.AlignRight
@@ -2751,11 +2923,47 @@ ApplicationWindow {
                             text: joyProtection?.other || ""; color: win.ink; wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                         }
                         Body { text: "—"; horizontalAlignment: Text.AlignRight }
+                        Repeater {
+                            model: joyProtection?.reasons || []
+                            delegate: RowLayout {
+                                required property var modelData
+                                required property int index
+                                Layout.row: 3 + index
+                                Layout.column: 0
+                                Layout.columnSpan: 2
+                                Layout.fillWidth: true
+                                spacing: 14
+                                Body {
+                                    objectName: "joyDropReason-" + index
+                                    text: modelData.text
+                                    Layout.leftMargin: 14
+                                    Layout.preferredWidth: 230
+                                    wrapMode: Text.Wrap
+                                }
+                                Body {
+                                    objectName: "joyDropCount-" + index
+                                    text: modelData.value
+                                    Layout.preferredWidth: 175
+                                    horizontalAlignment: Text.AlignRight
+                                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                                }
+                            }
+                        }
+                    }
+                    Body {
+                        objectName: "joyIpv6Note"
+                        visible: !!joyProtection?.hasIpv6
+                        text: "Разделение Steam работает по IPv4. NoVPN останавливает внешний трафик IPv6 до отправки, даже если маршрут ведёт в VPN."
+                    }
+                    Body {
+                        objectName: "joyReasonsMissing"
+                        visible: !inSession && !!joyProtection?.hasOther && !joyProtection?.reasons?.length
+                        text: "Сейчас доступны только итоги. Чтобы проверить причины ещё раз, нажмите «Обновить»."
                     }
                     Body {
                         visible: !!joyProtection
-                        text: "Запросы Steam по SSDP учтены отдельно." +
-                              (inSession ? "" : " Счётчики действуют до пересоздания правил.")
+                        text: "Считаются пакеты, включая повторные попытки." +
+                              (inSession ? "" : " Счётчики сбрасываются при пересоздании правил.")
                     }
                 }
                 Box {

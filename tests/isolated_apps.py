@@ -11,7 +11,7 @@ from pathlib import Path
 
 import isolated_kernel as lab
 
-SUITES = ("split","split-discovery","split-session","split-pairs","split-empty","split-live","split-reuse","split-load","split-load-fast","split-native","split-tun","split-ports","split-first","split-repair","split-library","split-login","split-light","split-mixed","split-bench","split-quick","split-timing","split-tail","split-fault","split-stress","split-dns","split-handover","smoke", "full", "bench", "bulk", "pinned", "churn", "compat", "quick", "handover", "timing", "unsupported")
+SUITES = ("split","split-discovery","split-session","split-pairs","split-empty","split-live","split-reuse","split-load","split-load-fast","split-native","split-tun","split-downloads","split-ports","split-first","split-repair","split-library","split-login","split-light","split-mixed","split-bench","split-quick","split-timing","split-tail","split-fault","split-stress","split-dns","split-handover","smoke", "full", "bench", "bulk", "pinned", "churn", "compat", "quick", "handover", "timing", "unsupported")
 GUEST_MODULES = ("apps_split_checks","apps_split_bench","apps_split_client","apps_split","apps_guest", "apps_client", "apps_network", "apps_bench", "apps_bulk")
 
 
@@ -71,11 +71,21 @@ def native_bootstrap(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launcher", type=Path)
+    parser.add_argument("--private", type=Path, help="Local tests/isolated_dot.py fixture for split-downloads")
+    parser.add_argument("--protected-dns", action="store_true", help="Exercise SteamPipe with adapter DNS over TLS already on")
+    parser.add_argument("--desktop-installer", type=Path,
+                        help="Also test the packaged Qt manager of this exact build in split-downloads")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--reference", action="store_true", help="A/B reference from tests/build_reference.py")
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--suite", choices=SUITES, default="smoke")
     args = parser.parse_args()
+    if args.protected_dns and args.suite != "split-downloads":
+        parser.error("--protected-dns requires --suite split-downloads")
+    if args.desktop_installer and (args.suite != "split-downloads" or args.debug):
+        parser.error("--desktop-installer requires the release build and --suite split-downloads")
+    if args.suite == "split-downloads" and not args.private:
+        parser.error("--suite split-downloads requires an isolated TLS fixture (--private)")
     if not __debug__ or os.getuid() == 0 or os.getuid() != os.geteuid():
         parser.error("Use an ordinary user and enable test assertions.")
     # TemporaryDirectory itself is private (0700). Its isolated guest image
@@ -86,12 +96,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="novpn-apps-") as name:
         work = Path(name)
         root = work / "root"
-        if args.suite == "split-tun":
+        if args.suite in ("split-tun", "split-downloads"):
             lab.MODULES.append("tun")
         lab.image(
             root, binaries / "novpn-steam-watch", True,
             extra_tools=("true", "/usr/lib/libnss_resolve.so.2", *(("cmp",) if args.suite == "split-native" else ()), *(("gio","/usr/lib/gio-launch-desktop","update-desktop-database","pgrep") if args.suite.startswith("split") else ())),
         )
+        if args.protected_dns:
+            cfg = root / "etc/novpn.conf"
+            original = cfg.read_text()
+            assert original.count("NOVPN_ADAPTER_DNS_TLS=0") == 1
+            cfg.write_text(original.replace("NOVPN_ADAPTER_DNS_TLS=0", "NOVPN_ADAPTER_DNS_TLS=1"))
+            (root / "downloads-dot").touch()
         if args.suite == "split-native":
             native_bootstrap(root)
         if args.suite == "unsupported":
@@ -127,8 +143,27 @@ def main():
             print("AUX_BUILD", name, hashlib.sha256((lib / name).read_bytes()).hexdigest(), flush=True)
         digest = hashlib.sha256((lib / "novpn-core").read_bytes()).hexdigest()
         print("APP_BUILD", digest, args.suite, "kvm" if args.kvm else "tcg", flush=True)
-        if args.suite == "split-tun":
+        if args.suite in ("split-tun", "split-downloads"):
             shutil.copyfile(lab.ROOT / "tests/apps_tun.py", lib / "apps_tun.py")
+        if args.suite == "split-downloads":
+            import isolated_dot as dot
+            fixture = args.private.resolve(strict=True)
+            assert fixture.stat().st_uid == os.getuid() and fixture.stat().st_mode & 0o077 == 0
+            prod = lab.ROOT / "native/novpn-diagnose"
+            trial = fixture / "target/release/novpn-diagnose"
+            assert dot.digest(prod) != dot.digest(trial)
+            print("DIAGNOSTICS", dot.digest(prod), "TEST ONLY", dot.digest(trial), flush=True)
+            for source, target in ((prod, lib / "novpn-diagnose"), (trial, root / "test-diagnose")):
+                shutil.copyfile(source, target)
+                target.chmod(0o755)
+            for name in ("edge.key", "edge.pem", "dns.key", "dns.pem", "directory.key", "directory.pem"):
+                shutil.copyfile(fixture / name, root / name)
+                (root / name).chmod(0o600)
+            dot.tls_modules(root)
+            shutil.copyfile(lab.ROOT / "tests/apps_downloads.py", lib / "apps_downloads.py")
+            if args.desktop_installer:
+                import isolated_desktop
+                isolated_desktop.install_window(root, args.desktop_installer)
         if args.suite == "split-session":
             shutil.copyfile(lab.ROOT / "tests/apps_session_stats.py", lib / "apps_session_stats.py")
             shutil.copyfile(lab.ROOT / "native/split/src/route.nft", lib / "route.nft")

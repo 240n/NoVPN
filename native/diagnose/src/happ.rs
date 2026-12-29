@@ -308,6 +308,9 @@ type Cached = (Ticket, Box<Session>);
 // Keep the per-thread fast path until an actual retired connection
 // justifies lending its replacement to the next tunnel request.
 struct Renewed {
+    // Separate direct, automatic-offline and tunnel tickets. The tunnel
+    // and direct workers already have independent queues.
+    upstreams: [Pool<Ticket>; 2],
     ready: std::sync::atomic::AtomicBool,
     idle: Mutex<Vec<(Cached, usize)>>,
 }
@@ -357,7 +360,14 @@ impl Worker {
                 lend = true;
             }
         }
-        let reuse = vpn && self.open.as_ref().is_some_and(|(old, _)| *old == path);
+        let reuse = self.open.as_ref().is_some_and(|(old, _)| *old == path);
+        let slot = usize::from(matches!(path.route, Route::Offline));
+        if !reuse {
+            // Validate before creating a new generation of priority data.
+            // Reused sessions already validate at both ends of attempt().
+            path.check(&self.links)?;
+            self.next = self.shared.upstreams[slot].first(path, Instant::now());
+        }
         let mut faults = [(Phase::Queue, io::ErrorKind::TimedOut); 1 + SERVERS.len()];
         let mut count = 0;
         let limit = SERVERS.len() + usize::from(reuse);
@@ -369,10 +379,14 @@ impl Worker {
                 }
                 break;
             }
-            let until = end.min(Instant::now() + LEG);
+            let began = Instant::now();
+            let until = end.min(began + LEG);
             let mut phase = Phase::Link;
             match self.attempt(query, path, until, &mut phase) {
                 Ok(answer) => {
+                    if !(reuse && i == 0) {
+                        self.shared.upstreams[slot].observe(path, self.next, began, true);
+                    }
                     if lend {
                         if let Some(saved) = self.open.take() {
                             self.shared.put(saved, self.next);
@@ -392,7 +406,14 @@ impl Worker {
                     }
                 }
             }
-            if !vpn || !retired(*fault) {
+            // An idle close is not an outage. Also never punish an
+            // upstream for a local bind failure or a changing route.
+            if retired(*fault) {
+                self.next = self.shared.upstreams[slot].first(path, Instant::now());
+            } else {
+                if !matches!(phase, Phase::Bind | Phase::Compare) {
+                    self.shared.upstreams[slot].observe(path, self.next, began, false);
+                }
                 self.next = (self.next + 1) % SERVERS.len();
             }
         }
@@ -420,7 +441,9 @@ impl Worker {
                     tunnel(&self.config, &self.links, path.stamp, i, ip, until, phase)?
                 }
                 Route::Offline | Route::Direct => {
-                    Session::open(&self.links, path.stamp, self.config.socket()?, ip, until)?
+                    let socket = self.config.socket()?;
+                    *phase = Phase::DirectTls;
+                    Session::open(&self.links, path.stamp, socket, ip, until)?
                 }
             }),
         };
@@ -474,6 +497,7 @@ fn pool(
     let (tx, rx) = mpsc::sync_channel::<Work>(SLOTS);
     let incoming = Arc::new(Mutex::new(rx));
     let shared = Arc::new(Renewed {
+        upstreams: [Pool::new(), Pool::new()],
         ready: std::sync::atomic::AtomicBool::new(false),
         idle: Mutex::new(Vec::with_capacity(count)),
     });

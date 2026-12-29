@@ -369,7 +369,7 @@ Categories=Game;
 ENTRY
 /usr/local/bin/novpn-desktop add steam
 sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf /etc/novpn-release-signers >/tmp/settings
-if [[ $1 == v2.3.1 ]]; then
+if [[ $1 == v2.3.1 || $1 == v2.3.2 ]]; then
     # Keep both the existing NoVPN command and a plain desktop action intact.
     mkdir -p /home/demo/.config/autostart
     grep -Fq '/usr/local/bin/novpn ' /home/demo/.local/share/applications/steam.desktop
@@ -377,11 +377,23 @@ if [[ $1 == v2.3.1 ]]; then
     printf '\n[Desktop Action Store]\nName=Store\nExec=steam steam://store\n' >>/home/demo/.config/autostart/steam.desktop
     sha256sum /home/demo/.config/autostart/steam.desktop /usr/local/share/applications/steam.desktop >>/tmp/settings
 fi
+if [[ $1 == v2.3.2 ]]; then
+    # The existing split preference must survive a failed upgrade as well
+    # as a successful one. No check runs just because an update was applied.
+    install -d -m 700 /home/demo/.config/novpn-joy
+    printf 'v1 1 on\n570=vpn 777=direct\n' >/home/demo/.config/novpn-joy/steam.conf
+    chmod 600 /home/demo/.config/novpn-joy/steam.conf
+    sha256sum /home/demo/.config/novpn-joy/steam.conf >>/tmp/settings
+    # Exercise the actual upgrade and its rollback with encrypted DNS in Auto.
+    sed -i 's/^NOVPN_ADAPTER_DNS_TLS=0$/NOVPN_ADAPTER_DNS_TLS=1/' /etc/novpn.conf
+    grep -Fxq 'NOVPN_ADAPTER_DNS_TLS=1' /etc/novpn.conf
+    grep -Fxq 'NOVPN_HAPP_DNS=0' /etc/novpn.conf
+fi
 cp /etc/novpn.conf /tmp/migrated.conf
 if [[ $1 == v1.0.0 ]]; then
     # Existing values must not change. Only missing defaults are appended.
     printf 'NOVPN_AUTO_IFACE=1\nNOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\nNOVPN_VIA_VPN_DOMAINS=""\n' >>/tmp/migrated.conf
-else
+elif [[ $1 != v2.3.2 ]]; then
     printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n' >>/tmp/migrated.conf
 fi
 sha256sum /etc/novpn.conf /usr/local/bin/{novpn,viavpn} /usr/local/lib/novpn/novpn-steam-watch >/tmp/old
@@ -390,7 +402,7 @@ if [[ $1 == v1.0.0 ]]; then
 else
     sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
 fi
-if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1 || $1 == v2.3.2) && -f /support/gh ]]; then
     sha256sum /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} >>/tmp/old
 fi
 touch /run/fail
@@ -398,7 +410,7 @@ if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; f
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/settings
 sha256sum -c /tmp/old
-if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4 && $1 != v2.3.0 && $1 != v2.3.1) || ! -f /support/gh ]]; then
+if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4 && $1 != v2.3.0 && $1 != v2.3.1 && $1 != v2.3.2) || ! -f /support/gh ]]; then
     test ! -e /usr/local/lib/novpn/gh
 fi
 test -e /run/novpn-dns.service
@@ -407,7 +419,7 @@ if [[ $1 == v1.0.0 ]]; then
     test ! -e /usr/local/lib/novpn/novpn-core
     test ! -e /usr/local/bin/novpn-manager
 fi
-if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1 || $1 == v2.3.2) && -f /support/gh ]]; then
     # The update button passes just the verified installer, without the ZIP's support directory.
     mkdir /tmp/from-manager
     cp /installer /tmp/from-manager/NoVPN-Linux.sh
@@ -430,9 +442,15 @@ test ! -e /usr/local/lib/novpn/novpn-bpf
 test -e /run/novpn-network.service
 test -e /run/novpn-dns.service
 test -e /run/novpn-steam@1000.service
-if [[ $1 == v2.3.1 ]]; then
+if [[ $1 == v2.3.1 || $1 == v2.3.2 ]]; then
     grep -Fxq 'NOVPN_DNS_TLS=0' /etc/novpn.conf
     grep -Fxq 'ExecStart=/usr/local/lib/novpn/novpn-core dns serve' /etc/systemd/system/novpn-dns.service
+    if [[ $1 == v2.3.2 ]]; then
+        grep -Fxq 'NOVPN_ADAPTER_DNS_TLS=1' /etc/novpn.conf
+        grep -Fxq 'NOVPN_HAPP_DNS=0' /etc/novpn.conf
+        echo "PASS automatic encrypted DNS preserved through 2.3.2 rollback and upgrade, DNS service active"
+        sed -i 's/^NOVPN_ADAPTER_DNS_TLS=1$/NOVPN_ADAPTER_DNS_TLS=0/' /etc/novpn.conf
+    fi
     sed -i 's/^NOVPN_DNS_TLS=0$/NOVPN_DNS_TLS=1/' /etc/novpn.conf
     cp /etc/novpn.conf /tmp/tls.conf
     bash /installer --confirmed-state installed
@@ -464,6 +482,11 @@ if [[ $1 == v2.3.1 ]]; then
     sha256sum -c /tmp/settings
     echo "PASS Steam menu, original shortcut, autostart and desktop action unchanged after rollback and upgrade"
 fi
+if [[ $1 == v2.3.2 ]]; then
+    test ! -e /run/novpn/steam-preferred-1000
+    /usr/local/lib/novpn/novpn-diagnose --help | grep -q 'direct steam-downloads'
+    echo "PASS existing split preference retained without a manual check"
+fi
 echo "PASS $1 -> $TEST_VERSION migration, rollback, retained Steam shortcut, game rule and DNS"
 """
 )
@@ -473,6 +496,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installer", type=Path)
     parser.add_argument("--maintenance", action="store_true", help="Test signed repair and both removal modes offline")
+    parser.add_argument("--stable-232", type=Path, help="v2.3.2 release installer")
     parser.add_argument("--stable-231", type=Path, help="v2.3.1 release installer")
     parser.add_argument("--stable-230", type=Path, help="v2.3.0 release installer")
     parser.add_argument("--stable-224", type=Path, help="v2.2.4 release installer")
@@ -603,6 +627,7 @@ def main():
             (opts.stable_224, "v2.2.4"),
             (opts.stable_230, "v2.3.0"),
             (opts.stable_231, "v2.3.1"),
+            (opts.stable_232, "v2.3.2"),
         ):
             if path:
                 previous = path.resolve(strict=True)

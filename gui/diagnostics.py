@@ -467,6 +467,86 @@ def connection_args(entries, args):
     return request
 
 
+# Keep these exact names in sync with native/split/src/wire.rs::content.
+_STEAM_EDGE = re.compile(
+    r"cache[0-9]{1,4}-[a-z]{3}[0-9]{1,3}\.steamcontent\.com"
+    r"|steampipe\.akamaized\.net"
+    r"|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cdn\.steampipe\.steamcontent\.com"
+)
+
+
+def download_report(data):
+    """The UI renders only validated values from the dedicated Steam check."""
+    def need(condition):
+        if not condition:
+            raise ValueError("Результат проверки серверов Steam повреждён. Повторите проверку.")
+
+    need(isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == 1)
+    state = data.get("state")
+    if state == "error":
+        if data.get("reason") == "directory":
+            raise ValueError("В журнале нет подходящих серверов. Получить список из каталога Valve через VPN не удалось. Повторите проверку позже.")
+        if data.get("reason") == "tunnel":
+            raise ValueError("Не удалось подтвердить DNS через VPN. Проверьте подключение и повторите.")
+        raise ValueError("Не удалось подтвердить прямой маршрут. Проверьте сеть и службы NoVPN.")
+    need(state in ("saved", "empty", "changed", "offline", "unsaved"))
+    via = data.get("via")
+    need(via in ("vpn", "dot") and (state == "changed" or (via == "dot") == (state == "offline")))
+    examples = data.get("examples")
+    need(type(examples) is bool)
+    # Older modules only distinguished history from examples.
+    source = data.get("source", "examples" if examples else "history")
+    need(source in ("history", "directory", "examples"))
+    need((source == "examples") == examples)
+    need(source != "directory" or via == "vpn")
+    if "source" in data and examples:
+        need(via == "dot")
+    raw = data.get("rows")
+    need(isinstance(raw, list) and 1 <= len(raw) <= 12)
+    hosts, ready, rows = {}, set(), []
+    errors = {
+        "dns": "Нет адреса DNS", "tcp": "Нет соединения", "timeout": "Нет ответа",
+        "tls": "Ошибка TLS", "route": "Маршрут не подтверждён", "invalid": "Неверный ответ",
+        "ok": "Доступен",
+    }
+    for item in raw:
+        need(isinstance(item, dict))
+        host, code = item.get("host"), item.get("status")
+        need(isinstance(host, str) and _STEAM_EDGE.fullmatch(host))
+        need(isinstance(code, str) and (code in errors or re.fullmatch("http-[345][0-9]{2}", code)))
+        seen = hosts.setdefault(host, set())
+        need(len(hosts) <= 4 and len(seen) < 3)
+        if code == "dns":
+            need(not seen and set(item) == {"host", "status"})
+            ip, elapsed, first = "", "", False
+        else:
+            ip, ms, first = item.get("ip"), item.get("ms"), item.get("first")
+            need(isinstance(ip, str) and ip not in seen and "" not in seen)
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                raise ValueError("Не удалось прочитать адрес сервера Steam.") from None
+            need(addr.is_global and not addr.is_multicast and str(addr) == ip)
+            need(type(ms) is int and 0 <= ms <= 60000 and type(first) is bool)
+            need(first == (code == "ok" and host not in ready))
+            if first:
+                ready.add(host)
+            elapsed = f"{ms} мс"
+        seen.add(ip)
+        preferred = first and state == "saved"
+        label = errors.get(code, code.upper().replace("-", " "))
+        if code == "ok" and state == "saved":
+            label = "Приоритет" if preferred else "Резерв"
+        rows.append(dict(host=host, address=ip, elapsed=elapsed,
+                         ok=code == "ok", preferred=preferred, label=label))
+    need(state != "saved" or ready)
+    need(state != "empty" or not ready)
+    # Group alternatives under their own hostname, in resolver order.
+    return dict(state=state, via=via, source=source, examples=examples, tested=sum(bool(r["address"]) for r in rows),
+                passed=sum(r["ok"] for r in rows), servers=len(hosts), available=len(ready),
+                rows=sorted(rows, key=lambda row: row["host"]))
+
+
 def connection(request, cancelled, embedded=None):
     import signal
     import tempfile
@@ -508,12 +588,16 @@ def connection(request, cancelled, embedded=None):
         if cancelled.is_set():
             return {"cancelled": True}
         if proc.returncode == 2:
+            if request == ["direct", "steam-downloads"]:
+                raise ValueError("Проверка загрузок недоступна в этой версии модуля диагностики.")
             if request == ["auto", "dns-split"]:
                 raise ValueError("Модуль диагностики не поддерживает сравнение DNS. Откройте свежий переносной менеджер.")
             raise ValueError("Укажите полное публичное имя сайта, например example.org.")
         if proc.returncode or len(data) > 65536:
             raise ValueError("Не удалось запустить проверку в выбранном режиме. Проверьте службы NoVPN.")
         result = json.loads(data)
+        if request == ["direct", "steam-downloads"]:
+            return download_report(result)
         if not (
             isinstance(result, dict) and result.get("schema") == 1
             and result.get("profile") == request[1]

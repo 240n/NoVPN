@@ -59,7 +59,7 @@ fn tunnel_device(name: &str) -> bool {
 /// First activation never trusts an interface supplied over user IPC. Select
 /// the kernel's actual route and require a tunnel, then verify both DNS
 /// destinations, the alias subnet and the independent physical uplink.
-fn discover() -> io::Result<String> {
+pub(super) fn discover() -> io::Result<String> {
     let candidate = Netlink::open()?.egress(Ipv4Addr::new(1, 1, 1, 1), 0).ok();
     for entry in std::fs::read_dir("/sys/class/net")? {
         let Some(name) = entry?.file_name().to_str().map(str::to_owned) else {
@@ -156,31 +156,69 @@ fn script(uid: u32, mark: u32, vpn: &str) -> String {
         .replace("@VPN@", vpn)
         .replace("@DNS@", &dns(uid).to_string())
 }
-// Read the three named counters together, scoped to the authenticated UID.
-// Never expose a table dump, interface list, peer address or DNS aliases.
-pub(super) fn statistics(uid: u32) -> io::Result<String> {
+// Only counters from this user's authenticated table. The legacy command
+// still returns the same three pairs. No endpoint, alias or PID is exported.
+const DENIALS: [&str; 25] = [
+    "ipv6_dns",
+    "ipv6_mdns",
+    "ipv6_lan_steam",
+    "ipv6_vpn_syn",
+    "ipv6_vpn",
+    "ipv6_syn",
+    "ipv6",
+    "alias_use",
+    "alias_map",
+    "dns_stub",
+    "dns_path",
+    "direct",
+    "game",
+    "mdns",
+    "llmnr",
+    "lan_steam",
+    "broadcast",
+    "multicast",
+    "lan_udp",
+    "lan_tcp",
+    "lan_other",
+    "web",
+    "tcp",
+    "udp",
+    "route",
+];
+pub(super) fn statistics(uid: u32, details: bool) -> io::Result<String> {
     let table = format!("nv_split_{uid}");
     let raw = Client::default().json(&["list", "counters", "table", "inet", &table])?;
-    read_statistics(&raw, &table)
+    read_statistics(&raw, &table, details)
 }
-fn read_statistics(raw: &str, table: &str) -> io::Result<String> {
+
+fn read_statistics(raw: &str, table: &str, details: bool) -> io::Result<String> {
     let doc = crate::json::Document::parse(raw)?;
     let mut counts = [None; 3];
+    let mut reasons = [None; DENIALS.len()];
     for row in doc.root().get("nftables").array() {
         let counter = row.get("counter");
-        let index = match counter.get("name").text() {
-            Some("refused") => 0,
-            Some("ssdp_blocked") => 1,
-            Some("ssdp_vpn") => 2,
+        let slot = match counter.get("name").text() {
+            Some("refused") => &mut counts[0],
+            Some("ssdp_blocked") => &mut counts[1],
+            Some("ssdp_vpn") => &mut counts[2],
+            Some(name) if details => {
+                let Some(key) = name.strip_prefix("deny_") else {
+                    continue;
+                };
+                let Some(index) = DENIALS.iter().position(|&s| s == key) else {
+                    continue;
+                };
+                &mut reasons[index]
+            }
             _ => continue,
         };
         if counter.get("family").text() != Some("inet")
             || counter.get("table").text() != Some(table)
-            || counts[index].is_some()
+            || slot.is_some()
         {
             return Err(invalid());
         }
-        counts[index] = Some([
+        *slot = Some([
             counter.get("packets").number().ok_or_else(invalid)?,
             counter.get("bytes").number().ok_or_else(invalid)?,
         ]);
@@ -188,8 +226,34 @@ fn read_statistics(raw: &str, table: &str) -> io::Result<String> {
     let [Some(total), Some(blocked), Some(vpn)] = counts else {
         return Err(invalid());
     };
-    // A fixed-size array of integer pairs is valid JSON.
-    Ok(format!("[{total:?},{blocked:?},{vpn:?}]\n"))
+    let data = format!("[{total:?},{blocked:?},{vpn:?}]");
+    if !details {
+        return Ok(data + "\n");
+    }
+    // nft reads individual counters in sequence. Do not invent a reason
+    // or a negative remainder if the snapshot races a drop or a reset.
+    let rows = reason_rows(total, blocked, &reasons).unwrap_or_else(|| "null".to_owned());
+    Ok(format!("{{\"counts\":{data},\"reasons\":{rows}}}\n"))
+}
+fn reason_rows(
+    total: [u64; 2],
+    mut sum: [u64; 2],
+    reasons: &[Option<[u64; 2]>; DENIALS.len()],
+) -> Option<String> {
+    let mut fields = Vec::new();
+    for (name, &pair) in DENIALS.iter().zip(reasons) {
+        let [n, bytes] = pair?;
+        if n == 0 && bytes == 0 {
+            continue;
+        }
+        if n == 0 || bytes < n {
+            return None;
+        }
+        sum[0] = sum[0].checked_add(n)?;
+        sum[1] = sum[1].checked_add(bytes)?;
+        fields.push(format!("\"{name}\":[{n},{bytes}]"));
+    }
+    (sum == total).then(|| format!("{{{}}}", fields.join(",")))
 }
 fn mappings_match(elements: crate::json::Value<'_>, rows: &[Ipv4Addr]) -> bool {
     let pairs = elements.array();
@@ -511,8 +575,19 @@ mod tests {
             {"counter":{"name":"refused","packets":22,"bytes":4312,"family":"inet","table":"nv_split_1000"}},
             {"counter":{"name":"different","packets":12,"bytes":72}}
         ]}"#;
-        let read = |s: &str| read_statistics(s, "nv_split_1000");
+        let read = |s: &str| read_statistics(s, "nv_split_1000", false);
         assert_eq!(read(rows).unwrap(), "[[22, 4312],[18, 3528],[24, 4704]]\n");
+        let detailed = |s: &str| read_statistics(s, "nv_split_1000", true);
+        assert!(detailed(rows).unwrap().ends_with("\"reasons\":null}\n"));
+        let known = rows.replace("different", "deny_mdns");
+        assert!(detailed(&known).is_err());
+        let present = known.replace(
+            "\"bytes\":72",
+            r#""bytes":72,"family":"inet","table":"nv_split_1000""#,
+        );
+        assert!(detailed(&present).unwrap().ends_with("\"reasons\":null}\n"));
+        assert!(detailed(&present.replace("\"ssdp_vpn\"", "\"deny_mdns\"")).is_err());
+        assert_eq!(read(&known).unwrap(), read(rows).unwrap());
         for bad in [
             rows.replacen("nv_split_1000", "nv_split_1001", 1),
             rows.replacen("inet", "ip", 1),
@@ -523,6 +598,53 @@ mod tests {
             rows.replace("22,", "\"22\","),
         ] {
             assert!(read(&bad).is_err());
+        }
+    }
+    #[test]
+    fn only_complete_matching_reason_snapshots_are_exposed() {
+        let mut rows = [Some([0, 0]); DENIALS.len()];
+        assert_eq!(reason_rows([1, 60], [1, 60], &rows).as_deref(), Some("{}"));
+        rows[0] = Some([2, 180]);
+        assert_eq!(
+            reason_rows([3, 240], [1, 60], &rows).as_deref(),
+            Some(r#"{"ipv6_dns":[2,180]}"#)
+        );
+        assert!(reason_rows([3, 239], [1, 60], &rows).is_none());
+        assert!(reason_rows([4, 240], [1, 60], &rows).is_none());
+        assert!(reason_rows([1, 2], [u64::MAX, u64::MAX], &rows).is_none());
+        rows[1] = None;
+        assert!(reason_rows([3, 240], [1, 60], &rows).is_none());
+        rows[1] = Some([0, 1]);
+        assert!(reason_rows([3, 241], [1, 60], &rows).is_none());
+    }
+    #[test]
+    fn every_drop_has_exactly_one_reason_and_one_total() {
+        let policy = include_str!("split.nft");
+        for name in DENIALS {
+            assert_eq!(
+                policy.matches(&format!("counter deny_{name} {{}}")).count(),
+                1
+            );
+            assert!(policy.contains(&format!(
+                "counter name deny_{name} counter name refused drop"
+            )));
+        }
+        for rule in policy.lines().filter(|s| s.ends_with(" drop")) {
+            assert!(rule.ends_with("counter name refused drop"));
+            assert_eq!(rule.matches("counter name ").count(), 2);
+            let name = rule
+                .split_once("counter name ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(
+                name == "ssdp_blocked"
+                    || name
+                        .strip_prefix("deny_")
+                        .is_some_and(|x| DENIALS.contains(&x))
+            );
         }
     }
     #[test]
