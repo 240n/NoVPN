@@ -1,5 +1,7 @@
 //! All verdicts, including partial success, are decided here. The GUI
 //! only renders the result of this request and never switches a route.
+mod site;
+use crate::onward::Evidence;
 use serde_json::{json, Value};
 use std::io;
 use std::time::{Duration, Instant};
@@ -118,7 +120,7 @@ impl Failure {
             _ => Self::Tcp,
         }
     }
-    fn description(self) -> String {
+    pub(crate) fn description(self) -> String {
         match self {
             Self::Scope => "Группа не подтверждена",
             Self::Mark => "Неверная метка",
@@ -185,6 +187,9 @@ pub struct Attempt {
     pub dns_ms: Option<u64>,
     pub tcp_ms: Option<u64>,
     pub tls_ms: Option<u64>,
+    pub http_ms: Option<u64>,
+    pub http_sent: bool,
+    pub onward: Option<Evidence>,
     pub resolved: bool,
     pub queries: u32,
     result: Result<u16, Failure>,
@@ -198,6 +203,9 @@ impl Attempt {
             dns_ms: None,
             tcp_ms: None,
             tls_ms: None,
+            http_ms: None,
+            http_sent: false,
+            onward: None,
             resolved: false,
             queries: 0,
             result: Err(Failure::Deadline),
@@ -216,19 +224,37 @@ impl Attempt {
             Err(e) => e.description(),
         }
     }
-    fn detail(&self) -> Value {
-        json!({"target":self.target,"result":self.label(),"ok":self.result.is_ok(),"ms":self.elapsed,"dnsMs":self.dns_ms,"tcpMs":self.tcp_ms,"tlsMs":self.tls_ms,"device":self.device,"queries":self.queries})
+    fn http_code(&self) -> Option<u16> {
+        match self.result {
+            Ok(code @ 200..=599) | Err(Failure::Status(code @ 200..=599)) => Some(code),
+            _ => None,
+        }
+    }
+    pub fn permits_comparison(&self) -> bool {
+        self.tls_ms.is_some()
+            && self.http_ms.is_some()
+            && self.http_sent
+            && self.device.is_some()
+            && matches!(self.result, Err(Failure::Status(405 | 418 | 501)))
+    }
+    fn detail(&self, method: Option<&str>) -> Value {
+        json!({"target":self.target,"result":self.label(),"ok":self.result.is_ok(),"ms":self.elapsed,"dnsMs":self.dns_ms,"tcpMs":self.tcp_ms,"tlsMs":self.tls_ms,"device":self.device,"queries":self.queries,
+            "method":method, "httpMs":self.http_ms,"httpStatus":self.http_code(),
+            "httpSent":matches!(method,Some("HEAD" | "GET")).then_some(self.http_sent)})
     }
 }
 pub struct ResultRow {
     pub kind: Check,
     pub attempts: Vec<Attempt>,
+    // A follow-up uses the same address. It is not a DNS lookup or a failover.
+    pub get: Option<Attempt>,
 }
 impl ResultRow {
     pub fn new(kind: Check) -> Self {
         Self {
             kind,
             attempts: Vec::new(),
+            get: None,
         }
     }
     pub fn failed(kind: Check, error: Failure) -> Self {
@@ -237,9 +263,10 @@ impl ResultRow {
         Self {
             kind,
             attempts: vec![a],
+            get: None,
         }
     }
-    fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         self.attempts.iter().any(|a| a.result.is_ok())
     }
     fn partial(&self) -> bool {
@@ -286,7 +313,8 @@ pub fn unavailable(mode: Mode, profile: &str, error: Failure) -> Value {
     json!({"schema":1,"profile":profile,"mode":mode.label(),"severity":"error","title":error.description(),
     "reason":"Выбранный путь нельзя подтвердить. Внешние проверки не выполнялись.","action":error.tip(),"rows":[],"attempts":[],"outputs":[],"elapsedMs":0})
 }
-fn decision(rows: &[ResultRow], mismatch: bool) -> (&'static str, String, String, String) {
+type Verdict = (&'static str, String, String, String);
+fn decision(rows: &[ResultRow], mismatch: bool) -> Verdict {
     let result = |s, t: &str, r: &str, a: &str| (s, t.to_owned(), r.to_owned(), a.to_owned());
     let by = |k| rows.iter().find(|r| r.kind == k);
     if mismatch {
@@ -300,12 +328,16 @@ fn decision(rows: &[ResultRow], mismatch: bool) -> (&'static str, String, String
     let public: Vec<_> = rows.iter().filter(|r| r.kind != Check::Resolver).collect();
     if let Some(error) = public
         .iter()
-        .flat_map(|r| &r.attempts)
+        .flat_map(|r| r.attempts.iter().chain(&r.get))
         .filter_map(|a| a.result.err())
         .find(|why| {
             matches!(
                 why,
-                Failure::Scope | Failure::Mark | Failure::Binding | Failure::Tunnel
+                Failure::Scope
+                    | Failure::Mark
+                    | Failure::Binding
+                    | Failure::Tunnel
+                    | Failure::Route
             )
         })
     {
@@ -319,6 +351,7 @@ fn decision(rows: &[ResultRow], mismatch: bool) -> (&'static str, String, String
     if public.iter().any(|r| {
         r.attempts
             .iter()
+            .chain(&r.get)
             .any(|a| a.result == Err(Failure::Deadline))
     }) {
         return result(
@@ -361,7 +394,11 @@ fn decision(rows: &[ResultRow], mismatch: bool) -> (&'static str, String, String
             r.error().tip(),
         );
     }
-    if let Some(r) = public.iter().find(|r| !r.ok()) {
+    let website = by(Check::Site).and_then(site::decision);
+    if let Some(verdict @ ("warning" | "error", ..)) = website {
+        return verdict;
+    }
+    if let Some(r) = public.iter().find(|r| !r.ok() && r.kind != Check::Site) {
         let why = r.error();
         let (severity, title) = match r.kind {
             Check::Content => ("warning", "Связь со Steam есть, загрузки не подтверждены"),
@@ -404,6 +441,9 @@ fn decision(rows: &[ResultRow], mismatch: bool) -> (&'static str, String, String
             "Менять правило не требуется. Конкретный сервер выбирает сам клиент Steam.",
         );
     }
+    if let Some(verdict) = website {
+        return verdict;
+    }
     result(
         "ok",
         "Все проверенные службы ответили",
@@ -429,7 +469,14 @@ pub fn build(
     });
     let (severity, title, reason, action) = decision(&rows, mismatch);
     let unknown = observed.is_empty() || observed.iter().any(|d| d == "Другой интерфейс");
-    let (severity, title, reason, action) = if unknown && severity == "ok" {
+    let (severity, title, reason, action) = if unknown && severity == "ok" && profile == "host" {
+        (
+            "warning",
+            title,
+            format!("{reason} Счётчики не подтвердили интерфейс проверки."),
+            "Проверьте службу статистики и повторите тест.".to_owned(),
+        )
+    } else if unknown && severity == "ok" {
         (
             "warning",
             "Службы ответили, выход не подтверждён".to_owned(),
@@ -453,6 +500,21 @@ pub fn build(
     let mut attempts = Vec::new();
     for row in &rows {
         let last = row.attempts.last();
+        let method = match row.kind {
+            Check::Resolver => None,
+            Check::Online => Some("WebSocket"),
+            _ => Some("HEAD"),
+        };
+        attempts.extend(row.attempts.iter().map(|a| a.detail(method)));
+        if row.kind == Check::Site {
+            if let Some(head) = last.filter(|a| a.tls_ms.is_some()) {
+                site::rows(&mut list, mode, head, row.get.as_ref());
+                if let Some(get) = &row.get {
+                    attempts.push(get.detail(Some("GET")));
+                }
+                continue;
+            }
+        }
         let status = if row.partial() {
             "warning"
         } else if row.ok() {
@@ -462,10 +524,17 @@ pub fn build(
         };
         let ms = row.attempts.iter().map(|a| a.elapsed).sum::<u64>();
         list.push(json!({"title":row.kind.name(),"path":mode.path(),"status":status,"result":row.label(),"ms":ms,"device":last.and_then(|a|a.device.as_ref())}));
-        attempts.extend(row.attempts.iter().map(Attempt::detail));
     }
-    json!({"schema":1,"profile":profile,"mode":mode.label(),"severity":severity,"title":title,"reason":reason,"action":action,"rows":list,"attempts":attempts,"outputs":observed,"elapsedMs":elapsed.as_millis() as u64})
+    let mut report = json!({"schema":1,"profile":profile,"mode":mode.label(),"severity":severity,"title":title,"reason":reason,"action":action,"rows":list,"attempts":attempts,"outputs":observed,"elapsedMs":elapsed.as_millis() as u64});
+    if profile == "host" && !mismatch {
+        if let Some(row) = rows.iter().find(|r| r.kind == Check::Site) {
+            site::annotate(&mut report, row, mode);
+        }
+    }
+    report
 }
 
+#[cfg(test)]
+mod site_tests;
 #[cfg(test)]
 mod tests;

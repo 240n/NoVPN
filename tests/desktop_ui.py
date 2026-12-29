@@ -319,7 +319,7 @@ def game_alerts():
     print("Steam mismatch, explicit overrides, transient startup and notification deduplication passed")
 
 
-def main(exercise_window=exercise):
+def main(exercise_window=exercise, setup=None, start_joy=False):
     game_alerts()
     directory = home / "shared/applications"
     directory.mkdir(parents=True)
@@ -339,6 +339,8 @@ def main(exercise_window=exercise):
     steam = home / ".local/share/Steam/steamapps"
     steam.mkdir(parents=True)
     (steam / "appmanifest_42.acf").write_text('"appid" "42"\n"name" "Test game"\n')
+    if setup:
+        setup(steam)
     outcome = []
 
     def runner():
@@ -406,7 +408,7 @@ def main(exercise_window=exercise):
             )
         )
         qInstallMessageHandler(qt_log)
-        manager.main()
+        manager.main(start_joy=start_joy)
     assert outcome and not messages, messages
 
 

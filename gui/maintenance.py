@@ -96,8 +96,33 @@ def _shortcuts(client):
     return tx, modes
 
 
+def _steam_dir(client):
+    root = client.auto.parent if client.auto.is_absolute() else client.home / ".config"
+    if ".." in root.parts:
+        raise ValueError("Проверьте путь к настройкам Steam.")
+    return root / "novpn-joy"
+
+
+def _steam_files(client):
+    folder = _steam_dir(client)
+    if not os.path.lexists(folder):
+        return
+    _directory(folder)
+    meta = folder.lstat()
+    if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        raise ValueError("Проверьте права каталога " + str(folder))
+    for path in folder.iterdir():
+        if path.name != "steam.conf" and not re.fullmatch(r"\.steam-[0-9]+-[0-9]+", path.name):
+            continue
+        meta = path.lstat()
+        if (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.getuid()
+                and not meta.st_mode & 0o077 and meta.st_size <= 41_100):
+            yield path
+
+
 def _purge_files(client, archive, tx):
     """Never recurse through the home directory. Unknown files are reported."""
+    yield from _steam_files(client)
     for path in (archive.log, archive.profiles, archive.prefs):
         if path.is_file() and not path.is_symlink():
             yield path
@@ -204,7 +229,7 @@ def _clean(client, files, tx, lock):
     except OSError:
         remaining.add(str(client.state / "rules.lock"))
     for directory in (client.state / "shortcuts", client.state / "backups", client.state,
-                      client.games, client.games.parent, _records(client)):
+                      client.games, client.games.parent, _records(client), _steam_dir(client)):
         try:
             _directory(client.state)
             _directory(client.games.parent)

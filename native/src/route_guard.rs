@@ -58,10 +58,22 @@ table inet novpn {{
     set via6 {{ type ipv6_addr; flags interval; auto-merge; }}
     chain output {{
         type route hook output priority mangle - 10; policy accept;
+        meta mark 0x4a420004-0x4a420007 return
+        # A missing zone must never let a direct lookup claim a system DNS tuple.
+        meta mark {mark:#x} udp dport 53 oifname "lo" ip daddr {{ 127.0.0.53, 127.0.0.55, 127.0.0.56, 127.0.0.57 }} ct zone != {{ 0x4e54, 0x4e55 }} counter drop
         ct mark {mark:#x} meta mark set ct mark return
         jump session
     }}
     chain session {{
+    }}
+    # Classify outbound UDP questions before conntrack. Reuse the
+    # existing socket/cgroup policy, including --dns=system. At this
+    # stage there is no connection mark. The normal output hook still
+    # commits it after the private resolver has selected its zone.
+    chain local_classify {{
+        type filter hook output priority raw - 3; policy accept;
+        udp dport 53 oifname "lo" ip daddr 127.0.0.53 meta mark != 0x4a420004-0x4a420007 jump session
+        udp dport 53 oifname != "lo" meta mark != 0x4a420004-0x4a420007 jump session
     }}
     chain nat_post {{
         type nat hook postrouting priority srcnat; policy accept;
@@ -127,14 +139,36 @@ pub fn render(op: &OsStr, mark: &OsStr, iface: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn only_a_marked_flow_on_an_unexpected_device_can_be_dropped() {
+    fn only_direct_flows_can_be_dropped() {
         let s = transaction("create", "8228", "eth0", "2.21.0.0/16\n2001:db8::1/128\n").unwrap();
         assert!(s.contains("oifname @uplink goto direct_mss"));
         assert!(s.contains("meta mark 0x2024 goto direct_guard"));
         assert!(s.contains("ct mark 0x2024 goto direct_guard"));
         assert!(s.contains("via4 { 2.21.0.0/16 }") && s.contains("via6 { 2001:db8::1/128 }"));
         assert!(s.contains("ip6 daddr @via6 return\n        counter drop"));
-        assert_eq!(s.matches("drop").count(), 1);
+        assert_eq!(s.matches("drop").count(), 2);
+    }
+
+    #[test]
+    fn unzoned_direct_udp_cannot_taint_a_system_dns_tuple() {
+        let s = transaction("create", "0x9999", "wan0", "").unwrap();
+        let hook = s
+            .split("chain output {")
+            .nth(1)
+            .unwrap()
+            .split("chain session {")
+            .next()
+            .unwrap();
+        let guard = hook.find(r#"meta mark 0x9999 udp dport 53 oifname "lo" ip daddr { 127.0.0.53, 127.0.0.55, 127.0.0.56, 127.0.0.57 } ct zone != { 0x4e54, 0x4e55 } counter drop"#).unwrap();
+        assert!(guard > hook.find("meta mark 0x4a420004-0x4a420007 return").unwrap());
+        assert!(
+            guard
+                < hook
+                    .find("ct mark 0x9999 meta mark set ct mark return")
+                    .unwrap()
+        );
+        assert!(guard < hook.find("jump session").unwrap());
+        assert_eq!(hook.matches("drop").count(), 1);
     }
 
     #[test]
@@ -143,6 +177,25 @@ mod tests {
         assert!(!s.contains("chain") && !s.contains("delete"));
         assert_eq!(s.matches("flush set").count(), 3);
         assert!(s.contains("uplink { \"wan-1.42\" }"));
+    }
+
+    #[test]
+    fn shared_stub_and_external_dns_use_early_classification() {
+        let s = transaction("create", "0x9999", "wan0", "").unwrap();
+        let raw = s
+            .split("chain local_classify {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(raw.contains("hook output priority raw - 3"));
+        assert!(raw.contains("udp dport 53 oifname \"lo\" ip daddr 127.0.0.53 meta mark != 0x4a420004-0x4a420007 jump session"));
+        assert!(raw.contains(
+            "udp dport 53 oifname != \"lo\" meta mark != 0x4a420004-0x4a420007 jump session"
+        ));
+        assert_eq!(raw.matches("jump session").count(), 2);
+        assert!(!raw.contains("set ") && !raw.contains("ct mark"));
     }
 
     #[test]

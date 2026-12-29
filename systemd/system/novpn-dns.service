@@ -9,7 +9,7 @@ Type=exec
 DynamicUser=yes
 User=novpn-dns
 ExecStartPre=/usr/bin/dnsmasq --test --conf-file=/run/novpn/dns.conf
-ExecStart=/usr/bin/dnsmasq --keep-in-foreground --pid-file --conf-file=/run/novpn/dns.conf
+ExecStart=/usr/local/lib/novpn/novpn-core dns serve
 ExecStartPost=+/usr/local/lib/novpn/novpn-dns-rules
 ExecStopPost=-+/usr/local/lib/novpn/novpn-core dns stopped
 Restart=on-failure

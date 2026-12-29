@@ -17,3 +17,7 @@ __pycache__/
 
 /native/diagnose/target/
 /native/novpn-diagnose
+
+/results/
+/native/split/target/
+/native/split/SHA256SUMS

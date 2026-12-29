@@ -37,10 +37,13 @@ if not zipfile.is_zipfile(sys.argv[0]):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import diagnostics as diag
 import game_state
+import route_meter
+import joy
 import integrity
 import maintenance
 import network as routing
 import updates
+import update_exit
 from library import Library, difference, load_backup, network_values, pack
 from monitor import BrowserAlerts, LiveMeter, browser_sample
 from rules import (
@@ -49,6 +52,8 @@ from rules import (
     Rules,
     category_choices,
     check_torrent,
+    executable_rules,
+    executable_rules_available,
     config,
     read,
     refresh_menus,
@@ -102,7 +107,7 @@ PIN = resource("installer.sha256").decode().strip() if zipfile.is_zipfile(sys.ar
 def restored_view(args, tray):
     """These one-shot arguments contain no paths, commands or update actions."""
     if (len(args) != 4 or args[:2] != ["--after-update", VERSION]
-            or args[2] not in tuple("012345678") or args[3] not in ("window", "tray", "minimized")):
+            or args[2] not in {str(n) for n in range(11)} or args[3] not in ("window", "tray", "minimized")):
         return None
     return int(args[2]), "window" if args[3] == "tray" and not tray else args[3]
 
@@ -120,7 +125,7 @@ def installed_manager_proof(tag):
 def restart_arguments(tag, proof, page, view):
     updates.version(tag)
     path = Path(integrity.USER_MANAGER)
-    if (type(page) is not int or page not in range(9) or view not in ("window", "tray", "minimized")
+    if (type(page) is not int or page not in range(11) or view not in ("window", "tray", "minimized")
             or updates.installed() != tag or not proof or integrity.fixed_issue(path, proof)
             or not os.access(path, os.X_OK)):
         raise ValueError("Не удалось подтвердить установленный менеджер.")
@@ -149,9 +154,55 @@ def connection_binary():
     return None
 
 
+def encrypted_dns_available():
+    return CORE.is_file() and diag.DIAGNOSE.is_file() and (
+        "ExecStart=/usr/local/lib/novpn/novpn-core dns serve"
+        in read(Path("/etc/systemd/system/novpn-dns.service")).splitlines()
+    )
+
+
+def adapter_dns_available():
+    return encrypted_dns_available() and (
+        diag.output(str(CORE), "--supports-adapter-dns", timeout=2) == "adapter-dot-v1"
+    )
+
+
+def happ_dns_available():
+    return diag.output(str(CORE), "--supports-happ-dns", timeout=2) == "happ-dot-v1"
+
+
+def import_happ():
+    # Runs in the manager user's session. Never pass the profile to pkexec.
+    if not adapter_dns_available() or not happ_dns_available():
+        raise ValueError("Для импорта обновите системную часть NoVPN.")
+    error = "Не удалось импортировать правила Happ. Проверьте выбранный профиль или укажите домены вручную."
+    try:
+        proc = sp.run([str(diag.DIAGNOSE), "--happ-dns-rules"], stdin=sp.DEVNULL,
+                      stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=12)
+        if proc.returncode or len(proc.stdout) > 66000:
+            raise ValueError(error)
+        data = json.loads(proc.stdout)
+        rules = routing.happ_domains(data["rules"])
+        if (
+            not rules or rules != data["rules"] or type(data["count"]) is not int
+            or data["count"] != len(rules.split())
+            or type(data["hasIp"]) is not bool or type(data["geo"]) is not bool
+        ):
+            raise ValueError(error)
+        return dict(rules=rules, count=data["count"], hasIp=data["hasIp"], geo=data["geo"])
+    except (OSError, sp.SubprocessError, ValueError, RecursionError, KeyError, TypeError):
+        raise ValueError(error) from None
+
+
 def network_settings():
     data = network_values()
+    data.setdefault("happDns", False)
+    data.setdefault("happDirect", "")
     data["compatible"] = available_network()
+    data["canAdapterDns"] = adapter_dns_available()
+    data["canHappDns"] = data["canAdapterDns"] and happ_dns_available()
+    data["happState"] = diag.happ_link() if data["canHappDns"] and data["happDns"] else "unknown"
+    data["dnsNeedsMark"] = config().get("BPF", "1") != "1"
     data["interfaces"] = []
     data["records"] = []
     try:
@@ -195,7 +246,28 @@ def apply_network(values):
         "--domains",
         domains,
     ]
-    result = sp.run(args, text=True, capture_output=True, stdin=sp.DEVNULL)
+    # Old backups must not silently expand an app-specific preference to
+    # every direct lookup. The UI only sends an explicit adapter change.
+    if "dnsTls" in values:
+        raise ValueError("Используйте общую настройку «Защищённый DNS».")
+    if "adapterDnsTls" in values:
+        if type(values["adapterDnsTls"]) is not bool:
+            raise ValueError("Укажите режим шифрования DNS на адаптере.")
+        if not adapter_dns_available():
+            raise ValueError("Для шифрования DNS на адаптере обновите системную часть NoVPN.")
+        args.extend(["--dns-tls", "0", "--adapter-dns-tls", str(int(values["adapterDnsTls"]))])
+    if "happDns" in values or "happDirect" in values:
+        if type(values.get("happDns")) is not bool or "adapterDnsTls" not in values:
+            raise ValueError("Укажите обе настройки защищённого DNS.")
+        if values["happDns"] and not values["adapterDnsTls"]:
+            raise ValueError("Для разделения DNS включите защищённый DNS на адаптере.")
+        if not happ_dns_available():
+            raise ValueError("Для разделения DNS обновите системную часть NoVPN.")
+        rules = routing.happ_domains(values.get("happDirect"))
+        args.extend(["--happ-dns", str(int(values["happDns"])), "--happ-rules-stdin"])
+        result = sp.run(args, text=True, capture_output=True, input=rules)
+    else:
+        result = sp.run(args, text=True, capture_output=True, stdin=sp.DEVNULL)
     if result.returncode:
         if result.returncode in (126, 127):
             raise ValueError("Нет подтверждения администратора. Настройки не применены.")
@@ -233,6 +305,9 @@ def game_alerts(entries, old, starting=None, recent=None):
                     "Часть запусков Steam не проверена. Откройте «Активность» → «Запуски Steam»."
                 )
         for row in snapshot["rows"]:
+            # The host observer cannot infer the route inside a split session.
+            if route_meter.SESSION.fullmatch(row.get("path", "")) and row.get("status") in ("shared","system","inherited"):
+                continue
             appid = row["appid"]
             game = entries.get(appid, {})
             status = row["status"]
@@ -300,7 +375,7 @@ def game_alerts(entries, old, starting=None, recent=None):
 
 
 class DesktopInstance(QObject):
-    """Only one window and tray registration per login, portable or installed.
+    """The ZIP and installed window share a lock. Isolate explicit lab runs.
 
     The private socket accepts no commands or paths. Connecting only asks the
     primary instance to show itself. QLockFile arbitrates simultaneous starts
@@ -309,7 +384,7 @@ class DesktopInstance(QObject):
 
     activated = Signal()
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, portable=False):
         super().__init__(parent)
         runtime = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
         if not runtime:
@@ -323,8 +398,9 @@ class DesktopInstance(QObject):
             or perms.st_mode & 0o077
         ):
             raise OSError("Проверьте права на каталог сеанса.")
-        self.name = str(folder / "novpn-manager.sock")
-        self.lock = QLockFile(str(folder / "novpn-manager.lock"))
+        name = "novpn-joy-manager" if portable else "novpn-manager"
+        self.name = str(folder / (name + ".sock"))
+        self.lock = QLockFile(str(folder / (name + ".lock")))
         self.lock.setStaleLockTime(0)
         self.server = QLocalServer(self)
         self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -372,17 +448,21 @@ class Manager(QObject):
     restartRequested = Signal(str, object)
     job = Signal(str, bool)
 
-    def __init__(self, icons):
+    def __init__(self, icons, *, portable=False):
         super().__init__()
+        self.portable = portable
         self.icons = icons
         self.rules = Rules(resource("steam-bridge"))
         self.library = Library(self.rules.state)
         self.meter = LiveMeter()
+        self.session_meter = False
+        self.last_meter = None
         self.meter_lock = threading.Lock()
         self.connection_cancel = threading.Event()
         self.removed = False
         self.review = None
         self.repair_tag = None
+        self.update_review = None
         self.active = False
         self.jobs = set()
         self.imported = None
@@ -402,7 +482,11 @@ class Manager(QObject):
         self.periodic = QTimer(self)
         self.periodic.setInterval(6 * 3600 * 1000)
         self.periodic.timeout.connect(self.check_periodic)
-        self.periodic.start()
+        # No background GitHub traffic from the private window.
+        self.joy_stamp = None
+        self.joy_recorded = False
+        self.joy_watch = QFileSystemWatcher(self)
+        self.joy_watch.directoryChanged.connect(self.joy_changed)
         self.changes = QFileSystemWatcher(self)
         self.settle = QTimer(self)
         self.settle.setSingleShot(True)
@@ -413,7 +497,6 @@ class Manager(QObject):
         self.watcher = QTimer(self)
         self.watcher.setInterval(30000)
         self.watcher.timeout.connect(self.watch_games)
-        self.watcher.start()
         self.browsers = BrowserAlerts()
         self.browser_dir = (
             Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation))
@@ -426,9 +509,37 @@ class Manager(QObject):
         self.browser_settle.timeout.connect(self.check_browsers)
         self.browser_repeat = False
         self.watcher.timeout.connect(self.check_browsers)
-        QTimer.singleShot(5000, self.check_periodic)
-        QTimer.singleShot(1500, self.watch_games)
-        QTimer.singleShot(0, self.check_browsers)
+        # The installed manager owns the shared events.json and desktop
+        # notifications. Running another game/browser observer here would
+        # duplicate work and append the same alerts twice to that journal.
+        if not self.portable:
+            self.watcher.start()
+            QTimer.singleShot(1500, self.watch_games)
+            QTimer.singleShot(0, self.check_browsers)
+
+    def joy_changed(self, *_):
+        # Game decision files are read with the live meter. Only rescan the
+        # library on a transition of the session itself.
+        if self.joy_recorded and (joy.RUNTIME / "session").is_file():
+            return
+        self.joy_stamp = None
+        self.emit("joyChanged")
+
+    def joy_task(self, kind, args):
+        if self.jobs.intersection(joy.JOBS):
+            return
+        if self.jobs.intersection({"apply", "configure", "install", "maintenance", "connection", "compare"}):
+            self.emit(kind, error="Дождитесь окончания других операций.")
+            return
+        ids = joy.games_for(self.rules.entries)
+        approval, self.joy_stamp = self.joy_stamp, None
+        if kind == "joySet":
+            self.work(kind, lambda: joy.change(ids, args))
+            return
+        if kind != "joyPlan" and (not approval or approval != args.get("stamp") or args.get("confirmed") is not True):
+            self.emit(kind, error=joy.STALE)
+            return
+        self.work(kind, lambda: joy.perform(kind, ids, None, approval))
 
     def emit(self, kind, **values):
         self.delivered.emit(kind, values)
@@ -496,6 +607,9 @@ class Manager(QObject):
         self.emit(
             "list",
             categories=categories,
+            integratedBuild=joy.INSTALLED,
+            installerWindow=bool(PIN) and not joy.INSTALLED,
+            executableRules=executable_rules_available(),
             strictProblem=strict_support(),
             apps=apps,
             games=games,
@@ -536,6 +650,22 @@ class Manager(QObject):
     def finish(self, kind, result):
         self.jobs.discard(kind)
         self.job.emit(kind, False)
+        if kind == "updatePlan":
+            self.update_review = result.get("review")
+            self.delivered.emit(kind,self.update_review.display() if self.update_review else result)
+            return
+        if kind in joy.JOBS:
+            if kind == "joyPlan":
+                self.joy_stamp = result.get("stamp")
+                self.joy_recorded = bool(result.get("recorded"))
+                location = str(joy.RUNTIME)
+                watching = location in self.joy_watch.directories()
+                if result.get("active") and not watching and joy.RUNTIME.is_dir():
+                    self.joy_watch.addPath(location)
+                elif watching and not result.get("active"):
+                    self.joy_watch.removePath(location)
+            self.delivered.emit(kind, result)
+            return
         if kind in ("integrity", "removalPlan", "maintenance"):
             if kind == "removalPlan":
                 self.review = result if result.get("token") else None
@@ -551,6 +681,9 @@ class Manager(QObject):
             self.delivered.emit(kind, result)
             return
         if self.removed or "maintenance" in self.jobs:
+            return
+        if kind == "fileRules":
+            self.delivered.emit(kind, result)
             return
         if kind == "connection":
             # Never write an entered host or raw probe failure to the journal.
@@ -635,7 +768,7 @@ class Manager(QObject):
             self.notified = result["tag"]
             self.notify.emit("Доступно обновление NoVPN " + self.notified)
         if kind == "meter":
-            if self.browsers.traffic(result):
+            if not self.session_meter and self.browsers.traffic(result):
                 self.show_browsers()
             for row in result.get("launches", []):
                 game = self.rules.entries.get(row["appid"], {})
@@ -671,7 +804,7 @@ class Manager(QObject):
                 self.settle.start()
 
     def watch_games(self):
-        if self.removed or "maintenance" in self.jobs:
+        if self.portable or self.removed or "maintenance" in self.jobs:
             return
         if not self.changes.directories() and game_state.RUNTIME.is_dir():
             self.changes.addPath(str(game_state.RUNTIME))
@@ -717,7 +850,7 @@ class Manager(QObject):
             if self.browser_dir.is_symlink() or details.st_uid != os.getuid() or details.st_mode & 0o077:
                 self.emit("browsers", rows=[], unavailable=True)
                 return
-            if str(self.browser_dir) not in self.browser_events.directories():
+            if not self.portable and str(self.browser_dir) not in self.browser_events.directories():
                 self.browser_events.addPath(str(self.browser_dir))
             if not any(self.browser_dir.iterdir()):
                 self.browser_repeat = False
@@ -732,14 +865,14 @@ class Manager(QObject):
 
     def show_browsers(self):
         self.emit("browsers", rows=list(self.browsers.rows.values()), unavailable=False)
-        if self.browsers.rows and self.library.preferences().get("browserAlerts", True):
+        if not self.portable and self.browsers.rows and self.library.preferences().get("browserAlerts", True):
             for msg in self.browsers.messages():
                 self.library.event(msg)
                 self.notify.emit(msg)
 
     def github_busy(self):
         return self.login is not None or not self.jobs.isdisjoint(
-            {"install", "release", "periodic", "download", "signature"}
+            {"install", "updatePlan", "release", "periodic", "download", "signature"}
         )
 
     def apply(self, changes):
@@ -765,7 +898,7 @@ class Manager(QObject):
             refresh_menus(self.rules.local)
         if imported:
             return dict(
-                message="Правила и профили восстановлены. Проверьте сетевые параметры в разделе «Сеть».",
+                message="Правила и профили восстановлены. Проверьте сетевые параметры в разделе «Настройки».",
                 draft=imported["network"],
             )
         if 3 in changes.values():
@@ -773,6 +906,21 @@ class Manager(QObject):
                 message="Сохранено. Закройте торрент-клиент в трее и запустите его заново из меню. Проверьте раздел «Активность»."
             )
         if any(k.isdecimal() for k in changes):
+            if (Path("/run/novpn") / f"apps-{os.getuid()}.sock").is_socket():
+                try:
+                    if joy.preference()["enabled"]:
+                        report = joy.call("steam-sync")
+                        if report.get("available"):
+                            status = report.get("state")
+                            if status == "on":
+                                return dict(message="Правила сохранены. Полностью закройте Steam и откройте его обычным способом.")
+                            if status == "dns-down":
+                                return dict(message="Правила сохранены. DNS Steam недоступен. Проверьте разделение до запуска игры.")
+                            if status in {"waiting", "degraded"}:
+                                return dict(message="Правила сохранены. Дождитесь восстановления сети перед запуском Steam.")
+                            return dict(message="Правила сохранены. Проверьте состояние разделения Steam.")
+                except (ValueError, OSError):
+                    return dict(message="Правила сохранены. Перед запуском игры проверьте разделение Steam в разделе «Дополнительно».")
             return dict(message="Готово. Перезапустите Steam через NoVPN, затем откройте игру.")
         return dict(message="Готово. Полностью закройте и заново запустите изменённые приложения.")
 
@@ -857,8 +1005,12 @@ class Manager(QObject):
             if not self.active:
                 self.meter.close()
                 return
-            data = self.meter.poll()
-            if not self.active:
+            single = self.session_meter
+            if single != self.last_meter:
+                self.meter.close()
+                self.last_meter = single
+            data = self.meter.poll_session(joy.UNIT + ".service") if single else self.meter.poll()
+            if not self.active or single != self.session_meter:
                 self.meter.close()
                 return
             return data
@@ -875,6 +1027,24 @@ class Manager(QObject):
             if kind == "exit" and self.removed:
                 self.exitApproved.emit()
             return
+        if kind == "pickFile":
+            path, _ = QFileDialog.getOpenFileName(None, "Выберите исполняемый файл", str(Path.home()))
+            if path:
+                self.emit("pickedFile", path=path)
+            return
+        if kind == "fileRules":
+            action, path = args.get("action"), args.get("path", "")
+            self.work(kind, lambda: executable_rules(action, path))
+            return
+        if kind in joy.JOBS:
+            self.joy_task(kind, args)
+            return
+        if kind == "cancelUpdatePlan":
+            self.update_review = None
+            return
+        if kind in ("apply", "configure", "install", "updatePlan", "repairFiles", "removeSystem") and (
+                self.jobs.intersection({"joyCheck", "joyStart", "joySet"}) or joy.RUNTIME.is_dir()):
+            raise ValueError("Дождитесь окончания проверки или завершите сеанс Steam через меню «Выход».")
         if kind in ("integrity", "removalPlan", "repairFiles", "removeSystem"):
             if self.github_busy() or self.jobs.intersection(
                     {"install", "apply", "configure", "connection", "compare", "integrity", "removalPlan"}):
@@ -924,8 +1094,10 @@ class Manager(QObject):
                 return
             self.work(kind, lambda: diag.compare(args["action"], args["target"]))
         elif kind == "meter":
-            if args["active"] and not self.active:
+            single = args.get("session") is True
+            if args["active"] and not single and (not self.active or self.session_meter):
                 self.check_browsers()
+            self.session_meter = single
             self.active = args["active"]
             self.work(kind, self.meter_job)
         elif kind == "browsers":
@@ -942,6 +1114,10 @@ class Manager(QObject):
                 self.login.setProperty("cancelled", True)
                 self.login.terminate()
         elif kind == "preference":
+            if args["key"] == "closeOnUpdate":
+                if type(args["value"]) is not bool or "install" in self.jobs:
+                    raise ValueError("Дождитесь окончания обновления.")
+                self.update_review = None
             self.library.preferences_set(args["key"], args["value"])
             self.emit("prefs", prefs=self.library.preferences())
         elif kind == "hide":
@@ -955,6 +1131,8 @@ class Manager(QObject):
             self.imported = None
         elif self.jobs.intersection({"apply", "configure", "install"}):
             raise ValueError("Дождитесь сохранения изменений.")
+        elif kind == "happImport":
+            self.work(kind, import_happ)
         elif kind == "torrentCheck":
             self.work(kind, check_torrent)
         elif kind == "group":
@@ -999,14 +1177,14 @@ class Manager(QObject):
                 self.message("Копия сохранена в " + str(dest))
         elif kind == "restore":
             self.restore(args.get("key", ""))
-        elif kind in ("install", "download", "signature"):
-            if kind == "install" and self.jobs.intersection({"integrity", "connection", "compare", "removalPlan"}):
+        elif kind in ("install", "updatePlan", "download", "signature"):
+            if kind in ("install","updatePlan") and self.jobs.intersection({"integrity", "connection", "compare", "removalPlan"}):
                 raise ValueError("Дождитесь окончания проверки.")
             if self.github_busy():
                 return
             self.sync_installation()
             release = self.release
-            local = kind == "install" and args.get("local")
+            local = kind in ("install","updatePlan") and args.get("local") is True
             if not local and kind != "signature" and release and not release["newer"]:
                 return
             if not local and (not release or release["tag"] != args.get("tag")
@@ -1031,14 +1209,39 @@ class Manager(QObject):
                 self.work(kind, download)
                 return
 
+            target=(VERSION if local else release["tag"],None if local else release["accountId"],updates.installed())
+            auto=bool(target[2]) and self.library.preferences().get("closeOnUpdate") is True
+            if kind == "updatePlan":
+                if not auto:
+                    raise ValueError(update_exit.STALE)
+                self.update_review=None
+                self.work(kind,lambda: {"review":update_exit.Review(target)})
+                return
+            reviewed,self.update_review=self.update_review,None
+            if auto:
+                if not reviewed:
+                    raise ValueError(update_exit.STALE)
+                reviewed.approved(target,args.get("review"))
+            elif "review" in args:
+                raise ValueError(update_exit.STALE)
+
             def update():
                 def backup():
                     self.library.backup(self.rules.entries)
 
+                def close():
+                    if (self.library.preferences().get("closeOnUpdate") is not True
+                            or updates.installed()!=target[2]):
+                        raise ValueError(update_exit.STALE)
+                    self.delivered.emit("waitingForApps",{})
+                    reviewed.close()
+                    self.delivered.emit("appsClosed",{})
+
+                options={"before_replace":close} if auto else {}
                 if local:
-                    tag = updates.install_local(INSTALLER, PIN, VERSION, backup)
+                    tag = updates.install_local(INSTALLER, PIN, VERSION, backup,**options)
                 else:
-                    tag = updates.install_release(VERSION, release, backup)
+                    tag = updates.install_release(VERSION, release, backup,**options)
                 # Failure to verify the new window must not be reported
                 # as an installation failure or close the working window.
                 try:
@@ -1068,12 +1271,12 @@ class Manager(QObject):
         self.meter.close()
 
 
-def main():
+def main(start_joy=False):
     if os.geteuid() == 0:
         sys.exit("Откройте NoVPN от обычного пользователя без sudo.")
     app = QApplication(sys.argv)
     try:
-        instance = DesktopInstance(app)
+        instance = DesktopInstance(app, portable=start_joy)
         if not instance.acquire():
             return 0
     except OSError as exc:
@@ -1083,12 +1286,12 @@ def main():
     # QMenu in the tray. Both the title bar and the tray use one exit path.
     app.setQuitOnLastWindowClosed(False)
     try:
-        return desktop(app, instance)
+        return desktop(app, instance, start_joy)
     finally:
         instance.close()
 
 
-def desktop(app, instance):
+def desktop(app, instance, start_joy=False):
     if not QIcon.themeName():
         QIcon.setThemeSearchPaths(
             [str(Path.home() / ".local/share/icons"), "/usr/local/share/icons", "/usr/share/icons"]
@@ -1097,8 +1300,6 @@ def desktop(app, instance):
         QIcon.setFallbackThemeName("hicolor")
     app.setApplicationName("NoVPN")
     app.setApplicationVersion(VERSION)
-    if Path("/usr/local/share/applications/novpn-manager.desktop").is_file():
-        app.setDesktopFileName("novpn-manager")
     QQuickStyle.setStyle("Basic")
     logo = QPixmap()
     logo.loadFromData(resource("logo.svg"), "SVG")
@@ -1106,18 +1307,22 @@ def desktop(app, instance):
     engine = QQmlApplicationEngine()
     icons = Icons()
     engine.addImageProvider("apps", icons)
-    manager = Manager(icons)
+    manager = Manager(icons, portable=start_joy)
     tray = QSystemTrayIcon(app.windowIcon(), app)
     context = engine.rootContext()
     context.setContextProperty("backend", manager)
-    has_tray = tray.isSystemTrayAvailable()
-    resume = restored_view(sys.argv[1:], has_tray)
+    # The installed manager owns its tray icon. A portable window must not
+    # create a second indistinguishable icon or wake the installed manager.
+    has_tray = not start_joy and tray.isSystemTrayAvailable()
+    resume = None if start_joy else restored_view(sys.argv[1:], has_tray)
     context.setContextProperty("hasTray", has_tray)
     context.setContextProperty("startHidden", bool(resume and resume[1] != "window"))
     engine.loadData(resource("Main.qml"), QUrl("qrc:/Main.qml"))
     if not engine.rootObjects():
         return 1
     window = engine.rootObjects()[0]
+    if start_joy:
+        window.setProperty("page", 9)
 
     def show(*_):
         window.showNormal()
@@ -1179,6 +1384,7 @@ def desktop(app, instance):
             ("Активность", 2),
             ("Диагностика", 3),
             ("Сеть", 4),
+            ("Дополнительно", 10),
             ("Обновления", 7),
         ]:
             menu.addAction(label, lambda checked=False, n=page: open_page(n))

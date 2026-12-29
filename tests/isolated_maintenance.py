@@ -227,7 +227,11 @@ PY
 mkdir -p "$HOME/.local/share/novpn/steam"
 printf 'vpn\n' >"$HOME/.local/share/novpn/steam/570"
 printf 'server=/lab.invalid/127.0.0.53\n' >>/etc/novpn-dns.conf
-sha256sum /etc/novpn.conf /etc/novpn-dns.conf "$HOME/.local/share/novpn/steam/570" >/tmp/settings
+# The 2.2.4 config predates the opt-in DNS settings. Require the exact old
+# bytes followed only by the four disabled defaults, both before and after repair.
+cp /etc/novpn.conf /tmp/migrated.conf
+printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n' >>/tmp/migrated.conf
+sha256sum /etc/novpn-dns.conf "$HOME/.local/share/novpn/steam/570" >/tmp/settings
 if [[ $1 == manager ]]; then
     mkdir /tmp/from-manager
     cp NoVPN-Linux.sh /tmp/from-manager/
@@ -235,6 +239,8 @@ if [[ $1 == manager ]]; then
 else
     bash NoVPN-Linux.sh --confirmed-state installed
 fi
+cmp /tmp/migrated.conf /etc/novpn.conf
+sha256sum -c /tmp/settings
 python3 -IB - "$tag" "$1" <<'PY'
 import sys, zipfile
 from pathlib import Path
@@ -262,7 +268,9 @@ result = integrity.check()
 assert result["tag"] == tag and result["signed"] and not result["rows"], result
 print("PASS 2.2.4 migration with offline recovery via", mode, "files", result["count"], flush=True)
 PY
+cmp /tmp/migrated.conf /etc/novpn.conf
 sha256sum -c /tmp/settings
+echo "PASS 2.2.4 exact config plus four disabled DNS defaults via $1"
 cmp NoVPN-Linux.sh /usr/local/lib/novpn/NoVPN-Linux.sh
 cmp NoVPN-Linux.sh.sig /usr/local/lib/novpn/NoVPN-Linux.sh.sig
 bash NoVPN-Linux.sh --uninstall --purge

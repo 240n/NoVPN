@@ -1,5 +1,7 @@
 //! One-shot network and session operations, CLI and socket-activated workers.
 //! Only the independent network and Steam observers run continuously.
+#[path = "../apps/mod.rs"]
+mod apps;
 #[path = "../assignments.rs"]
 mod assignments;
 mod browsers;
@@ -7,11 +9,19 @@ mod chromium;
 mod cli;
 mod config;
 mod dns;
+#[path = "../dns_mode.rs"]
+mod dns_mode;
+#[path = "../dns_policy.rs"]
+mod dns_policy;
+#[path = "../dns_tunnels.rs"]
+mod dns_tunnels;
 mod domains;
 mod engine;
 mod games;
 #[path = "../groups.rs"]
 mod groups;
+#[path = "../happ_rules.rs"]
+mod happ_rules;
 mod json;
 mod network;
 #[path = "../nft.rs"]
@@ -20,6 +30,7 @@ mod nft;
 mod open_flags;
 mod torrent;
 mod traffic;
+mod tunnel_owners;
 // net-watch also exposes render() as a standalone compatibility command.
 mod filter;
 mod policy;
@@ -75,6 +86,14 @@ pub fn invalid() -> io::Error {
 }
 
 fn run(args: &[OsString]) -> io::Result<()> {
+    if args == [OsStr::new("--supports-happ-dns")] {
+        println!("happ-dot-v1");
+        return Ok(());
+    }
+    if args == [OsStr::new("--supports-adapter-dns")] {
+        println!("adapter-dot-v1");
+        return Ok(());
+    }
     if args == [OsStr::new("--version")] {
         println!("NoVPN Core v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -102,6 +121,12 @@ fn run(args: &[OsString]) -> io::Result<()> {
     if cmd == "cli" {
         return cli::run(params);
     }
+    if cmd == "launch-encrypted-dns" || cmd == "launch-system-dns" {
+        return cli::start(params, Some(cmd == "launch-system-dns"));
+    }
+    if cmd == "dns-system" {
+        return torrent::mount_dns(params, true);
+    }
     if cmd == "torrent" {
         return torrent::run(params);
     }
@@ -111,10 +136,12 @@ fn run(args: &[OsString]) -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     let args = words.as_slice();
     match (cmd, args) {
+        ("apps", args) => apps::run(args),
         ("browsers", known) => browsers::report(known),
         ("network" | "route", _) => network::run(args),
         ("dispatcher", _) => network::dispatcher(args),
         ("dns", []) => dns::run(),
+        ("dns", ["serve"]) => dns::serve(),
         ("dns", ["stopped"]) => dns::stopped(),
         ("traffic", [account]) => traffic::serve(assignments::id(account).ok_or_else(invalid)?),
         ("watch", [account]) => {

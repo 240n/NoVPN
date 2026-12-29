@@ -1,6 +1,7 @@
 //! Unprivileged, one-shot Steam launch check. It never writes SO_MARK, loads
 //! BPF or sends traffic. exec keeps the launcher's PID, environment and group.
 mod assignments;
+mod dns_mode;
 mod launch;
 mod steam;
 mod via;
@@ -187,6 +188,26 @@ fn launch() -> io::Result<()> {
     let mut a: Vec<OsString> = env::args_os().collect();
     if let [helper, action, rest @ ..] = a.as_slice() {
         if action == "--steam" {
+            // A bridge left in a launcher's environment must never force
+            // an already classified Steam client into the direct-only
+            // legacy handshake. Keep the original argument bytes intact.
+            if env::var_os("NOVPN_ROUTE").as_deref() == Some(OsStr::new("direct"))
+                && read_mark(AF_INET, SOCK_DGRAM)? == Some(0x4a420004)
+            {
+                let mut shell = Command::new("/bin/sh");
+                if rest.len() == 1 {
+                    shell.arg("-c");
+                }
+                for key in [
+                    "NOVPN_ROUTE",
+                    "NOVPN_DNS",
+                    "NOVPN_STEAM_CLIENT",
+                    "SYSTEMD_NSS_RESOLVE_INTERFACE",
+                ] {
+                    shell.env_remove(key);
+                }
+                return Err(shell.args(rest).exec());
+            }
             a = steam::prepare(
                 helper,
                 rest,
@@ -242,6 +263,13 @@ fn launch() -> io::Result<()> {
                 .arg("--")
                 .arg(helper)
                 .args(["verify", "vpn"])
+                .arg(program.get_program())
+                .args(program.get_args())
+                .exec());
+        }
+        if dns_mode::inherited() {
+            return Err(Command::new("/usr/local/lib/novpn/novpn-core")
+                .arg("dns-system")
                 .arg(program.get_program())
                 .args(program.get_args())
                 .exec());

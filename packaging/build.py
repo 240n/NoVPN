@@ -33,11 +33,12 @@ systemd/system/novpn-network.service systemd/system/novpn-domains.service
 systemd/system/novpn-maintain.service systemd/system/novpn-resume.service
 systemd/user/novpn-anchor.service systemd/user/novpn.slice systemd/user/novpn-systemdns.slice
 """.split()
-FILES = sorted(set(FILES + build_gui.FILES + list(build_native.PROGRAMS)))
+FILES = sorted(set(FILES + build_gui.FILES + list(build_native.PROGRAMS) +
+                   list(integrity.extension()) + ["packaging/addon_install.py"]))
 
 
 def build_check(version, dest):
-    binary = build_native.compile_observer(version)
+    binary = build_native.payload(version, build_native.BINARY)
     buffer = io.BytesIO()
     buffer.write(build_gui.HEADER)
     with zipfile.ZipFile(buffer, "w") as bundle:
@@ -57,6 +58,8 @@ def build_check(version, dest):
 def build(version, dest):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", version):
         raise ValueError("Expected vMAJOR.MINOR.PATCH")
+    if version != (ROOT / "VERSION").read_text().strip():
+        raise ValueError("The release tag must match the repository VERSION.")
     raw = io.BytesIO()
     contents = {}
     for name in FILES:
@@ -69,7 +72,8 @@ def build(version, dest):
             contents[name] = (version + "\n").encode() if name == "VERSION" else path.read_bytes()
     # Ship the exact installed ZipApp. zlib versions on the user's machine
     # must not change its checksum relative to the signed release.
-    contents[integrity.MANAGER] = build_gui.package(version)
+    contents[integrity.MANAGER] = build_gui.installed(
+        version, {Path(n).name:contents[n] for n in build_native.PROGRAMS})
     fixed = {path: (contents[src], mode) for src, (path, mode) in integrity.layout().items()}
     contents["integrity.json"] = integrity.make_index(version, fixed)
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as archive:
@@ -97,16 +101,14 @@ def build(version, dest):
     installer = dest / "NoVPN-Linux.sh"
     installer.write_bytes(script.encode("utf-8"))
     installer.chmod(0o755)
-    digest = hashlib.sha256(installer.read_bytes()).hexdigest()
-    (dest / "SHA256SUMS").write_text(f"{digest}  {installer.name}\n")
     desktop = build_gui.build(dest, version, installer)
-    desktop_hash = hashlib.sha256(desktop.read_bytes()).hexdigest()
-    with (dest / "SHA256SUMS").open("a") as sums:
-        sums.write(f"{desktop_hash}  {desktop.name}\n")
     checker = build_check(version, dest)
-    with (dest / "SHA256SUMS").open("a") as sums:
-        sums.write(f"{hashlib.sha256(checker.read_bytes()).hexdigest()}  {checker.name}\n")
-    print(version, installer, digest)
+    checks = [
+        (hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
+        for path in (installer, desktop, checker)
+    ]
+    (dest / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for digest, name in checks))
+    print(version, installer, checks[0][0])
 
 
 if __name__ == "__main__":

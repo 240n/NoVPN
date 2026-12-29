@@ -23,7 +23,185 @@ ApplicationWindow {
     color: paper
     property int page: 0
     property var apps: []
+    property bool byFile: false
     property var games: []
+    // The local plan is cheap to inspect and intentionally has no network probes.
+    property var joy: ({games:{}})
+    property var joyChoices: ({})
+    property var joyPreferences: ({})
+    readonly property bool joyEnabled: joyPreferences.enabled === true
+    readonly property bool joyOnPage: page===9 || page===10
+    readonly property bool joyEditable: !!joyPreferences.revision && !busy && !tasks.joyPlan &&
+                                         !tasks.connection && !tasks.compare && !pending && !dirty
+    readonly property bool joyAutomatic: joy.automatic==="on" || joy.automatic==="degraded" || joy.automatic==="dns-down"
+    property bool integratedBuild: false
+    property bool installerWindow: false
+    readonly property bool joyBackend: integratedBuild || joyAutomatic || joy.automatic==="waiting" || joy.automatic==="off" || joy.automatic==="error"
+    readonly property bool joyUnavailable: integratedBuild && (!joy.automatic || ["absent","unsupported","error"].includes(joy.automatic))
+    readonly property string joyHint: inSession && !joyEnabled ?
+        "Выключено для следующего запуска. Текущий сеанс сохранит маршруты до выхода из Steam." :
+        inSession ? "Разделение активно. Изменения вступят в силу после выхода из Steam." :
+        joy.automatic==="unsupported" ? "Автоматическое разделение недоступно. Проверьте поддержку eBPF, BPF LSM и cgroup v2." :
+        joy.automatic==="dns-down" ? "DNS Steam недоступен. Запросы не уходят на другой сервер." :
+        joy.automatic==="degraded" ? "Один маршрут недоступен. Соединения не переключаются на другой маршрут." :
+        joy.automatic==="waiting" ? "Ждём VPN и прямой интерфейс. Настройка сохранена." :
+        joy.automatic==="error" ? "Не удалось проверить автообработчик. Обновите состояние." :
+        joyUnavailable ? "Нет связи со службой разделения Steam. Проверьте службы NoVPN." :
+        joy.automatic==="off" && joyEnabled ? "Правила сохранены, но отключены в системе. Выключите и заново включите разделение." :
+        joyAutomatic && joyEnabled ? "eBPF включён. Откройте Steam обычным способом. Для изменения маршрутов перезапустите клиент." :
+        joyBackend && !joyEnabled ? "Действуют обычные правила NoVPN. Текущие соединения сохранят свой маршрут." :
+        joyEnabled && joy.running ? "Настройка сохранена. Открытый Steam продолжит работать как раньше." :
+        joyEnabled ? "Автозапуск через eBPF недоступен. Запускайте Steam в разделе «Дополнительно → Разделение Steam»." :
+        "Ярлыки и автозапуск Steam работают как раньше."
+    property var joyTest: ({})
+    property string joyError: ""
+    property string joyStatsTime: ""
+    property bool joyQueued: false
+    property int joyLimit: 12
+    property bool joyDetails: false
+    readonly property bool inSession: !!joy.active
+    readonly property int joyCount: Object.keys(joyChoices).length
+    readonly property bool joyWorking: !!(tasks.joyCheck || tasks.joyStart || tasks.joySet)
+    readonly property bool joyReady: !!joy.stamp && !busy && !tasks.joyPlan && !joyQueued &&
+                                     !pending && !dirty && !tasks.connection && !tasks.compare
+    readonly property var joyTitles: games.filter(g=>g.available && /^[1-9][0-9]{0,9}$/.test(g.key) && Number(g.key)<=4294967295)
+    readonly property var joyGames: {
+        const query = joySearch.text.trim().toLowerCase()
+        return joyTitles.filter(g=>!query || g.title.toLowerCase().includes(query) || g.key.includes(query))
+                        .sort((a,b)=>a.title.localeCompare(b.title))
+    }
+    readonly property var joyModes: ["","auto","direct","vpn"]
+    readonly property var joyMenu: ["По умолчанию","Авто","Напрямую","Через VPN"]
+    readonly property var joyMeter: inSession && trafficView===9 ?
+        meter.items.filter(m=>m.unit===joy.unit && !!m.role) : []
+    readonly property var joyProtection: inSession ?
+        (joyMeter.find(m=>m.role==="client")?.protection || null) :
+        (joyAutomatic && joyEnabled ? joy.protection || null : null)
+    readonly property var joyPinned: {
+        const byId={}
+        for (const group of joyMeter) {
+            for (const key of (group.liveGames || []))
+                byId[key] = byId[key] ? "error" : group.role
+        }
+        return byId
+    }
+    readonly property var joyDecisions: {
+        const byId={}
+        for (const group of joyMeter)
+            Object.assign(byId,group.decisions || {})
+        return byId
+    }
+    readonly property bool directTested: joyProof("direct") &&
+            !!(joyTest.attempts || []).find(a=>a.key.startsWith("cdn") && /^2[0-9]{2}$/.test(a.code))
+    readonly property bool storeTested: joyProof("vpn") &&
+            !!(joyTest.attempts || []).find(a=>a.key==="store" && /^[23][0-9]{2}$/.test(a.code))
+    readonly property bool dnsTested: joyProof("dns")
+    readonly property bool joyAll: !!joyTest.online && directTested && storeTested && dnsTested
+    function joyProof(path) {
+        const p=joyTest.paths && joyTest.paths[path]
+        return !!p && p.rx>0 && p.tx>0
+    }
+    function joySync() {
+        if (installerWindow || (page!==9 && page!==10)) return
+        if (tasks.joyPlan || joyWorking) { joyQueued=true; return }
+        joyQueued=false
+        send("joyPlan")
+    }
+    function joySave(change) {
+        if (!joyEditable) return
+        joyError=""
+        send("joySet",Object.assign({revision:joyPreferences.revision},change))
+    }
+    function joyChange(key,index) {
+        if (!joyEditable || !joyEnabled || inSession || !joy.games[key] || joy.games[key].locked) return
+        joySave({target:"game", key:key, value:joyModes[index] || "default"})
+    }
+    function joyReceive(data) {
+        if (joyQueued && joyOnPage) { joySync(); return }
+        joyStatsTime=data.protection ? Qt.formatTime(new Date(), "hh:mm:ss") : ""
+        joyPreferences=data.preferences || {}
+        if (data.error) {
+            joy={games:{}}; joyError=data.error; joyTest=({}); return
+        }
+        if (joy.vpn!==data.vpn || joy.wan!==data.wan || !!joy.active!==!!data.active ||
+            (joy.generation || []).join(",")!==(data.generation || []).join(","))
+            joyTest=({})
+        joy=data
+        const choices={}
+        for (const g of joyTitles) {
+            const row=data.games[g.key]
+            if (row && !row.locked && row.requested) choices[g.key]=row.requested
+        }
+        joyChoices=choices
+    }
+    function joyApprove(start) {
+        if (!joyReady || !joyEnabled || (start ? !joy.canStart : !joy.canTest)) return
+        joyPrompt.launch=start
+        joyPrompt.request={stamp:joy.stamp, confirmed:true}
+        joyPrompt.open()
+    }
+    function joyPath(mode) {
+        if (mode==="vpn") return "Через VPN"
+        if (mode==="direct") return "Напрямую"
+        if (mode==="auto") return "Игровой UDP напрямую"
+        return "Неизвестно"
+    }
+    function joyRule(row,pin,decision) {
+        if (pin==="error") return "Конфликт активных групп"
+        if (pin && decision==="via") return "Сейчас · Через VPN по правилу ViaVPN"
+        if (pin && decision==="vpn-preflight") return "Сейчас · Через VPN после сбоя прямого пути"
+        if (pin && decision==="unconfirmed") return "Проверка не прошла · "+joyPath(pin)
+        if (pin) return "Сейчас · "+joyPath(pin)
+        if (!row) return tasks.joyPlan ? "Проверка правил…" : "Нет данных о маршруте"
+        if (row.mode==="error") return "Повреждено правило NoVPN"
+        if (row.locked) return "Через VPN · обязательное правило NoVPN"
+        if (row.mode==="auto") return "Игровой UDP напрямую · остальное через VPN"
+        if (row.automatic) return (row.why==="Blizzard/Overwatch" ? "Blizzard" : row.why)+" · напрямую"
+        return joyPath(row.mode)+(row.source==="novpn" ? " · правило NoVPN" : " · сохранено")
+    }
+    function joyStatus() {
+        if (tasks.joyStart) return "Запускаем Steam…"
+        if (tasks.joyCheck) return "Проверяем соединения…"
+        if (inSession) return joy.recorded ? "Сеанс запущен" : "Запуск сеанса…"
+        if (joy.automatic==="unsupported") return "Недоступен eBPF · проверьте BPF LSM"
+        if (joyUnavailable) return "Автоматический запуск недоступен"
+        if (joy.automatic==="dns-down") return "DNS Steam недоступен"
+        if (joy.automatic==="degraded") return "Часть маршрутов недоступна"
+        if (joy.automatic==="waiting") return "Ожидание сети"
+        if (joyAutomatic) return joy.running ? "eBPF для новых запусков" : "Автоматически · eBPF"
+        if (joy.running) return "Steam уже открыт"
+        if (joyTest.time && !joyTest.online && joy.canStart) return "Проверьте вход в Steam"
+        if (joy.canStart) return "Готов к запуску"
+        return tasks.joyPlan ? "Читаем правила…" : "Запуск недоступен"
+    }
+    function probeText(a) {
+        const codes={"timeout":"Истекло время","transport":"Нет связи","dns":"Ошибка DNS",
+                     "tls-verification":"Сертификат не подтверждён","protocol":"Ошибка протокола"}
+        return (codes[a.code] || (a.code==="101" ? "WebSocket 101" : "HTTP "+a.code.replace("http-","")))+" · "+ms(a.ms)
+    }
+    function probeName(k) {
+        return ({cm1:"Вход",cm2:"Резервный вход",store:"Магазин",cdn1:"Загрузка",cdn2:"Резерв загрузки",
+                 "cdn1-retry":"Повтор загрузки"})[k]
+    }
+    function probeBytes(which) {
+        const p=joyTest.paths && joyTest.paths[which]
+        return !p ? "Нет данных" : "↓ "+p.rx.toLocaleString(Qt.locale("ru_RU"),"f",0)+" Б   ↑ "+p.tx.toLocaleString(Qt.locale("ru_RU"),"f",0)+" Б"
+    }
+    Confirm {
+        id: joyPrompt; objectName: "joyPrompt"
+        property bool launch: false
+        property var request: ({})
+        title: launch ? "Запустить Steam с разделением?" : "Проверить связь со Steam?"
+        action: launch ? "Запустить" : "Проверить"
+        description: launch ?
+            "Клиент и DNS пойдут через VPN, распознанные загрузки Steam — напрямую. Сохранено правил для игр — "+joyCount+".\n\nПеред запуском открывается соединение со Steam. Для игр в режиме «Авто» возможны проверки UDP через Cloudflare и HTTPS для Rockstar или Blizzard. Если туннель или адаптер пропадут, сеанс завершится вместе с играми.\n\nОкно NoVPN после запуска можно закрыть." :
+            "В отдельной сети проверим сервер входа и магазин через VPN, узлы загрузки — напрямую. DNS пройдёт через VPN.\n\nИспользуются WebSocket и HTTPS без входа в аккаунт и скачивания игр. Открытый Steam продолжит работать в своём режиме."
+        onAccepted: {
+            joyError=""; joyTest=({}); joyDetails=false
+            send(launch ? "joyStart" : "joyCheck",request)
+        }
+    }
+
     property var categories: []
     property string category: ""
     property string strictProblem: ""
@@ -78,7 +256,9 @@ ApplicationWindow {
     property bool localInstaller: false
     property var meter: ({items:[],history:[],source:"",rx:"—",tx:"—"})
     readonly property bool foreground: visible && visibility!==Window.Minimized
-    readonly property bool collectTraffic: foreground && page===2
+    readonly property int trafficView: !foreground ? 0 : page===2 ? 2 : page===9 && inSession ? 9 : 0
+    readonly property bool collectTraffic: trafficView!==0
+    function requestMeter() { send("meter",{active:collectTraffic,session:trafficView===9}) }
     property bool launchView: false
     property bool browserView: false
     property var browserRows: []
@@ -98,7 +278,46 @@ ApplicationWindow {
     readonly property color danger: dark ? "#ff9ea9" : "#b22e42"
     readonly property bool serviceReady: !githubBusy && !pending && !dirty && !tasks.connection && !tasks.compare && !tasks.removalPlan && !tasks.integrity
     property var connection: ({})
+    property var privacyResult: ({})
+    property var splitResult: ({})
+    property bool splitPending: false
+    property bool splitChanged: false
+    property bool privacyPending: false
+    property bool privacyChanged: false
+    property bool adapterDnsTls: false
+    property bool adapterDnsEdited: false
+    property bool happDns: false
+    property string happDirect: ""
+    property string happNote: ""
+    readonly property bool happEdited: happDns!==!!config.happDns || happDirect!==(config.happDirect || "")
+    readonly property bool autoDns: adapterDnsTls && !happDns
+    readonly property bool canEditDns: advanced && !!config.canAdapterDns && (!config.dnsNeedsMark || !!config.adapterDnsTls) &&
+                                       !busy && !tasks.connection && !tasks.happImport
+    readonly property int happCount: (happDirect.match(/[^,\s]+/g) || []).length
+    readonly property string happState: net.happDns && net.happState ? net.happState : (config.happState || "unknown")
+    readonly property bool legacyDns: !!config.dnsTls && !config.adapterDnsTls
+    function editDns() {
+        // The first deliberate change replaces the old app-only preference.
+        adapterDnsEdited = adapterDnsTls !== !!config.adapterDnsTls || legacyDns
+        dirty = adapterDnsEdited || happEdited || autoIface!==config.auto ||
+            (!autoIface && iface!==config.iface) || domainList!==config.domains
+    }
+    readonly property var privacy: privacyResult.privacy || ({})
+    readonly property string privacyDns: ({
+        "dot-replied":"Получен ответ по TLS",
+        "dot-failed":"Защищённый DNS не ответил",
+        "plain-replied":"Открытый DNS",
+        "plain-failed":"Обычный DNS не ответил"
+    })[privacy.dns] || "Нет подтверждения"
     property string testKey: ""
+    property var lastTest: ({})
+    function currentTest(req) {
+        return req.key===testKey && req.mode===testMode.currentIndex &&
+            req.profile===testServices[profileChoice.currentIndex] &&
+            (req.profile!=="host" || req.host===testHost.text.trim()) && (!testKey || !!testEntry)
+    }
+    readonly property bool canCompareSite: connection.canCompareGet===true &&
+        connection.profile==="host" && lastTest.profile==="host" && currentTest(lastTest)
     readonly property var testApps: apps.filter(a=>a.category!=="vpn")
     readonly property var testEntry: testApps.find(a=>a.key===testKey)
     readonly property var testModes: modeNames.concat(["ViaVPN · нужен туннель"])
@@ -128,7 +347,15 @@ ApplicationWindow {
     property string routeLabel: ""
     property string scope: ""
     property var tasks: ({})
-    readonly property bool busy: !!(tasks.apply || tasks.configure || tasks.install || tasks.maintenance)
+    readonly property bool busy: joyWorking || !!(tasks.apply || tasks.configure || tasks.install || tasks.updatePlan || tasks.maintenance)
+    property bool waitingForApps: false
+    property var updateTarget: ({})
+    function requestInstall(request) {
+        updateTarget=request
+        if (prefs.closeOnUpdate===true && !!core) send("updatePlan",request)
+        else if (request.local) localSetup.open()
+        else { install.requested=request; install.open() }
+    }
     readonly property bool rulePage: page < 2
     property bool onlyRules: false
     property string note: ""
@@ -138,17 +365,19 @@ ApplicationWindow {
     property string iface: ""
     property string domainList: ""
     property bool loadingDraft: false
-    readonly property var names: ["Приложения", "Игры Steam", "Активность", "Диагностика", "Сеть", "Профили", "Журнал", "Обновления", "Обслуживание"]
+    readonly property var names: ["Приложения", "Игры Steam", "Активность", "Диагностика", "Настройки", "Профили", "Журнал", "Обновления", "Обслуживание", "Разделение Steam", "Дополнительно"]
     readonly property var hints: [
         "Выберите категорию или настройте приложения по отдельности. Правила действуют при следующем запуске.",
         "Индивидуальные правила игр. Параметры запуска в Steam имеют приоритет.",
         "Скорость соединений по группам процессов NoVPN и Steam.",
         "Маршруты, серверы DNS и состояние служб.",
-        "Физический адаптер и исключения для всех пользователей NoVPN.",
+        "Сетевой адаптер и исключения для доменов.",
         "Наборы правил для работы и игр, перенос и восстановление настроек.",
         "События NoVPN на этом компьютере.",
         "Стабильные версии из закрытого репозитория 240n/NoVPN.",
-        "Проверка целостности, восстановление и удаление программы."
+        "Проверка целостности, восстановление и удаление программы.",
+        joyHint,
+        "Маршруты Steam и поведение приложений при обновлении NoVPN."
     ]
     readonly property var symbols: ["M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
         "M7 6h10q3 0 4 6l1 5q0 5-5 0l-2-2H9l-2 2q-5 5-5 0l1-5q1-6 4-6z M6 10v4m-2-2h4m7-1h.1m3 2h.1",
@@ -158,7 +387,9 @@ ApplicationWindow {
         "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8M7 4h4v4H7zM13 10h4v4h-4zM9 16h4v4H9z",
         "M5 3h14v18H5z M9 8h6m-6 4h6m-6 4h4",
         "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
-        "M14 4a6 6 0 0 0-5 8L3 18l3 3 6-6a6 6 0 0 0 8-7l-4 4-4-4 4-4z"]
+        "M14 4a6 6 0 0 0-5 8L3 18l3 3 6-6a6 6 0 0 0 8-7l-4 4-4-4 4-4z",
+        "M3 12h3q4 0 6-4t6-4h3m-4-3 4 3-4 4M6 12q4 0 6 4t6 4h3m-4-4 4 4-4 3",
+        "M3 6h12m4 0h2M3 12h3m4 0h11M3 18h10m4 0h4M15 4h4v4h-4zM6 10h4v4H6zM13 16h4v4h-4z"]
     readonly property string reloadIcon: "M20 11a8 8 0 1 0-2 7M20 4v7h-7"
     readonly property string plus: "M12 4v16 M4 12h16"
     readonly property string cross: "M6 6l12 12 M6 18 18 6"
@@ -188,7 +419,7 @@ ApplicationWindow {
     function refresh() {
         if (busy) return
         send(pending ? "refresh" : "scan")
-        if (collectTraffic) send("meter",{active:true})
+        if (collectTraffic) requestMeter()
         if (page === 3) send("advanced")
         if (page === 6) send("journal")
     }
@@ -200,11 +431,19 @@ ApplicationWindow {
     function setDraft(data,changed) {
         loadingDraft = true
         autoIface = data.auto
+        adapterDnsTls = data.adapterDnsTls===undefined ? !!config.adapterDnsTls : !!data.adapterDnsTls
+        // Restoring an older backup must not turn off current split protection.
+        if (data.happDns===undefined && config.happDns) adapterDnsTls=true
+        adapterDnsEdited = adapterDnsTls !== !!config.adapterDnsTls
+        happDns = data.happDns===undefined ? !!config.happDns : !!data.happDns
+        happDirect = (data.happDirect===undefined ? config.happDirect : data.happDirect) || ""
+        happInput.text = happDirect
+        happNote = ""
         iface = data.iface
         domainList = data.domains
         domainInput.text = domainList
         loadingDraft = false
-        dirty = changed
+        dirty = changed || happEdited
     }
     property bool steamDirect: apps.some(a => a.key === "steam.desktop" && mode(a) > 0)
     property var rows: {
@@ -217,6 +456,7 @@ ApplicationWindow {
     property var graph: meter.items.find(item => item.scope === scope) || meter
     onPageChanged: {
         if (page!==2) { launchView=false; browserView=false }
+        if (page===9 || page===10) { joyError=""; joySync() }
         search.text = ""; onlyRules = false
         if (page===8) { keepData.checked=true; servicePage.contentItem.contentY=0 }
         if (page === 3) { send("refresh"); send("advanced") }
@@ -224,7 +464,7 @@ ApplicationWindow {
         if (page === 6) send("journal")
         list.positionViewAtBeginning()
     }
-    onCollectTrafficChanged: send("meter",{active:collectTraffic})
+    onTrafficViewChanged: requestMeter()
     function requestExit(discardChanges) {
         if (tasks.download) {
             win.showNormal()
@@ -237,7 +477,7 @@ ApplicationWindow {
             win.showNormal()
             win.raise()
             win.requestActivate()
-            if (busy) announce("Дождитесь сохранения изменений.",true)
+            if (busy) announce(joyWorking ? "Дождитесь окончания операции Steam." : "Дождитесь сохранения изменений.",true)
             else if (!discard.visible) discard.open()
             return false
         }
@@ -247,20 +487,51 @@ ApplicationWindow {
     onClosing: function(event) { event.accepted = requestExit(false) }
     Component.onCompleted: refresh()
     Timer { id: dismiss; interval: 8000; onTriggered: note = "" }
-    Timer { interval: 1000; repeat: true; running: win.collectTraffic; onTriggered: send("meter",{active:true}) }
+    Timer { interval: 1000; repeat: true; running: win.collectTraffic; onTriggered: requestMeter() }
     Timer { interval: 45000; repeat: true; running: win.foreground; onTriggered: send("refresh") }
     Shortcut { sequence: "Ctrl+F"; enabled: rulePage; onActivated: search.forceActiveFocus() }
+    Shortcut { sequence: "Ctrl+F"; enabled: page===9; onActivated: joySearch.forceActiveFocus() }
     Shortcut { sequence: "F5"; onActivated: refresh() }
     Shortcut { sequence: "Ctrl+S"; enabled: pending && !busy; onActivated: confirm.open() }
     Connections {
         target: backend
         function onCloseRequested() { win.requestExit(false) }
         function onJob(kind,started) {
+            if (kind==="install") waitingForApps=false
             if (started && (kind==="signature" || kind==="install" || kind==="release")) signatureOk=false
             let jobs=Object.assign({},tasks); jobs[kind]=started; tasks=jobs
         }
         function onDelivered(kind,data) {
             switch(kind) {
+                case "joyPlan": joyReceive(data); break
+                case "joySet":
+                    joyError=data.error || ""
+                    if (data.preferences) {
+                        if (joyEnabled!==data.preferences.enabled) { joyTest=({}); joyDetails=false }
+                        joyPreferences=data.preferences
+                    }
+                    if (data.error) announce(data.error,true)
+                    else if (!joyOnPage) announce("Настройки Steam сохранены.",false)
+                    joySync()
+                    break
+                case "joyCheck":
+                    joyError=data.error || ""
+                    if (!data.error) joyTest=Object.assign({},data,{time:Qt.formatTime(new Date(),"hh:mm:ss")})
+                    if (page!==9) announce(data.error || "Проверка Steam завершена. Результаты в разделе «Дополнительно → Разделение Steam».",!!data.error)
+                    joySync()
+                    break
+                case "joyStart":
+                    joyError=data.error || ""
+                    if (page!==9) announce(data.error || "Запуск Steam подтверждён.",!!data.error)
+                    joySync()
+                    break
+                case "joyChanged": joySync(); break
+                case "updatePlan":
+                    if (data.error) announce(data.error,true)
+                    else { exitList.snapshot=data; exitList.open() }
+                    break
+                case "waitingForApps": waitingForApps=true; break
+                case "appsClosed": waitingForApps=false; break
                 case "removalPlan":
                     if (data.error) { serviceError=data.error; servicePage.contentItem.contentY=0 }
                     else if (page===8) { review=data; removalPrompt.open() }
@@ -279,17 +550,60 @@ ApplicationWindow {
                     break
                 case "list":
                     apps = data.apps; games = data.games
+                    integratedBuild = !!data.integratedBuild
+                    installerWindow = !!data.installerWindow
+                    byFile = !!data.executableRules
+                    if (page===9 || page===10) { joyError=""; joySync() }
                     categories = data.categories || []
                     strictProblem = data.strictProblem || ""
                     if (!categories.some(group=>group.key===category)) category=""
                     support = data.steam; advanced = data.advanced; prefs = data.prefs
                     version = data.version; gh = data.gh
                     break
-                case "network": net = data; break
-                case "connection": connection=data; expandedTests.checked=false; break
-                case "settings": config = data; if (!dirty) setDraft(data,false); break
-                case "draft": setDraft(data,data.auto!==config.auto || (!data.auto && data.iface!==config.iface) || data.domains!==config.domains); break
-                case "configure": dirty=false; break
+                case "fileRules": fileRules.updateRules(data); break
+                case "pickedFile": fileRules.chooseFile(data.path); break
+                case "network":
+                    if (net.happDns!==data.happDns || net.happState!==data.happState || net.iface!==data.iface || net.dnsTls!==data.dnsTls || net.adapterDnsTls!==data.adapterDnsTls || net.dnsOk!==data.dnsOk ||
+                        net.direct!==data.direct || net.regular!==data.regular) {
+                        privacyResult=({})
+                        if (privacyPending) privacyChanged=true
+                        splitResult=({})
+                        if (splitPending) splitChanged=true
+                    }
+                    net = data
+                    break
+                case "connection":
+                    if (splitPending) {
+                        splitResult=splitChanged ? {error:"Маршрут изменился. Запустите сравнение заново."} : data
+                        splitPending=false
+                    } else if (privacyPending) {
+                        privacyResult=privacyChanged ? {error:"За время проверки сеть изменилась. Повторите проверку."} : data
+                        privacyPending=false
+                    } else { connection=data; expandedTests.checked=false }
+                    break
+                case "settings":
+                    let keepHapp = happEdited || adapterDnsEdited
+                    config = data
+                    if (!dirty) setDraft(data,false)
+                    else if (!keepHapp) {
+                        loadingDraft=true
+                        adapterDnsTls=!!config.adapterDnsTls
+                        happDns=!!config.happDns
+                        happDirect=config.happDirect || ""
+                        happInput.text=happDirect
+                        loadingDraft=false
+                    }
+                    break
+                case "happImport":
+                    if (happDns && config.canHappDns && !tasks.configure) {
+                        happInput.text=data.rules
+                        happNote="Список обновлён из Happ. "+(data.hasIp ? "Правила по IP пропущены." : "")
+                        editDns()
+                    }
+                    break
+                case "draft": setDraft(data,(data.adapterDnsTls!==undefined && (data.happDns!==undefined || !config.happDns) && data.adapterDnsTls!==!!config.adapterDnsTls) ||
+                    data.auto!==config.auto || (!data.auto && data.iface!==config.iface) || data.domains!==config.domains); break
+                case "configure": dirty=false; adapterDnsEdited=false; privacyResult=({}); splitResult=({}); connection=({}); break
                 case "advanced": details=data.rows; break
                 case "route": routeLabel=data.result; break
                 case "compare": compared=data; break
@@ -388,6 +702,43 @@ ApplicationWindow {
             }
         }
     }
+    component PreferenceSwitch: Switch {
+        id: sw
+        padding: 3
+        implicitWidth: 56; implicitHeight: 34
+        indicator: Rectangle {
+            x: 4; y: 4; width: 48; height: 26; radius: 13
+            color: sw.checked ? "#1665df" : (win.dark ? "#566274" : "#8997a8")
+            opacity: sw.enabled ? 1 : .64
+            border.color: sw.visualFocus ? win.blue : "transparent"
+            border.width: sw.visualFocus ? 2 : 0
+            Rectangle {
+                x: sw.checked ? 25 : 3; y: 3; width: 20; height: 20; radius: 10
+                color: "white"
+                Behavior on x { NumberAnimation { duration: 100 } }
+            }
+        }
+        contentItem: Item {}
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
+    }
+    component SteamSwitch: PreferenceSwitch {
+        enabled: win.joyEditable && (!win.joyUnavailable || win.joyEnabled)
+        checked: win.joyEnabled
+        Accessible.name: "Разделять трафик Steam"
+        Accessible.description: win.joyHint
+        onClicked: {
+            const selected=checked
+            checked=Qt.binding(function() {return win.joyEnabled})
+            win.joySave({target:"enabled",value:selected})
+        }
+    }
+    Confirm {
+        id: clearGamePrefs
+        title: "Сбросить сохранённые маршруты игр?"
+        description: "Будут удалены только индивидуальные настройки разделения Steam, включая удалённые игры. Обычные правила NoVPN и ViaVPN сохранятся."
+        action: "Сбросить"
+        onAccepted: joySave({target:"reset",confirmed:true})
+    }
     component Divider: Rectangle { color: win.line; implicitHeight: 1; Layout.fillWidth: true }
     component Confirm: Dialog {
         id: dlg
@@ -399,7 +750,7 @@ ApplicationWindow {
         header: Txt { text: dlg.title; font.pixelSize: 19; font.bold: true; leftPadding: 22; topPadding: 20 }
         contentItem: ColumnLayout {
             spacing: 20
-            Txt { text: dlg.description; Layout.fillWidth: true; wrapMode: Text.Wrap; elide: Text.ElideNone; lineHeight: 1.25 }
+            Txt { objectName: "dialogDescription"; text: dlg.description; Layout.fillWidth: true; wrapMode: Text.Wrap; elide: Text.ElideNone; lineHeight: 1.25 }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 Btn { objectName: "dialogCancel"; text: "Отмена"; onClicked: dlg.reject() }
@@ -414,6 +765,20 @@ ApplicationWindow {
     }
     component Heading: Txt {
         font.weight: Font.DemiBold; font.pixelSize: 17; Layout.fillWidth: true
+    }
+    component DnsToggle: Switch {
+        id: secureDns
+        indicator: Rectangle {
+            width: 44; height: 24; radius: 12; x: secureDns.leftPadding
+            y: (secureDns.height-height)/2
+            color: secureDns.checked ? "#1765d6" : (win.dark ? "#465268" : "#748199")
+            opacity: secureDns.enabled ? 1 : .55
+            border.width: secureDns.visualFocus ? 2 : 0; border.color: win.ink
+            Rectangle {
+                width: 18; height: 18; radius: 9; color: "#ffffff"; y: 3
+                x: 3 + secureDns.visualPosition * (parent.width-width-6)
+            }
+        }
     }
     component Field: TextField {
         id: field
@@ -459,6 +824,133 @@ ApplicationWindow {
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
         ColumnLayout { id: columns; x: 27; width: view.availableWidth-55; spacing: 15 }
     }
+    Dialog {
+        id: fileRules
+        objectName: "fileRules"
+        modal: true
+        width: Math.min(win.width-60,714)
+        height: Math.min(win.height-50,596)
+        anchors.centerIn: Overlay.overlay
+        padding: 22
+        closePolicy: tasks.fileRules ? Popup.NoAutoClose : Popup.CloseOnEscape
+        property var rows: []
+        readonly property var actions: ["direct","via","strict"]
+        readonly property var labels: ["Напрямую", "ViaVPN", "Только напрямую"]
+        readonly property var explanations: [
+            "Трафик пойдёт напрямую. DNS останется системным.",
+            "Приложение использует обычный маршрут системы. Для работы через VPN включите туннель.",
+            "Для торрентов. Данные и DNS идут через прямой адаптер. При его отключении связь блокируется."
+        ]
+        property string status: ""
+        property bool failed: false
+        readonly property int existing: rows.findIndex(row=>row.path===filePath.text)
+        function chooseFile(path) {
+            filePath.text=path
+            let row=rows.find(item=>item.path===path)
+            fileMode.currentIndex=row ? actions.indexOf(row.mode) : 0
+            status=""
+        }
+        function updateRules(data) {
+            failed=!!data.error
+            if (failed) { status=data.error; return }
+            rows=data.rows || []
+            chooseFile("")
+            if (data.action==="remove") status="Правило удалено. Изменение вступит в силу после перезапуска приложения."
+            else if (data.action!=="list") status="Правило сохранено. Полностью закройте и заново запустите приложение."
+        }
+        onOpened: {
+            rows=[]; chooseFile(""); failed=false
+            send("fileRules",{action:"list"})
+        }
+        background: Rectangle { radius: 15; color: win.paper; border.color: win.line }
+        contentItem: ColumnLayout {
+            spacing: 12
+            RowLayout {
+                Heading { text: "Маршрут по файлу"; font.pixelSize: 21 }
+                Txt { text: "Тестовый сеанс"; color: win.blue; font.weight: Font.Medium }
+            }
+            Body { text: "Выберите исполняемый файл. Правило сохраняется и действует со следующего запуска. Ярлыки не изменятся." }
+            RowLayout {
+                Field {
+                    id: filePath; objectName: "appPath"
+                    placeholderText: "/usr/bin/приложение"
+                    Accessible.name: "Путь к программе"
+                    onTextEdited: fileRules.status=""
+                    enabled: !tasks.fileRules
+                }
+                Btn { text: "Обзор…"; objectName: "pickFile"; enabled: !tasks.fileRules; onClicked: send("pickFile") }
+            }
+            RowLayout {
+                Choice {
+                    id: fileMode; objectName: "fileMode"
+                    model: fileRules.labels; currentIndex: 0
+                    Accessible.name: "Режим соединений"
+                    Layout.preferredWidth: 204
+                    enabled: !tasks.fileRules
+                    onActivated: fileRules.status=""
+                }
+                Body { text: fileRules.explanations[fileMode.currentIndex] || ""; Layout.leftMargin: 8 }
+            }
+            RowLayout {
+                Btn {
+                    objectName: "saveFileRule"
+                    text: fileRules.existing<0 ? "Добавить правило" : "Сохранить"
+                    primary: true
+                    enabled: !tasks.fileRules && filePath.text.startsWith("/") &&
+                             (fileRules.existing<0 || fileRules.rows[fileRules.existing].mode!==fileRules.actions[fileMode.currentIndex])
+                    onClicked: send("fileRules",{action:fileRules.actions[fileMode.currentIndex],path:filePath.text})
+                }
+                Btn {
+                    objectName: "removeFileRule"; text: "Удалить правило"; fg: win.danger
+                    visible: fileRules.existing>=0; enabled: !tasks.fileRules
+                    onClicked: send("fileRules",{action:"remove",path:filePath.text})
+                }
+                Item { Layout.fillWidth: true }
+                Btn { text: "Готово"; objectName: "fileDone"; enabled: !tasks.fileRules; onClicked: fileRules.close() }
+            }
+            Body {
+                objectName: "fileFeedback"; visible: !!text; text: fileRules.status
+                color: fileRules.failed ? win.danger : win.mint
+            }
+            Divider {}
+            Heading { text: "Сохранённые правила  ·  "+fileRules.rows.length; font.pixelSize: 15 }
+            ListView {
+                id: fileList; objectName: "fileList"; Layout.fillHeight: true; Layout.fillWidth: true
+                model: fileRules.rows; spacing: 4; clip: true
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                Txt {
+                    anchors.centerIn: parent; visible: !fileList.count
+                    text: tasks.fileRules ? "Читаю правила…" : "Вы ещё не добавили приложения."
+                    color: win.sub
+                }
+                delegate: ItemDelegate {
+                    id: routeRow
+                    required property var modelData
+                    required property int index
+                    objectName: "fileRow-"+index
+                    width: fileList.width-12; height: 54; enabled: !tasks.fileRules
+                    Accessible.name: modelData.path
+                    background: Rectangle {
+                        radius: 8
+                        color: filePath.text===routeRow.modelData.path ? win.tint : routeRow.hovered ? win.line : win.side
+                    }
+                    contentItem: RowLayout {
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 1
+                            Txt { text: routeRow.modelData.name; font.weight: Font.Medium; Layout.fillWidth: true }
+                            Txt { text: routeRow.modelData.path; elide: Text.ElideMiddle; color: win.sub; font.pixelSize: 12; Layout.fillWidth: true }
+                        }
+                        Txt {
+                            text: fileRules.labels[fileRules.actions.indexOf(routeRow.modelData.mode)] || ""
+                            color: win.blue; font.weight: Font.Medium; rightPadding: 8
+                        }
+                    }
+                    onClicked: fileRules.chooseFile(modelData.path)
+                }
+            }
+        }
+    }
+
     component Metric: Rectangle {
         id: metric
         property string label
@@ -578,16 +1070,63 @@ ApplicationWindow {
         action: "Выйти"; onAccepted: win.requestExit(true)
     }
     Confirm {
+        id: confirmSplit; objectName: "splitPrompt"
+        property string device
+        property string route
+        title: "Сравнить маршруты DNS?"
+        action: "Сравнить"
+        description: "NoVPN запросит у Cloudflare адрес vk.ru напрямую и example.com через VPN. Оба запроса шифруются.\n\n"+
+            "Чтобы сравнить выходы в интернет, модуль запросит whoami.cloudflare на каждом соединении. Cloudflare увидит оба IP. NoVPN сравнит их в памяти и не сохранит. Проверка не меняет сеть и не открывает сайты."
+        onAccepted: {
+            if (dirty || !installed || busy || tasks.connection || tasks.network ||
+                    device!==(net.direct||"") || route!==(net.regular||"")) {
+                splitResult={error:"Сеть изменилась. Повторите проверку."}
+                return
+            }
+            splitResult=({}); splitPending=true; splitChanged=false
+            send("connection",{profile:"dns-split"})
+        }
+    }
+    Confirm {
+        id: confirmPrivacy; objectName: "privacyPrompt"
+        property bool expectedDnsTls: false
+        title: "Проверить прямое подключение?"
+        action: "Проверить"
+        description: "NoVPN запросит адрес example.com и откроет HTTPS-соединение с этим сайтом. Сайт увидит ваш прямой IP. "+
+            (expectedDnsTls ? "Проверка использует DNS over TLS через Cloudflare без перехода на открытый DNS. " : "Шифрование DNS выключено. Запрос может быть виден провайдеру. ")+
+            "История браузера, пароли и файлы не используются."
+        onAccepted: {
+            if (net.dnsTls!==expectedDnsTls || dirty || !installed || busy || tasks.connection) {
+                privacyResult={error:"Настройки изменились. Обновите сведения о сети и повторите проверку."}
+                return
+            }
+            privacyResult=({}); privacyChanged=false; privacyPending=true
+            send("connection",{key:"",mode:1,profile:"host",host:"example.com",expectedDnsTls:expectedDnsTls})
+        }
+    }
+    Confirm {
         id: confirmTest; objectName: "confirmConnection"
         property var request: ({})
-        title: "Проверить соединение?"
-        action: "Проверить"
+        title: request.compareGet ? "Сравнить ответы HEAD и GET?" : "Проверить соединение?"
+        action: request.compareGet ? "Сравнить" : "Проверить"
         description: "Правило «"+(testModes[request.mode] || "")+"». Проверяемые адреса — "+
             (request.host && request.profile==="host" ? request.host : testHosts[testServices.indexOf(request.profile)] || "")+
             ". Серверы увидят адрес выбранного выхода. "+
             ([1,3].includes(request.mode) ? "Будут отдельно проверены настроенные прямые DNS. " : "")+
-            "В системном режиме выход зависит от состояния VPN. Данные аккаунта не отправляются."
-        onAccepted: { connection=({}); send("connection",request) }
+            (request.compareGet ?
+                "NoVPN повторит HEAD. Только при ответе 405, 418 или 501 отправит GET / на тот же IP. Анализируются только заголовки. Без cookies, входа и перехода по ссылкам." :
+                request.profile==="host" ? "NoVPN отправит служебный запрос HEAD без входа, cookies и перехода по ссылкам. Страница в браузере не откроется." :
+                "В системном режиме выход зависит от состояния VPN. Данные аккаунта не отправляются.")
+        onAccepted: {
+            if (tasks.connection || busy || !installed) return
+            if (!currentTest(request) || (request.compareGet && !canCompareSite)) {
+                connection={error:"Параметры изменились. Проверьте адрес и правило ещё раз."}
+                return
+            }
+            lastTest=request
+            connection=({})
+            send("connection",request)
+        }
     }
     Confirm {
         id: external
@@ -600,15 +1139,108 @@ ApplicationWindow {
         onAccepted: send("compare",{action:kind,target:targetBox.currentText})
     }
     Confirm {
-        id: confirmNetwork; title: "Обновить маршруты NoVPN?"; action: "Подтвердить"
-        description: "Изменения затронут всех пользователей компьютера. Интерфейс и настройки DNS обновятся сразу. Активные соединения могут прерваться. Требуется подтверждение администратора."
-        onAccepted: send("configure",{auto:autoIface,iface:iface,domains:domainList})
+        id: confirmNetwork; objectName: "confirmNetwork"; title: "Обновить настройки сети?"; action: "Подтвердить"
+        description: (happEdited && happDns ?
+            "NoVPN будет отправлять DNS-запросы в Cloudflare по TLS. Прямых правил — "+happCount+". Остальные запросы пойдут через активный туннель. При отключённом VPN все запросы пойдут напрямую с шифрованием.\n\n"+
+            "Список сохраняется в системной конфигурации и резервных копиях. При ошибке защиты запросы остановятся. Локальные имена могут перестать работать.\n\n" :
+            autoDns && (adapterDnsEdited || happEdited) ?
+            "В режиме «Авто» NoVPN шифрует прямые DNS-запросы через Cloudflare по TLS. DNS внутри VPN обрабатывает сам VPN. При отключении VPN защита действует сразу после возврата на прямой маршрут.\n\n"+
+            (happCount ? "Список доменов сохранится и в этом режиме не используется. " : "")+
+            "Если защищённый DNS недоступен, прямые запросы остановятся. Локальные имена могут перестать открываться.\n\n" :
+            !adapterDnsEdited ? "" :
+            "Защищённый DNS отключится для всех прямых подключений NoVPN и адаптера. Провайдер сможет видеть открытые DNS-запросы.\n\n")+
+            "Изменения затронут всех пользователей. Соединения могут прерваться. Открытым приложениям может потребоваться перезапуск. Потребуется подтверждение администратора."
+        onAccepted: {
+            if ((adapterDnsEdited && !config.canAdapterDns) || (happEdited && !config.canHappDns)) {
+                announce("Проверьте версию системных служб NoVPN.",true)
+                return
+            }
+            let data={auto:autoIface,iface:iface,domains:domainList}
+            if (adapterDnsEdited || happEdited) data.adapterDnsTls=adapterDnsTls
+            if (happEdited) { data.happDns=happDns; data.happDirect=happDirect }
+            send("configure",data)
+        }
     }
     Confirm {
         id: deleteProfile; property string profile
         title: "Удалить профиль?"; action: "Удалить"
         description: "Профиль «"+profile+"» будет удалён. Текущие ярлыки останутся без изменений."
         onAccepted: send("remove",{name:profile})
+    }
+    Dialog {
+        id: exitList; objectName: "updateExitDialog"
+        modal: true; padding: 22
+        property var snapshot: ({})
+        readonly property var rows: snapshot.rows || []
+        width: Math.min(win.width-60,580)
+        anchors.centerIn: Overlay.overlay
+        background: Rectangle { radius: 14; color: win.paper; border.color: win.line }
+        contentItem: ColumnLayout {
+            spacing: 14
+            Heading { text: "Обновление NoVPN " + (exitList.snapshot.tag || ""); font.pixelSize: 20 }
+            Body {
+                color: win.ink
+                text: exitList.rows.length ? "Проверьте список приложений с активными правилами. Сохраните работу и завершите матч перед подтверждением." :
+                        "Приложений с активными правилами не найдено. После проверки подписи NoVPN ещё раз проверит список и запустит обновление."
+            }
+            ListView {
+                id: exitRows; objectName: "updateExitRows"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(232,win.height-404,contentHeight)
+                visible: count>0; clip: true; spacing: 4; model: exitList.rows
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    required property var modelData
+                    width: exitRows.width-12; height: 55; radius: 8
+                    color: modelData.manual ? win.sand : win.tint
+                    RowLayout {
+                        anchors.fill: parent; anchors.margins: 10; spacing: 10
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 1
+                            Txt {
+                                text: modelData.name; font.weight: Font.DemiBold
+                                Layout.fillWidth: true; font.pixelSize: 14
+                                ToolTip.visible: labelArea.containsMouse && truncated
+                                ToolTip.text: modelData.name.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+                                MouseArea { id: labelArea; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                            }
+                            Txt { text: modelData.role+"   ·   PID "+modelData.pid; color: win.sub; font.pixelSize: 12 }
+                        }
+                        Txt {
+                            color: modelData.manual ? win.warning : win.sub; font.pixelSize: 13
+                            text: modelData.manual ? "Закройте вручную" : modelData.child ? "Дождаться выхода" : "Запросить выход"
+                        }
+                    }
+                }
+            }
+            Body {
+                visible: exitList.rows.length>0
+                text: exitList.snapshot.manual ? "Не все процессы можно безопасно закрыть автоматически. Закройте отмеченные приложения и проверьте список снова." :
+                    "После проверки подписи NoVPN запросит выход и подождёт до 30 секунд. Если останутся активные приложения, обновление остановится. Запустить их снова можно вручную."
+            }
+            Body { text: "Для обновления потребуется подтверждение администратора. Окно NoVPN откроется на этой же вкладке." }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Btn { text: "Отмена"; objectName: "cancelExitList"; onClicked: exitList.reject() }
+                Item { Layout.fillWidth: true }
+                Btn { text: "Проверить снова"; objectName: "refreshExitList"; visible: exitList.rows.length>0
+                    onClicked: { exitList.reject(); requestInstall(updateTarget) } }
+                Btn {
+                    objectName: "confirmExitList"; primary: true
+                    visible: !exitList.snapshot.manual
+                    text: exitList.rows.length ? "Закрыть и обновить" : "Обновить"
+                    enabled: !!exitList.snapshot.token && serviceReady
+                    onClicked: exitList.accept()
+                }
+            }
+        }
+        onOpened: exitRows.positionViewAtBeginning()
+        onRejected: { send("cancelUpdatePlan"); snapshot=({}) }
+        onAccepted: {
+            const reviewed=Object.assign({},updateTarget,{review:snapshot.token})
+            snapshot=({})
+            send("install",reviewed)
+        }
     }
     Confirm {
         id: localSetup
@@ -680,19 +1312,19 @@ ApplicationWindow {
                     Txt { text: "NoVPN"; font.pixelSize: 23; font.weight: Font.Bold }
                 }
                 Repeater {
-                    model: names
+                    model: [0,1,2,3,4,10,5,6,7,8]
                     ColumnLayout {
                         id: nav
-                        required property int index
-                        required property string modelData
+                        required property int modelData
+                        readonly property int slot: modelData
                         Layout.fillWidth: true; spacing: 0
-                        Divider { visible: nav.index===4; Layout.topMargin: 9; Layout.bottomMargin: 13 }
+                        Divider { visible: nav.slot===4; Layout.topMargin: 9; Layout.bottomMargin: 13 }
                         Btn {
-                            Layout.fillWidth: true; implicitHeight: 42
-                            objectName: "nav-"+nav.index; symbol: symbols[nav.index]; text: nav.modelData; selected: page===nav.index
-                            flatStyle: true; onClicked: page = nav.index
+                            Layout.fillWidth: true; implicitHeight: win.height<700 ? 36 : 42
+                            objectName: "nav-"+nav.slot; symbol: symbols[nav.slot]; text: names[nav.slot]; selected: page===nav.slot || (page===9 && nav.slot===10)
+                            flatStyle: true; onClicked: page = nav.slot
                             Rectangle {
-                                visible: (nav.index===4 && dirty) || (nav.index===7 && (!!release.newer || localInstaller)) || (nav.index===2 && browserIssues>0)
+                                visible: (nav.slot===4 && dirty) || (nav.slot===7 && (!!release.newer || localInstaller)) || (nav.slot===2 && browserIssues>0)
                                 width: 7; height: 7; radius: 4; color: win.blue
                                 anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
                             }
@@ -718,7 +1350,28 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
             RowLayout {
                 Layout.fillWidth: true; Layout.margins: 26; Layout.bottomMargin: 7
+                Btn {
+                    objectName: "backToExtras"; visible: page===9; flatStyle: true
+                    symbol: "M20 12H4m7-7-7 7 7 7"; Accessible.name: "К разделу Дополнительно"
+                    implicitWidth: 38; Layout.rightMargin: 3; onClicked: page=10
+                }
                 Txt { text: browserView ? "Electron и Chromium" : page===2 && launchView ? "Запуски Steam" : names[page]; font.pixelSize: 26; font.weight: Font.Bold; Layout.fillWidth: true }
+                Txt {
+                    visible: page===9; font.pixelSize: 14; font.weight: Font.Medium
+                    text: tasks.joySet ? "Сохраняем…" : !joyPreferences.revision ? "Разделение Steam" :
+                          joyEnabled ? "Включено" : "Выключено"
+                    color: joyEnabled ? win.mint : win.sub
+                    objectName: "joySwitchState"
+                }
+                SteamSwitch { visible: page===9; objectName: "joySwitch"; Layout.rightMargin: 10 }
+                Btn {
+                    objectName: "byFileButton"
+                    visible: page===0 && win.byFile
+                    text: "По файлу"
+                    symbol: "M5 3h9l5 5v13H5z M14 3v6h5 M9 15h6 M12 12v6"
+                    enabled: !busy && !pending
+                    onClicked: fileRules.open()
+                }
                 Btn {
                     objectName: "torrentCheck"
                     visible: page===0 && torrents && strictReady
@@ -731,9 +1384,9 @@ ApplicationWindow {
                     onClicked: { page=3; checksPage.currentIndex=0 }
                 }
                 Btn {
-                    visible: [0,1,3,4,6].includes(page); symbol: reloadIcon
+                    objectName: "refreshPage"; visible: [0,1,3,4,6,9].includes(page); symbol: reloadIcon
                     text: page===3 && tasks.advanced ? "Проверка…" : "Обновить"
-                    enabled: !busy && !pending && !tasks.advanced; onClicked: refresh()
+                    enabled: !busy && !pending && !tasks.advanced && !tasks.joyPlan; onClicked: refresh()
                 }
                 Btn {
                     objectName: "browserReport"
@@ -907,7 +1560,7 @@ ApplicationWindow {
                 }
             }
 
-            // Traffic is collected only while the activity page is visible.
+            // Traffic is collected on visible activity and live session pages.
             ColumnLayout {
                 visible: page===2 && !launchView && !browserView; Layout.fillWidth: true; Layout.fillHeight: true
                 Layout.leftMargin: 27; Layout.rightMargin: 27; spacing: 13
@@ -975,12 +1628,12 @@ ApplicationWindow {
                     }
                     RowLayout {
                         Body { text: "Последние 60 измерений" }
-                        Txt { font.pixelSize: 12; color: win.sub; text: meter.source==="nft" ? "IPv4 и IPv6  ·  TCP и UDP" :
+                        Txt { font.pixelSize: 12; color: win.sub; text: meter.isolated ? "Steam  ·  IPv4  ·  TCP и UDP" : meter.source==="nft" ? "IPv4 и IPv6  ·  TCP и UDP" :
                             meter.source==="tcp" ? "Только открытые TCP-соединения" : "Нет данных" }
                     }
                 }
                 Body {
-                    text: meter.source==="tcp" ? "Для учёта UDP и проверки выходного интерфейса нужны новые системные службы. Сейчас показана оценка по открытым TCP-сокетам." :
+                    text: meter.isolated ? "Скорость указана для всей группы. В каждой строке Steam видно, сколько данных идёт напрямую и через VPN." : meter.source==="tcp" ? "Для учёта UDP и проверки выходного интерфейса нужны новые системные службы. Сейчас показана оценка по открытым TCP-сокетам." :
                           meter.source==="nft" && !meter.finalDevices ? "В версии 2.0 интерфейс указан до перенаправления трафика. Для точного измерения обновите службы." :
                           "Выберите процесс для отдельного графика. Игры в общей группе Steam учитываются вместе с клиентом."
                 }
@@ -990,7 +1643,8 @@ ApplicationWindow {
                     delegate: Rectangle {
                         required property var modelData
                         id: itemLive; objectName: "row-"+modelData.scope
-                        width: live.width; height: 65; radius: 8
+                        readonly property bool compact: !!modelData.splitLabel && live.width < 850
+                        width: live.width; height: compact ? 81 : 65; radius: 8
                         color: scope===modelData.scope ? win.tint : liveHover.hovered ? win.side : "transparent"
                         HoverHandler { id: liveHover; cursorShape: Qt.PointingHandCursor }
                         TapHandler { onTapped: scope=scope===modelData.scope ? "" : modelData.scope }
@@ -999,11 +1653,13 @@ ApplicationWindow {
                             ColumnLayout {
                                 Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 2
                                 Txt { text: modelData.title; font.weight: Font.DemiBold; Layout.fillWidth: true }
-                                Txt { text: modelData.torrent ? "Отдельный DNS  ·  1.1.1.1 и 1.0.0.1" : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : ""); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
+                                Txt { objectName: "speed-"+modelData.scope
+                                    text: itemLive.compact ? modelData.splitLabel.replace("   ·   ", "\n") :
+                                          modelData.splitLabel || (modelData.torrent ? "Отдельный DNS  ·  1.1.1.1 и 1.0.0.1" : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : "")); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
                             }
                             ColumnLayout {
                                 Layout.preferredWidth: 137; spacing: 2
-                                Txt { text: modelData.torrent ? "Только напрямую" : modelData.mode==="direct" ? "Напрямую" : modelData.mode==="vpn" ? "Система" : "Неизвестно"
+                                Txt { text: modelData.routeLabel || (modelData.torrent ? "Только напрямую" : modelData.mode==="direct" ? "Напрямую" : modelData.mode==="vpn" ? "Система" : "Неизвестно")
                                     color: modelData.mode==="direct" ? win.mint : win.sub }
                                 Txt { text: modelData.path || "Нет измерения"; font.pixelSize: 12; color: win.sub }
                             }
@@ -1144,7 +1800,7 @@ ApplicationWindow {
                                 Txt { text: launchCard.game.shared ? "Выход всей группы" : "Выходной интерфейс"; font.pixelSize: 12; color: win.sub }
                                 Txt { objectName: "device-"+launchCard.game.appid; text: launchCard.game.device || "Нет измерения"
                                     Layout.fillWidth: true; font.weight: Font.DemiBold; color: launchCard.game.device ? win.blue : win.sub }
-                                Body { text: !launchCard.game.device ? (meter.finalDevices ? "Ждём трафик" : "Нужны счётчики 2.1") :
+                                Body { text: !launchCard.game.device ? (launchCard.game.isolated ? (launchCard.game.mode==="?" ? "Нет данных сеанса" : "Ждём трафик") : meter.finalDevices ? "Ждём трафик" : "Нужны счётчики 2.1") :
                                       launchCard.game.age>0 ? launchCard.game.age+" с назад" : "Сейчас" }
                             }
                         }
@@ -1161,7 +1817,7 @@ ApplicationWindow {
                 }
                 Body {
                     visible: observing && launches.length>0
-                    text: "«Как в системе» зависит от подключения VPN. Исключения могут направить часть пакетов через другой интерфейс. У игр в общей группе Steam счётчик один."
+                    text: meter.isolated ? "У игр с одинаковым режимом один график. DNS сеанса Steam проходит через VPN." : "«Как в системе» зависит от подключения VPN. Исключения могут направить часть пакетов через другой интерфейс. У игр в общей группе Steam счётчик один."
                 }
             }
 
@@ -1173,7 +1829,7 @@ ApplicationWindow {
                     Layout.fillWidth: true; spacing: 12
                     Metric { label: "С меткой NoVPN"; value: net.direct || "Нет данных"; accent: net.good ? win.mint : win.ink }
                     Metric { label: "Системный маршрут"; value: net.regular || "Нет данных" }
-                    Metric { label: "DNS на адаптере"; value: net.dnsOk ? "Настроен" : "Проверьте"; accent: net.dnsOk ? win.mint : win.warning }
+                    Metric { label: net.adapterDnsTls ? "DNS на адаптере" : "Прямой DNS NoVPN"; value: net.dnsOk ? (net.dnsTls ? "DNS over TLS" : "Настроен") : "Проверьте"; accent: net.dnsOk ? win.mint : win.warning }
                 }
                 RowLayout {
                     id: checksPage
@@ -1280,13 +1936,24 @@ ApplicationWindow {
                         Txt { text: connection.time || ""; color: win.sub; font.pixelSize: 12 }
                     }
                     Body { text: connection.reason || "" }
+                    Btn {
+                        objectName: "compareGet"; text: "Сравнить с GET"
+                        visible: canCompareSite
+                        enabled: !busy && installed && !tasks.connection
+                        onClicked: {
+                            confirmTest.request=Object.assign({}, lastTest, {compareGet:true})
+                            confirmTest.open()
+                        }
+                    }
                     Body {
                         visible: !!connection.rows?.length
                         text: "Проверка  ·  "+(connection.mode || "")+"     "+(connection.outputs?.length ?
-                            "Измеренный выход  ·  "+connection.outputs.join(", ") : "Нет подтверждения от счётчиков")+
+                            "Первый интерфейс  ·  "+connection.outputs.join(", ") : "Нет подтверждения от счётчиков")+
                             "     "+ms(connection.elapsedMs)
                         font.weight: Font.Medium
                     }
+                    Body { objectName: "routeHint"; visible: !!text; text: connection.routeHint || "" }
+                    Body { objectName: "dnsHint"; visible: !!text; text: connection.dnsHint || "" }
                     Divider {}
                     RowLayout {
                         Layout.fillWidth: true; visible: !!connection.rows?.length
@@ -1314,6 +1981,23 @@ ApplicationWindow {
                     Divider {}
                     Body { text: "Что можно сделать"; color: win.blue; font.weight: Font.DemiBold }
                     Body { text: connection.action || ""; color: win.ink }
+                    Body { objectName: "siteHint"; visible: !!text; text: connection.siteHint || "" }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: connection.vkMobile===true && lastTest.profile==="host" && currentTest(lastTest)
+                        Field {
+                            id: vkAddress; objectName: "vkMobileAddress"
+                            text: "https://m.vk.ru/"; readOnly: true; selectByMouse: true
+                            Accessible.name: "Мобильная версия ВК"
+                        }
+                        Btn {
+                            objectName: "copyVkMobile"; text: "Скопировать адрес"
+                            onClicked: {
+                                vkAddress.selectAll(); vkAddress.copy(); vkAddress.deselect()
+                                announce("Адрес мобильной версии ВК скопирован.",false)
+                            }
+                        }
+                    }
                     Btn {
                         id: expandedTests; objectName: "connectionDetails"; visible: !!connection.attempts?.length
                         checkable: true; flatStyle: true; fg: win.blue
@@ -1321,7 +2005,10 @@ ApplicationWindow {
                     }
                     ColumnLayout {
                         Layout.fillWidth: true; visible: expandedTests.checked; spacing: 9
-                        Body { text: "Время в строке включает все попытки. Службы проверяются параллельно. Интерфейс сокета определён по исходному адресу, итоговый выход всей проверки — по счётчикам группы." }
+                        Body { text: (connection.profile==="host" || connection.profile==="models" ?
+                            "Для HEAD и GET показано время запроса после установки HTTPS. Общее время каждой попытки включает новое соединение. " :
+                            "Время в строке включает все попытки. Службы проверяются параллельно. ")+
+                            "Интерфейс сокета определён по исходному адресу. Счётчики группы не показывают дальнейший маршрут внутри VPN." }
                         Repeater {
                             model: connection.attempts || []
                             ColumnLayout {
@@ -1329,14 +2016,63 @@ ApplicationWindow {
                                 readonly property var a: modelData
                                 Layout.fillWidth: true; spacing: 3
                                 Divider {}
-                                Body { color: win.ink; text: attempt.a.target+"  ·  "+attempt.a.result+"  ·  "+ms(attempt.a.ms) }
+                                Body { color: win.ink; text: (attempt.a.method ? attempt.a.method+"  ·  " : "")+attempt.a.target+"  ·  "+attempt.a.result+"  ·  "+ms(attempt.a.ms) }
                                 Body { text: (attempt.a.device ? "Сокет "+attempt.a.device+"   " : "")+
                                      (attempt.a.dnsMs!==null ? "DNS "+ms(attempt.a.dnsMs)+"   " : "")+
                                      (attempt.a.tcpMs!==null ? "TCP "+ms(attempt.a.tcpMs)+"   " : "")+
                                      (attempt.a.tlsMs!==null ? "TLS "+ms(attempt.a.tlsMs)+"   " : "")+
+                                     (attempt.a.httpMs!=null ? "HTTP "+ms(attempt.a.httpMs)+"   " : "")+
                                      (attempt.a.queries ? "Запросов DNS — "+attempt.a.queries : "") }
                             }
                         }
+                    }
+                }
+                Box {
+                    visible: checksPage.currentIndex===0
+                    objectName: "privacyCard"
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Heading { text: "Что видит провайдер?" }
+                        Txt { text: privacyResult.time || ""; color: win.sub; font.pixelSize: 12 }
+                    }
+                    Body { text: "Разовая проверка прямого подключения к example.com. Браузер и другие приложения могут использовать свои настройки DNS и шифрования." }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Btn {
+                            objectName: "privacyCheck"; primary: !privacyPending
+                            text: privacyPending ? "Остановить" : privacyResult.time ? "Проверить снова" : "Проверить"
+                            enabled: privacyPending || (!busy && !tasks.connection && !tasks.network && installed && !dirty && typeof net.dnsTls==="boolean")
+                            onClicked: if (privacyPending) send("stopConnection"); else {
+                                confirmPrivacy.expectedDnsTls=net.dnsTls
+                                confirmPrivacy.open()
+                            }
+                        }
+                        Btn {
+                            objectName: "privacySettings"; text: "Настроить DNS"
+                            enabled: !busy && !tasks.connection
+                            onClicked: { page=4; networkScroll.contentItem.contentY=0 }
+                        }
+                        Btn {
+                            objectName: "splitLink"; text: "Разделение DNS"
+                            onClicked: checksPage.currentIndex=2
+                        }
+                        BusyIndicator { visible: privacyPending; running: visible; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
+                    }
+                    Body {
+                        visible: !privacyPending && (!installed || dirty || !!privacyResult.cancelled || !!privacyResult.error || (!!privacyResult.time && !privacyResult.privacy))
+                        text: !installed ? "Установите службы NoVPN для проверки прямого подключения." :
+                            dirty ? "Примените или сбросьте изменения сети перед проверкой." :
+                            privacyResult.cancelled ? "Проверка остановлена." : privacyResult.error || privacyResult.reason || "Не удалось подтвердить сетевой режим."
+                        color: win.warning
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 10; visible: !!privacyResult.privacy && !privacyPending && !dirty && installed
+                        Divider {}
+                        ResultRow { objectName: "privacyDns"; item: ({title:"Запрос имени сайта",detail:"От компьютера до DNS-сервера",value:privacyDns,ok:privacy.dns==="dot-replied"}) }
+                        ResultRow { item: ({title:"Содержимое страницы",detail:"Путь и данные в HTTPS",value:privacy.https ? "Защищено TLS" : "Нет подтверждения",ok:privacy.https===true}) }
+                        ResultRow { item: ({title:"Имя сайта",detail:"В этом тесте HTTPS работает без ECH",value:privacy.sni==="visible" ? "Видно при подключении" : "Не удалось проверить",ok:false}) }
+                        Body { visible: !privacy.https && !!privacyResult.reason; color: win.warning; text: privacyResult.reason || "" }
+                        Body { text: "При прямом подключении провайдер видит IP сервера, время соединения и объём передачи. DNS-сервер знает запрошенное имя." }
                     }
                 }
                 Box {
@@ -1380,6 +2116,72 @@ ApplicationWindow {
                     Body { visible: !!routeLabel; text: routeLabel; font.weight: Font.DemiBold; color: win.ink }
                 }
                 Box {
+                    visible: checksPage.currentIndex===2
+                    objectName: "splitCard"
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 12
+                        Heading { text: "Разделение DNS" }
+                        Txt { text: splitResult.time || ""; color: win.sub; font.pixelSize: 12 }
+                        BusyIndicator { visible: splitPending; running: visible; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                        Btn {
+                            objectName: "splitCheck"; primary: !splitPending
+                            text: splitPending ? "Остановить" : splitResult.time ? "Сравнить снова" : "Сравнить выходы"
+                            enabled: splitPending || (installed && !busy && !tasks.network && !tasks.connection && !dirty)
+                            onClicked: if (splitPending) send("stopConnection"); else {
+                                confirmSplit.device=net.direct||""
+                                confirmSplit.route=net.regular||""
+                                confirmSplit.open()
+                            }
+                        }
+                    }
+                    Body {
+                        id: splitHeadline; objectName: "splitHeadline"
+                        color: splitPending ? win.sub : splitResult.error || splitResult.severity==="error" ? win.danger :
+                            splitResult.severity==="warning" ? win.warning : splitResult.severity==="ok" ? win.mint : win.sub
+                        font.pixelSize: 14; font.weight: Font.Medium
+                        text: !installed ? "Для проверки нужны работающие службы NoVPN." :
+                            dirty ? "Примените или сбросьте изменения сети." :
+                            splitPending ? "Проверяю шифрование и сравниваю адреса выхода…" :
+                            splitResult.cancelled ? "Сравнение остановлено." : splitResult.error || splitResult.title ||
+                            "Включите VPN, чтобы сравнить два зашифрованных DNS-запроса."
+                    }
+                    ColumnLayout {
+                        visible: !dirty && installed
+                        Layout.fillWidth: true; spacing: 10
+                        Repeater {
+                            model: splitResult.rows || []
+                            delegate: ColumnLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Divider {}
+                                ResultRow {
+                                    item: ({title:modelData.title,detail:modelData.path+(modelData.device ? "  ·  "+modelData.device : ""),
+                                        value:modelData.result,ok:modelData.status==="ok"})
+                                }
+                            }
+                        }
+                        Body {
+                            visible: !!splitResult.reason || (!splitPending && !splitResult.time && !splitResult.error && !splitResult.cancelled)
+                            text: splitResult.reason || "NoVPN проверит vk.ru напрямую, а example.com через VPN. Если оба запроса выйдут с одного адреса, вы увидите предупреждение."
+                        }
+                        Body {
+                            objectName: "splitScope"; visible: !!splitResult.action
+                            text: splitResult.action || ""; font.pixelSize: 12
+                        }
+                        Divider { visible: !!splitResult.systemHint }
+                        Body {
+                            objectName: "splitSystem"; visible: !!splitResult.systemHint
+                            color: splitResult.systemPolicy==="tunnel" || splitResult.systemPolicy==="wan" ? win.warning : win.sub
+                            text: splitResult.systemHint || ""
+                        }
+                        Body {
+                            objectName: "splitAdapter"; visible: !!splitResult.adapterHint
+                            color: ["adapter","happ"].includes(splitResult.adapterPolicy) ? win.sub : win.warning
+                            text: splitResult.adapterHint || ""
+                        }
+                    }
+                }
+                Box {
                     visible: checksPage.currentIndex===1 || checksPage.currentIndex===2
                     Heading { text: checksPage.currentIndex===1 ? "Состояние компонентов" : "Проверки на компьютере" }
                     Body { visible: checksPage.currentIndex===2 && !details.length; text: tasks.advanced ? "Проверяю службы и правила…" : "Данные недоступны" }
@@ -1398,10 +2200,56 @@ ApplicationWindow {
             }
 
             PageScroll {
+                visible: page===10
+                Box {
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 12
+                        Image { source: win.svg(symbols[9],win.blue); sourceSize: Qt.size(22,22) }
+                        Heading { text: "Разделение трафика Steam" }
+                        SteamSwitch { objectName: "joySettingsSwitch"; visible: !win.installerWindow }
+                    }
+                    Body { text: "Вход и магазин работают через VPN. Распознанные загрузки Steam идут напрямую. Для каждой игры можно выбрать маршрут." }
+                    Body { visible: win.installerWindow; objectName: "steamInstallHint"
+                           text: localInstaller ? "Для включения установите эту версию NoVPN и откройте «Дополнительно» в установленном менеджере." :
+                                                  "Настройка доступна в установленном менеджере NoVPN в разделе «Дополнительно»." }
+                    Body { visible: !win.installerWindow
+                           text: "После включения или выключения разделения полностью выйдите из Steam и запустите его заново." }
+                    Divider {}
+                    RowLayout {
+                        visible: !win.installerWindow
+                        Layout.fillWidth: true; spacing: 16
+                        Body { objectName: "joySettingHint"; color: joyError || (inSession && !joyEnabled) ? win.warning : win.sub
+                               text: joyError || joyHint }
+                        Btn { text: "Настроить"; objectName: "openJoy"; flatStyle: true
+                              symbol: symbols[5]; onClicked: page=9 }
+                    }
+                }
+                Box {
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 12
+                        Image { source: win.svg(symbols[7],win.blue); sourceSize: Qt.size(22,22) }
+                        Heading { text: "Закрывать приложения перед обновлением"; wrapMode: Text.Wrap }
+                        PreferenceSwitch {
+                            objectName: "closeOnUpdate"; checked: prefs.closeOnUpdate===true
+                            Accessible.name: "Закрывать приложения перед обновлением"
+                            enabled: !busy && !tasks.updatePlan && !tasks.preference
+                            onClicked: {
+                                const selected=checked
+                                checked=Qt.binding(function(){return win.prefs.closeOnUpdate===true})
+                                send("preference",{key:"closeOnUpdate",value:selected})
+                            }
+                        }
+                    }
+                    Body { text: "NoVPN покажет список приложений с активными правилами и попросит подтвердить их закрытие. Сначала сохраните работу и завершите загрузки." }
+                    Body { color: win.ink; text: "Если за 30 секунд приложения не закроются, обновление остановится. После обновления запустите их вручную." }
+                }
+            }
+            PageScroll {
+                id: networkScroll; objectName: "networkScroll"
                 visible: page===4
                 Alert { visible: !advanced; caution: true; message: "Для переключения адаптера и правил доменов обновите службы NoVPN." }
                 Btn { visible: localInstaller; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                    enabled: serviceReady; onClicked: localSetup.open() }
+                    enabled: serviceReady; onClicked: requestInstall({local:true}) }
                 Box {
                     Heading { text: "Выход в интернет" }
                     Body { text: "NoVPN выбирает Ethernet или Wi-Fi с наименьшей метрикой. При равенстве сохраняется доступный текущий адаптер." }
@@ -1422,6 +2270,144 @@ ApplicationWindow {
                     Body { text: "Сейчас используется "+net.iface+". Новые соединения получат обновлённый путь. Старым может потребоваться перезапуск приложения." }
                 }
                 Box {
+                    objectName: "adapterDnsSettings"
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Heading { text: "Защищённый DNS" }
+                        Txt {
+                            objectName: "adapterDnsStatus"
+                            text: adapterDnsEdited ? (adapterDnsTls ? "Будет включён" : "Будет выключен") :
+                                legacyDns ? "Только приложения" : adapterDnsTls ? (net.dnsOk && net.adapterDnsTls ? "Включён" : "Нужна проверка") : "Выключен"
+                            color: adapterDnsEdited || legacyDns || (adapterDnsTls && !(net.dnsOk && net.adapterDnsTls)) ? win.warning : adapterDnsTls ? win.mint : win.sub
+                            font.weight: Font.Medium
+                        }
+                        DnsToggle {
+                            objectName: "adapterDnsSwitch"; checked: adapterDnsTls; Accessible.name: "Защищённый DNS"
+                            enabled: canEditDns
+                            onClicked: { adapterDnsTls=checked; if (!checked) happDns=false; editDns() }
+                        }
+                    }
+                    RowLayout {
+                        visible: !!config.canHappDns || !!config.happDns
+                        enabled: canEditDns && !!config.canHappDns
+                        Btn {
+                            objectName: "dnsAutoMode"; text: "Авто"; selected: autoDns
+                            Accessible.name: "Авто. Шифровать только прямой DNS"
+                            Accessible.checkable: true; Accessible.checked: selected
+                            onClicked: { adapterDnsTls=true; happDns=false; editDns() }
+                        }
+                        Btn {
+                            objectName: "happDnsSwitch"; text: "Разделять по доменам"; selected: happDns
+                            Accessible.name: "Разделять защищённый DNS по доменам"
+                            Accessible.checkable: true; Accessible.checked: selected
+                            onClicked: { adapterDnsTls=true; happDns=true; editDns() }
+                        }
+                    }
+                    Body {
+                        objectName: "dnsAutoPolicy"; visible: !happDns
+                        text: "В режиме «Авто» NoVPN шифрует прямой DNS через Ethernet или Wi-Fi. Запросами в туннеле управляет VPN. Когда он отключается, защита срабатывает сразу после возврата на прямой маршрут."
+                    }
+                    Body {
+                        visible: autoDns && happCount>0
+                        text: "Список доменов сохранится. В режиме «Авто» он не применяется."
+                    }
+                    Body { text: "NoVPN передаёт обычные запросы (TCP и UDP, порт 53) в Cloudflare по TLS. Маршруты сайтов и собственный защищённый DNS программ сохраняются." }
+                    Body {
+                        objectName: "adapterDnsState"
+                        text: !config.canAdapterDns ? "Для этой функции обновите системные службы NoVPN." :
+                            config.dnsNeedsMark ? "Для шифрования DNS нужна маркировка BPF." :
+                            adapterDnsEdited || happEdited ? "Нажмите «Применить к сети». Сейчас "+(config.happDns ? "действует разделение по доменам." : config.adapterDnsTls ? "включён режим «Авто»." : "защита адаптера выключена.") :
+                            legacyDns ? "Старая настройка пока защищает только приложения с прямым правилом. Включите защиту, чтобы охватить все запросы на адаптере." :
+                            adapterDnsTls && !(net.dnsOk && net.adapterDnsTls) ? "Проверьте службу DNS в диагностике." :
+                            adapterDnsTls ? "При сбое открытый DNS блокируется. Локальные имена могут стать недоступны." : ""
+                        visible: !!text
+                        color: adapterDnsTls && net.dnsOk && net.adapterDnsTls && !adapterDnsEdited && !happEdited ? win.sub : win.warning
+                    }
+                }
+                Box {
+                    objectName: "happDnsSettings"
+                    visible: happDns
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Heading { text: "Разделение DNS" }
+                        Txt {
+                            objectName: "happDnsStatus"
+                            text: happEdited ? "Есть правки" : !happDns ? "Выключено" :
+                                !net.dnsOk || !net.happDns || happState==="unknown" ? "Проверьте сеть" :
+                                happState==="sing-box" ? "sing-box" : happState==="happ" ? "Happ" :
+                                happState==="awg-go" ? "AmneziaWG-Go" : happState==="amneziawg" ? "AmneziaWG" :
+                                happState==="online" ? "Туннель поднят" : happState==="offline" ? "VPN отключён" : "Проверьте сеть"
+                            color: happEdited || (happDns && (!net.dnsOk || !net.happDns || happState==="unknown")) ? win.warning :
+                                happDns ? win.mint : win.sub
+                            font.weight: Font.Medium
+                        }
+                    }
+                    Body {
+                        text: "DNS прямых приложений и доменов из списка идёт напрямую. Остальные запросы идут через активный туннель Happ, sing-box или AmneziaWG. Оба пути используют TLS."
+                    }
+                    Body {
+                        objectName: "happPolicy"
+                        text: !config.canHappDns ? "Обновите системные службы для изменения разделения." :
+                            happState==="unknown" && net.happDns ? "Не удалось выбрать туннель. Проверьте, что активен один поддерживаемый VPN. Прямые правила продолжают работать." :
+                            "Без туннеля все обычные DNS-запросы идут напрямую с шифрованием. Если туннель не отвечает или их несколько, запросы для VPN останавливаются."
+                        color: !config.canHappDns || (happDns && happState==="unknown") ? win.warning : win.sub
+                    }
+                    RowLayout {
+                        visible: happDns
+                        Layout.fillWidth: true
+                        Btn {
+                            objectName: "happImport"; text: tasks.happImport ? "Чтение…" : "Взять из Happ"
+                            enabled: advanced && !!config.canHappDns && !tasks.happImport && !busy
+                            onClicked: send("happImport")
+                        }
+                        Btn {
+                            objectName: "happVk"; text: "Добавить ВК"
+                            enabled: advanced && !!config.canHappDns && !tasks.happImport && !busy
+                            onClicked: {
+                                let rules = (happDirect.toLowerCase().match(/[^,\s]+/g) || [])
+                                for (let d of ["vk.ru","vk.com","userapi.com","vk.me","vk-cdn.net","vkvideo.ru","vk-portal.net"]) {
+                                    if (!rules.some(k => k===d || d.endsWith("."+k))) rules.push(d)
+                                }
+                                happInput.text=rules.join(" ")
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                        Txt { objectName: "happCount"; text: "Правил — "+happCount; color: happCount>4096 ? win.warning : win.sub }
+                    }
+                    Body {
+                        objectName: "happImportNote"; visible: happDns && !!happNote
+                        text: happNote; color: win.mint
+                    }
+                    ScrollView {
+                        id: happView; visible: happDns
+                        Layout.fillWidth: true; Layout.preferredHeight: 116
+                        clip: true; contentWidth: availableWidth
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        TextArea {
+                            id: happInput; objectName: "happDirect"; wrapMode: Text.Wrap
+                            Accessible.name: "Прямые домены DNS"
+                            padding: 11; rightPadding: 20; font.pixelSize: 14
+                            enabled: advanced && !!config.canHappDns && !tasks.happImport && !busy
+                            placeholderText: "Прямые домены через пробел, например vk.ru и full:example.org"
+                            color: win.ink; placeholderTextColor: win.sub
+                            background: Rectangle { radius: 8; color: win.paper; border.color: happInput.activeFocus ? win.blue : win.line }
+                            onTextChanged: if (!loadingDraft) { happDirect=text; happNote=""; editDns() }
+                        }
+                    }
+                    Body {
+                        visible: happDns && !happCount; color: win.warning
+                        text: "Список пуст. Добавьте домены или возьмите их из Happ. При активном VPN прямой DNS останется только у приложений с прямым правилом."
+                    }
+                    Body {
+                        visible: happDns
+                        text: "Домен включает поддомены. Для одного имени укажите full:example.org. Исключения по доменам ниже имеют приоритет для обычного DNS."
+                    }
+                    Body {
+                        visible: happDns
+                        text: "«Взять из Happ» заменяет список копией доменных правил. После смены профиля обновите её. Правила по IP не переносятся, потому что до ответа DNS адрес ещё неизвестен."
+                    }
+                }
+                Box {
                     Heading { text: "Исключения по доменам" }
                     Body { text: "Адреса этих доменов пойдут по основной таблице маршрутов, даже для приложений NoVPN. Они могут пройти через VPN. Изменение затронет и другие сайты на тех же IP." }
                     TextArea {
@@ -1439,13 +2425,15 @@ ApplicationWindow {
                             value:modelData.stale ? "Ожидает DNS" : "Актуально",ok:!modelData.stale}) }
                     }
                 }
-                RowLayout {
-                    visible: advanced || dirty
-                    Layout.alignment: Qt.AlignRight
-                    Btn { objectName: "resetDraft"; text: "Сбросить правки"; enabled: dirty && !busy; onClicked: setDraft(config,false) }
-                    Btn { objectName: "configure"; text: "Применить к сети"; primary: true; enabled: advanced && dirty && !busy && (autoIface || config.interfaces.includes(iface))
-                        onClicked: confirmNetwork.open() }
-                }
+            }
+            RowLayout {
+                visible: page===4 && (advanced || dirty)
+                Layout.fillWidth: true; Layout.leftMargin: 27; Layout.rightMargin: 27
+                Layout.topMargin: 10; Layout.bottomMargin: 16; spacing: 10
+                Item { Layout.fillWidth: true }
+                Btn { objectName: "resetDraft"; text: "Сбросить правки"; enabled: dirty && !busy && !tasks.happImport; onClicked: setDraft(config,false) }
+                Btn { objectName: "configure"; text: "Применить к сети"; primary: true; enabled: advanced && dirty && !busy && !tasks.connection && !tasks.happImport && (config.canHappDns || !happEdited) && (config.canAdapterDns || !adapterDnsEdited) && (autoIface || config.interfaces.includes(iface))
+                    onClicked: confirmNetwork.open() }
             }
 
             PageScroll {
@@ -1483,7 +2471,7 @@ ApplicationWindow {
                 }
                 Box {
                     Heading { text: "Резервные копии" }
-                    Body { visible: dirty; text: "Чтобы восстановить копию, сначала примените или сбросьте изменения в разделе «Сеть»."; color: win.warning }
+                    Body { visible: dirty; text: "Чтобы восстановить копию, сначала примените или сбросьте изменения в разделе «Настройки»."; color: win.warning }
                     Body { text: "NoVPN хранит 20 последних копий. Экспорт включает действующие правила, профили и параметры сети. Сетевые настройки применяются отдельно." }
                     RowLayout {
                         Btn { text: "Экспорт JSON"; enabled: !busy && !pending; onClicked: send("export") }
@@ -1531,6 +2519,344 @@ ApplicationWindow {
                         text: tasks.journal ? "Загрузка…" : systemEvents ? "Нет доступных записей служб NoVPN" : "Событий пока нет" }
                 }
                 Body { text: systemEvents ? "До 60 записей из journalctl с правами текущего пользователя." : "До 150 локальных записей. Журнал не отправляется в GitHub." }
+            }
+
+            PageScroll {
+                id: joyPage; objectName: "joyPage"; visible: page===9
+                Box {
+                    visible: !joyEnabled && !inSession
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Image { source: win.svg(symbols[9],win.blue); sourceSize: Qt.size(22,22) }
+                        Heading { text: "Разделение трафика Steam" }
+                    }
+                    Body { text: joyUnavailable ? joyHint : joyBackend ? "Включите разделение и откройте Steam обычным способом. Правила сохранятся после закрытия окна." : "Включите переключатель вверху, чтобы запускать Steam из NoVPN. Вход и магазин пойдут через VPN, а загрузки SteamPipe — напрямую." }
+                    Body { text: "Для каждой игры можно выбрать свой маршрут. NoVPN запомнит его и после перезагрузки." }
+                    Body { visible: !!joyError; text: joyError; color: win.warning }
+                }
+                Box {
+                    visible: joyEnabled || inSession
+                    inset: 18
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Rectangle {
+                            width: 9; height: 9; radius: 5
+                            color: joyWorking || tasks.joyPlan ? win.blue :
+                                   inSession || joyAutomatic || (!joyBackend && joy.canStart && (!joyTest.time || joyTest.online)) ? win.mint : win.warning
+                        }
+                        Heading { objectName: "joyStatus"; text: joyStatus() }
+                        Btn {
+                            objectName: "joyCheck"; visible: !inSession && !joyBackend
+                            text: "Проверить связь"; symbol: win.width>=1010 ? symbols[3] : ""
+                            enabled: joyReady && !!joy.canTest
+                            onClicked: joyApprove(false)
+                        }
+                        Btn {
+                            objectName: "joyStart"; visible: !inSession && !joyBackend
+                            text: "Запустить Steam"; symbol: win.width>=1010 ? "M6 4l13 8L6 20z" : ""
+                            primary: true; enabled: joyReady && !!joy.canStart
+                            onClicked: joyApprove(true)
+                        }
+                        Btn {
+                            objectName: "joyTraffic"; visible: inSession
+                            text: "Активность"; symbol: symbols[2]
+                            onClicked: { scope=""; page=2 }
+                        }
+                    }
+                    Body {
+                        visible: !!text; objectName: "joyMessage"
+                        text: (pending || dirty) ? "Сначала сохраните или отмените изменения в NoVPN." :
+                              tasks.joySet ? "Сохраняем настройку…" :
+                              joyWorking ? "Временная сеть не меняет системные маршруты. Дождитесь окончания проверки." :
+                              joy.message || ""
+                        color: inSession || joyWorking ? win.sub : win.warning
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Repeater {
+                            model: ["Вход и магазин","Загрузки Steam","DNS сеанса"]
+                            Rectangle {
+                                id: tile
+                                required property int index
+                                required property string modelData
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                implicitHeight: 91; radius: 9; color: win.side
+                                readonly property bool direct: index===1
+                                readonly property color accent: direct ? win.mint : win.blue
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.margins: 13; spacing: 3
+                                    Txt { text: tile.modelData; font.pixelSize: 13; color: win.sub; Layout.fillWidth: true }
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 7
+                                        Image {
+                                            source: win.svg(tile.direct ? "M5 19L19 5M7 5h12v12" :
+                                                            "M12 2l8 3v6q0 7-8 11-8-4-8-11V5z M8 11l3 3 5-6",tile.accent)
+                                            sourceSize: Qt.size(19,19)
+                                        }
+                                        Txt {
+                                            Layout.fillWidth: true; font.weight: Font.DemiBold
+                                            font.pixelSize: 17; color: tile.accent
+                                            text: tile.direct ? "Напрямую" : "Через VPN"
+                                        }
+                                    }
+                                    Txt {
+                                        Layout.fillWidth: true; font.pixelSize: 12; color: win.sub
+                                        text: tile.direct ? ((joy.wan ? joy.wan+" · " : "")+"только SteamPipe") :
+                                              tile.index===2 ? (joyBackend ? "DNS клиента Steam" : "Для клиента и игр") : joy.vpn || "Нужен туннель TUN"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Body {
+                        visible: !inSession && !joyTest.time && !joyError && !joyWorking
+                        text: joyBackend ? "Это план для обычного запуска Steam. Работающий клиент сохранит свои маршруты до выхода." :
+                              "Это план маршрутов. Кнопка «Проверить связь» покажет результат отдельных запросов."
+                    }
+                    Body {
+                        visible: !!joyError; text: joyError; color: win.warning; objectName: "joyError"
+                    }
+                    RowLayout {
+                        visible: !!joyTest.time && !inSession; Layout.fillWidth: true
+                        Txt {
+                            objectName: "joyTestSummary"
+                            text: (joyAll ? "Оба маршрута подтверждены" : !joyTest.online ? "Вход через VPN не подтверждён" :
+                                   !directTested ? "Прямой маршрут загрузки не подтверждён" :
+                                   !storeTested ? "Магазин не ответил штатно" : "Нет подтверждения DNS через VPN")+
+                                   (joyTest.time ? "  ·  "+joyTest.time : "")
+                            color: joyAll ? win.mint : win.warning; font.weight: Font.Medium; Layout.fillWidth: true
+                        }
+                        Btn {
+                            objectName: "joyMore"; text: joyDetails ? "Свернуть" : "Подробнее"
+                            symbol: joyDetails ? "M5 15l7-7 7 7" : "M5 9l7 7 7-7"; flatStyle: true
+                            onClicked: joyDetails=!joyDetails
+                        }
+                    }
+                    Body {
+                        visible: !!joyTest.time && !inSession && !joyAll
+                        objectName: "joyAdvice"; color: win.warning
+                        text: !(joyTest.attempts || []).length && !joyTest.paths?.vpn ?
+                              "Проверка прервалась. Проверьте сеть и повторите попытку." :
+                              !dnsTested ? "Не удалось подтвердить ответы DNS. Проверьте настройки туннеля и повторите тест." :
+                              joyTest.limited ? "Сервер входа не подтвердил соединение за 8 секунд. Повторите проверку, когда связь восстановится." :
+                              !joyTest.online ? "Перед запуском связь проверяется повторно. Без ответа WebSocket клиент не откроется." :
+                              !directTested ? "Сервер входа ответил. Связь с узлами загрузки не подтверждена. Проверьте прямой маршрут." :
+                              "Вход работает независимо от магазина. Попробуйте проверить связь ещё раз позднее."
+                    }
+                    ColumnLayout {
+                        visible: !!joyTest.time && !inSession && joyDetails
+                        Layout.fillWidth: true; spacing: 10
+                        Divider {}
+                        Repeater {
+                            model: joyTest.attempts || []
+                            RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Txt { text: probeName(modelData.key); font.weight: Font.Medium; Layout.fillWidth: true }
+                                Txt {
+                                    Layout.preferredWidth: 108; font.pixelSize: 13
+                                    text: modelData.path==="vpn" ? "VPN" : "Напрямую"
+                                    color: modelData.path==="vpn" ? win.blue : win.mint
+                                }
+                                Txt {
+                                    text: probeText(modelData); font.pixelSize: 13
+                                    color: /^[123][0-9]{2}$/.test(modelData.code) ? win.ink : win.warning
+                                    Layout.preferredWidth: 265; horizontalAlignment: Text.AlignRight
+                                }
+                            }
+                        }
+                        Body {
+                            visible: !(joyTest.attempts || []).length; color: win.warning
+                            text: "Нет ответов. Проверьте DNS, VPN и доступность серверов Steam."
+                        }
+                        Divider {}
+                        Body {
+                            objectName: "joyProof"
+                            text: "VPN   "+probeBytes("vpn")+"       ·       Напрямую   "+probeBytes("direct")
+                        }
+                        Body {
+                            objectName: "joyDNS"
+                            text: "DNS через VPN   "+probeBytes("dns")+(dnsTested ? "" : "   ·   Нет подтверждённого ответа")
+                            color: dnsTested ? win.sub : win.warning
+                        }
+                        Body {
+                            text: "Байты относятся к этой проверке. DNS учтён отдельно. Время запроса включает установление связи и ответ сервера."
+                        }
+                    }
+                    ColumnLayout {
+                        visible: inSession; spacing: 9; Layout.fillWidth: true
+                        Divider {}
+                        Body {
+                            visible: !joyMeter.length
+                            text: "Ожидаем показания счётчиков сеанса…"
+                        }
+                        Repeater {
+                            model: joyMeter
+                            RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Txt { text: modelData.title; font.weight: Font.Medium; Layout.fillWidth: true }
+                                Txt {
+                                    text: modelData.splitLabel; color: modelData.measured ? win.ink : win.sub
+                                    font.pixelSize: 13; Layout.maximumWidth: win.width-532
+                                }
+                            }
+                        }
+                        Body {
+                            objectName: "joyUnconfirmed"; visible: Object.values(joyDecisions).includes("unconfirmed")
+                            color: win.warning
+                            text: "Не все контрольные запросы прошли. Для отмеченных игр сохранён исходный маршрут. Связь с игровым сервером ещё не подтверждена."
+                        }
+                        Body { text: "Скорость суммируется по группам. Маршрут игры закрепляется до выхода из игры и её лаунчера." }
+                    }
+                }
+                Box {
+                    visible: inSession || (joyEnabled && joyAutomatic)
+                    objectName: "joyProtectionBox"
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        Heading { text: "Статистика защиты" }
+                        Txt {
+                            objectName: "joyStatsTime"; visible: !!joyProtection
+                            color: win.sub; font.pixelSize: 13
+                            text: inSession ? "Текущий сеанс" : "Обновлено в " + joyStatsTime
+                        }
+                    }
+                    Body {
+                        visible: !joyProtection; objectName: "joyNoStats"
+                        text: "Нет данных счётчиков. Проверьте состояние разделения Steam."
+                    }
+                    GridLayout {
+                        visible: !!joyProtection
+                        Layout.fillWidth: true; columns: 3; columnSpacing: 14; rowSpacing: 8
+                        Body { text: "Исходящие пакеты" }
+                        Body { text: "Остановлено"; horizontalAlignment: Text.AlignRight }
+                        Body { text: "Пропущено в VPN"; horizontalAlignment: Text.AlignRight }
+                        Txt {
+                            objectName: "joyDiscovery"; Layout.fillWidth: true
+                            Layout.preferredWidth: 225; wrapMode: Text.Wrap; elide: Text.ElideNone
+                            text: "Поиск локальных устройств"; font.weight: Font.Medium
+                        }
+                        Body {
+                            objectName: "joyDiscoveryBlocked"; horizontalAlignment: Text.AlignRight
+                            text: joyProtection?.blocked || ""; color: win.ink; wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        }
+                        Body {
+                            objectName: "joyDiscoveryVPN"; horizontalAlignment: Text.AlignRight
+                            text: joyProtection?.vpn || ""; color: win.ink; wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        }
+                        Txt { text: "Другие блокировки"; Layout.fillWidth: true; font.weight: Font.Medium }
+                        Body {
+                            objectName: "joyOtherBlocked"; horizontalAlignment: Text.AlignRight
+                            text: joyProtection?.other || ""; color: win.ink; wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        }
+                        Body { text: "—"; horizontalAlignment: Text.AlignRight }
+                    }
+                    Body {
+                        visible: !!joyProtection
+                        text: "Запросы Steam по SSDP учтены отдельно." +
+                              (inSession ? "" : " Счётчики действуют до пересоздания правил.")
+                    }
+                }
+                Box {
+                    visible: joyEnabled || inSession
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 11
+                        Heading { text: inSession ? "Игры в сеансе" : "Маршруты игр" }
+                        Txt {
+                            visible: joyCount>0; font.pixelSize: 13; color: win.blue
+                            text: "Выбрано: "+joyCount
+                        }
+                        Btn {
+                            visible: joyCount>0 && !inSession; objectName: "joyReset"
+                            text: "Сбросить"; enabled: !busy && !tasks.joyPlan
+                            flatStyle: true; onClicked: clearGamePrefs.open()
+                        }
+                        Field {
+                            id: joySearch; objectName: "joySearch"
+                            Layout.fillWidth: false; Layout.preferredWidth: win.width<1020 ? 173 : 237
+                            placeholderText: "Игра или AppID"; leftPadding: 36; rightPadding: 26
+                            onTextChanged: joyLimit=12
+                            Image { x: 11; y: 11; sourceSize: Qt.size(18,18); source: win.svg("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",win.sub) }
+                            ToolButton {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                visible: !!joySearch.text; width: 31; height: 31; onClicked: joySearch.clear()
+                                icon.source: win.svg(cross,win.sub); Accessible.name: "Очистить поиск"
+                            }
+                        }
+                    }
+                    Body {
+                        text: inSession ? "Изменить выбор можно после выхода из Steam. «Сейчас» обозначает активную группу игры." :
+                              "Выбор сохраняется автоматически. Правила ViaVPN имеют приоритет."
+                    }
+                    Repeater {
+                        model: page===9 ? joyGames.slice(0,joyLimit) : []
+                        ColumnLayout {
+                            id: gameRow; required property var modelData
+                            property var route: joy.games[modelData.key]
+                            property string pinned: joyPinned[modelData.key] || ""
+                            property string wanted: joyChoices[modelData.key] || ""
+                            property string decision: joyDecisions[modelData.key] || ""
+                            Layout.fillWidth: true; spacing: 9
+                            Divider {}
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 13; Layout.topMargin: 1; Layout.bottomMargin: 1
+                                Rectangle {
+                                    implicitWidth: win.width<1000 ? 69 : 91; implicitHeight: win.width<1000 ? 36 : 43
+                                    radius: 6; color: win.side; clip: true
+                                    Image {
+                                        id: gameArt; anchors.fill: parent; fillMode: Image.PreserveAspectFit
+                                        sourceSize: Qt.size(192,91); asynchronous: true; source: gameRow.modelData.icon || ""
+                                    }
+                                    Image {
+                                        visible: gameArt.status!==Image.Ready; anchors.centerIn: parent
+                                        sourceSize: Qt.size(24,24); source: win.svg(symbols[1],win.sub)
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 4
+                                    Txt {
+                                        Layout.fillWidth: true; font.weight: Font.DemiBold; font.pixelSize: 15
+                                        text: gameRow.modelData.title
+                                        ToolTip.visible: gameHover.hovered; ToolTip.text: text+" · "+gameRow.modelData.key
+                                        HoverHandler { id: gameHover }
+                                    }
+                                    Txt {
+                                        objectName: "joyRule-"+gameRow.modelData.key; Layout.fillWidth: true; font.pixelSize: 13
+                                        color: gameRow.decision==="unconfirmed" || gameRow.pinned==="error" || gameRow.route?.mode==="error" ? win.warning :
+                                               gameRow.pinned ? win.mint : gameRow.wanted ? win.blue : win.sub
+                                        text: joyRule(gameRow.route,gameRow.pinned,gameRow.decision)
+                                        ToolTip.visible: truncated && hintHover.hovered; ToolTip.text: text
+                                        HoverHandler { id: hintHover }
+                                    }
+                                }
+                                Choice {
+                                    objectName: "joyMode-"+gameRow.modelData.key; Layout.preferredWidth: 177
+                                    enabled: joyEditable && joyEnabled && !inSession && !!gameRow.route && !gameRow.route.locked
+                                    model: joyMenu
+                                    currentIndex: gameRow.route?.locked && gameRow.route?.mode==="vpn" ? 3 :
+                                                  Math.max(0,joyModes.indexOf(gameRow.wanted))
+                                    changed: !!gameRow.wanted
+                                    onActivated: function(i) { joyChange(gameRow.modelData.key,i) }
+                                    Accessible.name: "Маршрут · "+gameRow.modelData.title
+                                }
+                            }
+                        }
+                    }
+                    Body {
+                        visible: !joyGames.length; objectName: "joyEmpty"
+                        text: joySearch.text ? "Ничего не найдено. Проверьте название или AppID." :
+                              "Нет установленных игр Steam. После установки игры нажмите «Обновить»."
+                    }
+                    Btn {
+                        visible: joyLimit<joyGames.length; text: "Показать ещё · "+Math.max(0,joyGames.length-joyLimit)
+                        onClicked: joyLimit+=12; Layout.alignment: Qt.AlignHCenter
+                    }
+                }
+                Body {
+                    visible: joyEnabled || inSession
+                    text: "«Авто» выбирает маршрут перед стартом игры. Для обычных игр внешний UDP на высоких портах идёт напрямую, для распознанных лаунчеров — также TCP. Если прямой путь недоступен, возможен переход на проверенный VPN до запуска. Запущенную игру между сетями не переключаем."
+                }
             }
 
             PageScroll {
@@ -1626,7 +2952,7 @@ ApplicationWindow {
                     Heading { text: "Локальная сборка   "+version }
                     Body { text: "Контрольная сумма локального установщика совпадает. Перед запуском NoVPN проверит подпись из архива. Вход в GitHub не требуется." }
                     Btn { objectName: "localInstall"; text: installed ? "Обновить службы" : "Установить службы"; primary: true
-                        enabled: serviceReady; onClicked: localSetup.open() }
+                        enabled: serviceReady; onClicked: requestInstall({local:true}) }
                 }
                 Box {
                     RowLayout {
@@ -1698,6 +3024,8 @@ ApplicationWindow {
                         visible: !!release.newer
                         color: savedZip.path ? win.mint : !release.archive ? win.warning : win.sub
                         text: tasks.download ? "Загружаю ZIP и проверяю подпись…" :
+                              waitingForApps ? "Ожидаю выхода приложений. До 30 секунд." :
+                              tasks.updatePlan ? "Проверяю активные приложения…" :
                               tasks.install ? "Проверяю установщик. Дождитесь системного окна." :
                               savedZip.path ? "Подпись ZIP и SHA-256 проверены. Архив сохранён без установки." :
                               !release.zipSigned ? "Нет подписи ZIP. Сохранение архива недоступно." :
@@ -1722,8 +3050,7 @@ ApplicationWindow {
                             visible: !!release.newer && !!release.available
                             text: "Проверить и установить"; enabled: serviceReady
                             onClicked: {
-                                install.requested={tag:release.tag,accountId:release.accountId}
-                                install.open()
+                                requestInstall({tag:release.tag,accountId:release.accountId})
                             }
                         }
                     }
@@ -1761,7 +3088,7 @@ ApplicationWindow {
                     Heading { text: "Уведомления" }
                     RowLayout {
                         Layout.fillWidth: true
-                        Body { text: "Проверять GitHub при запуске и каждые шесть часов, пока NoVPN открыт" }
+                        Body { text: "Проверять GitHub в установленном менеджере. В этой сборке проверка только вручную." }
                         Switch { checked: !!prefs.updates; enabled: gh || checked; Accessible.name: "Проверять обновления"
                             onClicked: send("preference",{key:"updates",value:checked}) }
                     }
@@ -1787,7 +3114,9 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true; Layout.margins: 15; Layout.leftMargin: 26; Layout.rightMargin: 26; spacing: 10
                 Body {
-                    text: busy ? (tasks.install ? "Дождитесь завершения обновления…" : "Сохраняю изменения…") : note ||
+                    text: waitingForApps ? "Ожидаю выхода приложений. До 30 секунд." :
+                          tasks.updatePlan ? "Проверяю активные приложения…" :
+                          busy ? (tasks.install ? "Дождитесь завершения обновления…" : "Сохраняю изменения…") : note ||
                           (pending ? "Несохранённых изменений: "+count+(restoring ? "   ·   Копия" : "") :
                           showProblem ? browserProblem.name+" · "+(browserProblem.warning || browserProblem.tunnel) :
                           page===0 ? "Показано "+rows.length+" из "+(category ? members.length : apps.length)+"   ·   Напрямую "+(category ? members : apps).filter(a=>a.mode>0).length :
@@ -1801,7 +3130,7 @@ ApplicationWindow {
                 Btn { visible: showProblem; text: "Подробнее"; onClicked: { page=2; launchView=false; browserView=true; send("browsers") } }
                 Btn { visible: !!note && !busy; symbol: cross; flatStyle: true; Accessible.name: "Закрыть сообщение"; onClicked: note="" }
                 Btn { visible: localInstaller && page===0 && !pending && !note && !dirty; text: installed ? "Обновить службы" : "Установить службы"
-                    enabled: !githubBusy; onClicked: localSetup.open() }
+                    enabled: !githubBusy; onClicked: requestInstall({local:true}) }
                 Btn { objectName: "cancelButton"; visible: pending; text: "Отменить"; enabled: !busy; onClicked: clearPending() }
                 Btn { objectName: "applyButton"; visible: rulePage || pending; text: "Применить"; enabled: pending && !busy; primary: true; onClicked: confirm.open() }
             }

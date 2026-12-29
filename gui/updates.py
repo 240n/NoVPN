@@ -425,7 +425,7 @@ def require_upgrade(tag):
         raise ValueError("Установленная версия уже обновлена.")
 
 
-def run_installer(data, expected, backup, support=None, *, signature=None):
+def run_installer(data, expected, backup, support=None, *, signature=None, before_replace=None):
     # Use a private copy of the exact bytes that passed validation.
     with tempfile.TemporaryDirectory(prefix="novpn-install-") as name:
         script = Path(name) / ASSET
@@ -444,18 +444,30 @@ def run_installer(data, expected, backup, support=None, *, signature=None):
         if script.read_bytes() != data:
             raise SignatureError("Установщик изменён после проверки.")
         require_upgrade(expected)
-        result = sp.run(["/usr/bin/bash", str(script)], stdin=sp.DEVNULL)
+        flags = []
+        if before_replace is not None:
+            if not signature:
+                raise SignatureError("Закрытие приложений доступно только после проверки подписи.")
+            if proof.read_bytes() != signature:
+                raise SignatureError("Подпись изменилась после проверки.")
+            before_replace()
+            require_upgrade(expected)
+            if script.read_bytes() != data or proof.read_bytes() != signature:
+                raise SignatureError("Комплект изменён во время ожидания. Повторите проверку.")
+            flags.append("--require-idle")
+        result = sp.run(["/usr/bin/bash", str(script), *flags], stdin=sp.DEVNULL)
         if result.returncode or installed() != expected:
             raise ValueError("Установка отменена или не завершена. Проверьте журнал и версию служб.")
         return expected
 
 
-def install_local(path, digest, tag, backup):
+def install_local(path, digest, tag, backup, *, before_replace=None):
     data = linked_installer(path, digest, tag)
     verify_signature(data, path.with_name(ASSET + ".sig"), tag)
     support = path.parent / "support"
     return run_installer(data, tag, backup, support if (support / "gh").exists() else None,
-                         signature=path.with_name(ASSET + ".sig").read_bytes())
+                         signature=path.with_name(ASSET + ".sig").read_bytes(),
+                         **({"before_replace": before_replace} if before_replace else {}))
 
 
 def checked_installer(desktop, expected, *, check_only=False, with_signature=False):
@@ -494,7 +506,8 @@ def checked_installer(desktop, expected, *, check_only=False, with_signature=Fal
         return (data, (dest / (ASSET + ".sig")).read_bytes()) if with_signature else data
 
 
-def install_release(desktop, expected, backup):
+def install_release(desktop, expected, backup, *, before_replace=None):
     """Always verify a fresh copy, even if a manual signature check just succeeded."""
     data, signature = checked_installer(desktop, expected, with_signature=True)
-    return run_installer(data, expected["tag"], backup, signature=signature)
+    return run_installer(data, expected["tag"], backup, signature=signature,
+                         **({"before_replace": before_replace} if before_replace else {}))

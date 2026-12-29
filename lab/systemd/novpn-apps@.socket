@@ -1,0 +1,12 @@
+[Unit]
+Description=NoVPN application rule editor for test UID %i
+BindsTo=user@%i.service
+ConditionKernelCommandLine=novpn.lab=1
+ConditionPathExists=/novpn-lab
+
+[Socket]
+ListenStream=/run/novpn/apps-%i.sock
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes

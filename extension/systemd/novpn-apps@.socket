@@ -1,0 +1,12 @@
+[Unit]
+ConditionPathExists=/etc/novpn-apps/%i.rules
+Description=NoVPN application rule editor for UID %i
+BindsTo=user@%i.service
+
+Before=user@%i.service
+[Socket]
+ListenStream=/run/novpn/apps-%i.sock
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes

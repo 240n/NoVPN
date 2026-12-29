@@ -29,7 +29,21 @@ USER_MANAGER = "/usr/local/bin/novpn-manager"
 MANAGER = "native/novpn-manager"
 
 
-def layout():
+def extension():
+    files = {"native/" + name: (LIB / name, 0o755)
+             for name in ("joy-boy", "joy-shell", "joy-dns")}
+    for folder, units in (
+        ("system", ("apps@.service", "apps@.socket", "split-session@.service", "split-resolver@.service")),
+        ("user", ("games.service", "games.path")),
+    ):
+        for component in units:
+            name = "novpn-" + component
+            src = "extension/systemd/" + ("" if folder == "system" else "user/") + name
+            files[src] = (Path("/etc/systemd") / folder / name, 0o644)
+    return files
+
+
+def layout(extended=True):
     """The build, the installer and the verifier share this exact allow-list."""
     result = {
         "VERSION": (STAMP, 0o644),
@@ -59,6 +73,8 @@ def layout():
     for unit in ("novpn.slice", "novpn-systemdns.slice"):
         name = f"systemd/user/{unit}"
         result[name] = (Path("/etc") / name, 0o644)
+    if extended:
+        result.update(extension())
     return result
 
 
@@ -76,8 +92,8 @@ def make_index(version, files):
 def parse_index(block):
     try:
         index = json.loads(block)
-        updates.version(index["version"])
-        expected = {str(path): mode for path, mode in layout().values()}
+        extended = updates.version(index["version"]) >= updates.version("v2.3.2-rc.10")
+        expected = {str(path): mode for path, mode in layout(extended).values()}
         if type(index["schema"]) is not int or index["schema"] != 1 or set(index["files"]) != set(expected):
             raise ValueError
         for path, mode in expected.items():

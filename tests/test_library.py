@@ -32,10 +32,37 @@ class ProfileTests(unittest.TestCase):
         self.library.backup(self.entries, self.data)
         self.assertEqual(stat.S_IMODE(self.data.stat().st_mode), 0o600)
         content = lib.load_backup(self.data)
-        self.assertEqual(content["network"], dict(auto=True, iface="lan", domains="a.example"))
+        self.assertEqual(content["network"], dict(auto=True, iface="lan", domains="a.example", dnsTls=False, adapterDnsTls=False))
         self.assertEqual(content["rules"], {"steam.desktop": 1, "web.desktop": 2, "570": 2})
         self.assertEqual(content["profiles"], {"Дом": {"steam.desktop": 1, "570": 2}})
         self.assertNotIn("Exec=", self.data.read_text())
+
+    def test_dns_tls_roundtrip_legacy_and_invalid(self):
+        with patch.object(lib, "config", return_value={"IFACE":"lan", "DNS_TLS":"1"}):
+            self.library.backup(self.entries, self.data)
+        obj = lib.load_backup(self.data)
+        self.assertIs(obj["network"].pop("dnsTls"), True)
+        self.data.write_bytes(lib.pack(obj)[0])
+        self.assertNotIn("dnsTls", lib.load_backup(self.data)["network"])
+        for value in (0, 1, None, "true", [], {}):
+            obj["network"]["dnsTls"] = value
+            self.data.write_bytes(lib.pack(obj)[0])
+            with self.assertRaises(ValueError):
+                lib.load_backup(self.data)
+
+    def test_adapter_dns_choice_is_separate_and_optional(self):
+        with patch.object(lib, "config", return_value={"IFACE":"lan", "DNS_TLS":"0", "ADAPTER_DNS_TLS":"1"}):
+            self.library.backup(self.entries, self.data)
+        obj = lib.load_backup(self.data)
+        self.assertIs(obj["network"]["dnsTls"], False)
+        self.assertIs(obj["network"].pop("adapterDnsTls"), True)
+        self.data.write_bytes(lib.pack(obj)[0])
+        self.assertNotIn("adapterDnsTls", lib.load_backup(self.data)["network"])
+        for value in (0, 1, None, "true", [], {}):
+            obj["network"]["adapterDnsTls"] = value
+            self.data.write_bytes(lib.pack(obj)[0])
+            with self.assertRaises(ValueError):
+                lib.load_backup(self.data)
 
     def test_restore_delta_includes_unavailable(self):
         delta, skipped = lib.difference(self.entries, {"web.desktop": 2, "42": 1})

@@ -257,6 +257,11 @@ pub fn serve(user: u32) -> io::Result<()> {
     };
     meter.close();
     let mut tick = Instant::now();
+    // Several short site checks can exhaust systemd's service start limit.
+    // Tear down the counters as soon as the last client leaves. Only the
+    // listener may wait for a new client during the first 2.1 s of this
+    // process, with no samples, polling interval or persistent worker.
+    let earliest_exit = tick + Duration::from_millis(2100);
     loop {
         let mut fds = std::iter::once(listener.as_raw_fd())
             .chain(clients.iter().map(AsRawFd::as_raw_fd))
@@ -266,16 +271,27 @@ pub fn serve(user: u32) -> io::Result<()> {
                 revents: 0,
             })
             .collect::<Vec<_>>();
-        match support::wait(&mut fds, tick.saturating_duration_since(Instant::now())) {
+        let deadline = if clients.is_empty() {
+            earliest_exit
+        } else {
+            tick
+        };
+        match support::wait(&mut fds, deadline.saturating_duration_since(Instant::now())) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             other => other?,
         };
         // Any input, EOF or error closes a viewer. The protocol is push only.
         let mut events = fds.iter().skip(1);
         clients.retain(|_| events.next().unwrap().revents == 0);
+        if clients.is_empty() && meter.layout.is_some() {
+            meter.close();
+        }
         if fds[0].revents & 1 != 0 {
             match listener.accept() {
                 Ok((s, _)) if clients.len() < 4 && support::peer(&s, user).is_ok() => {
+                    if clients.is_empty() {
+                        tick = Instant::now();
+                    }
                     s.set_nonblocking(true)?;
                     clients.push(s);
                 }
@@ -284,7 +300,10 @@ pub fn serve(user: u32) -> io::Result<()> {
             }
         }
         if clients.is_empty() {
-            return Ok(());
+            if Instant::now() >= earliest_exit || fds[0].revents & !1 != 0 {
+                return Ok(());
+            }
+            continue;
         }
         if Instant::now() < tick {
             continue;
@@ -297,7 +316,10 @@ pub fn serve(user: u32) -> io::Result<()> {
         });
         clients.retain_mut(|s| s.write_all(msg.as_bytes()).is_ok());
         if clients.is_empty() {
-            return Ok(());
+            meter.close();
+            if Instant::now() >= earliest_exit {
+                return Ok(());
+            }
         }
     }
 }

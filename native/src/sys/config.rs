@@ -201,6 +201,9 @@ pub struct Config {
     pub mark_text: String,
     pub iface: String,
     pub auto: bool,
+    pub dns_tls: bool,
+    pub dns_policy: crate::dns_policy::DnsPolicy,
+    pub happ_direct: String,
     pub bpf: bool,
     pub wait: u32,
     pub first: bool,
@@ -215,6 +218,7 @@ impl Config {
     }
     pub fn parse(text: &str) -> io::Result<Self> {
         let f = parse(text)?;
+        let dns_policy = crate::dns_policy::DnsPolicy::parse(&f)?;
         let get = |name: &str| f.get(name).map(String::as_str);
         let flag = |name: &str| match get(name).unwrap_or("1") {
             "1" => Ok(true),
@@ -222,7 +226,10 @@ impl Config {
             _ => Err(io::Error::other(format!("Проверьте NOVPN_{name}."))),
         };
         let iface = get("IFACE").unwrap_or("");
-        if !physical(iface) || get("SLICE").unwrap_or("novpn.slice") != "novpn.slice" {
+        if iface == "happ-xray"
+            || !physical(iface)
+            || get("SLICE").unwrap_or("novpn.slice") != "novpn.slice"
+        {
             return Err(io::Error::other("Проверьте NOVPN_IFACE и NOVPN_SLICE."));
         }
         let steam_via = get("STEAM_VIA_VPN").unwrap_or("");
@@ -244,6 +251,9 @@ impl Config {
             mark_text: mark.into(),
             iface: iface.into(),
             auto: flag("AUTO_IFACE")?,
+            dns_tls: dns_policy.secure(),
+            dns_policy,
+            happ_direct: crate::happ_rules::normalize(get("HAPP_DIRECT_DNS").unwrap_or(""))?,
             bpf: flag("BPF")?,
             first: flag("STEAM_FIRST_SOCKET")?,
             games: flag("STEAM_GAMES")?,
@@ -270,6 +280,13 @@ mod tests {
     #[test]
     fn parse_existing_settings() {
         let c = Config::parse(include_str!("../../../novpn.conf")).unwrap();
+        assert!(!c.dns_tls);
+        assert!(!Config::parse("NOVPN_IFACE=eth0").unwrap().dns_tls);
+        assert!(
+            Config::parse("NOVPN_IFACE=eth0\nNOVPN_DNS_TLS=1")
+                .unwrap()
+                .dns_tls
+        );
         assert_eq!(c.policy.mark, 0x2024);
         assert!(c.networks.contains(&Prefix::parse("2.21.0.0/16").unwrap()));
         assert_eq!(
@@ -285,6 +302,11 @@ mod tests {
             "VIA_VPN=0.0.0.0/0",
             "STEAM_VIA_VPN=+9",
             "BPF=2",
+            "ADAPTER_DNS_TLS=2",
+            "ADAPTER_DNS_TLS=1\nNOVPN_BPF=0",
+            "DNS_TLS=2",
+            "DNS_TLS=on",
+            "DNS_TLS=1\nNOVPN_BPF=0",
         ] {
             assert!(
                 Config::parse(&format!("NOVPN_IFACE=eth0\nNOVPN_{k}")).is_err(),

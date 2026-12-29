@@ -23,13 +23,16 @@ enum Hook {
     Ingress = 0,
     Egress = 1,
     Create = 2,
+    Connect4 = 10,
+    Send4 = 14,
 }
 
 impl Hook {
     fn program_type(self) -> u32 {
         match self {
-            Hook::Create => 9,                 // BPF_PROG_TYPE_CGROUP_SOCK
-            Hook::Ingress | Hook::Egress => 8, // BPF_PROG_TYPE_CGROUP_SKB
+            Hook::Connect4 | Hook::Send4 => 18, // BPF_PROG_TYPE_CGROUP_SOCK_ADDR
+            Hook::Create => 9,                  // BPF_PROG_TYPE_CGROUP_SOCK
+            Hook::Ingress | Hook::Egress => 8,  // BPF_PROG_TYPE_CGROUP_SKB
         }
     }
 }
@@ -299,17 +302,126 @@ fn device_instructions(mark: u32, index: u32) -> io::Result<(Program<6>, Program
     Ok((bind, guard))
 }
 
-/// One fresh, verified torrent scope. The three hooks must be installed as
-/// a set before the launcher can proceed. Never replace a foreign program
-/// and never fall back to socket marking without both device filters.
-pub fn restrict_device(folder: &Path, ino: u64, mark: u32, index: u32) -> io::Result<()> {
+// Images are supported only on little-endian 64-bit Linux. These
+// instructions operate on the network byte order fields of bpf_sock_addr
+// and __sk_buff. Only the exact private resolver may use loopback.
+fn insn(op: u8, regs: u8, off: i16, value: i32) -> [u8; 8] {
+    let mut b = [op, regs, 0, 0, 0, 0, 0, 0];
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..].copy_from_slice(&value.to_le_bytes());
+    b
+}
+const LOCAL_DNS: i32 = i32::from_le_bytes([127, 0, 0, 56]);
+const PORT_DNS: i32 = 53_i32 << 8;
+// Do not attempt to change the device of an already bound socket. The
+// kernel correctly requires privileges for rebinding. IPv4 sockets get
+// their mark and the two packet guards immediately, then their one-time
+// binding before connect or the first connectionless UDP send. Other
+// families retain the original binding at socket creation.
+fn mark_then_bind(bind: &Program<6>) -> Program<8> {
+    let mut code = [[0u8; 8]; 8];
+    code[0] = insn(0x61, 0x12, 4, 0); // bpf_sock.family
+    code[1] = insn(0x15, 0x02, 2, 2); // AF_INET skips the unconditional device assignment
+    code[2..].copy_from_slice(bind);
+    code
+}
+fn destination(index: u32) -> Program<24> {
+    [
+        insn(0xb7, 0x06, 0, index as i32), // 0 physical device by default
+        insn(0x61, 0x12, 24, 0),
+        insn(0x55, 0x02, 3, PORT_DNS),
+        insn(0x61, 0x12, 4, 0),
+        insn(0x55, 0x02, 15, LOCAL_DNS), // 4 deny other DNS
+        insn(0xb7, 0x06, 0, 1),          // Linux LOOPBACK_IFINDEX
+        insn(0x79, 0x12, 64, 0),         // bpf_sock_addr.sk
+        insn(0x15, 0x02, 12, 0),
+        insn(0x61, 0x22, 0, 0),  // bpf_sock.bound_dev_if
+        insn(0x1d, 0x62, 12, 0), // 9 already bound to this device
+        insn(0x55, 0x02, 9, 0),  // never transplant a socket across devices
+        insn(0x63, 0x6a, -4, 0),
+        insn(0xb7, 0x02, 0, 1),  // SOL_SOCKET
+        insn(0xb7, 0x03, 0, 62), // SO_BINDTOIFINDEX
+        insn(0xbf, 0xa4, 0, 0),
+        insn(0x07, 0x04, 0, -4),
+        insn(0xb7, 0x05, 0, 4),
+        insn(0x85, 0, 0, 49), // bpf_setsockopt
+        insn(0x55, 0, 1, 0),  // 18 failed -> deny
+        insn(0x05, 0, 2, 0),  // success -> allow
+        insn(0xb7, 0, 0, 0),
+        insn(0x95, 0, 0, 0),
+        insn(0xb7, 0, 0, 1),
+        insn(0x95, 0, 0, 0),
+    ]
+}
+fn guarded_dns(index: u32, ingress: bool) -> Program<26> {
+    [
+        insn(0x61, 0x12, 40, 0),            // 0 skb.ifindex
+        insn(0x15, 0x02, 20, index as i32), // allow the physical interface
+        insn(0x55, 0x02, 21, 1),            // Linux LOOPBACK_IFINDEX
+        insn(0xb7, 0x02, 0, 0),
+        insn(0xbf, 0xa3, 0, 0),
+        insn(0x07, 0x03, 0, -24),
+        insn(0xb7, 0x04, 0, 24),
+        insn(0xb7, 0x05, 0, 1), // BPF_HDR_START_NET
+        insn(0x85, 0, 0, 68),   // bpf_skb_load_bytes_relative
+        insn(0x55, 0, 14, 0),
+        insn(0x71, 0xa2, -24, 0),
+        insn(0x55, 0x02, 12, 0x45), // IPv4 with fixed 20-byte header
+        insn(0x69, 0xa2, -18, 0),
+        insn(0x45, 0x02, 10, 0xff3f), // no IP fragments
+        insn(0x71, 0xa2, -15, 0),
+        insn(0x15, 0x02, 1, 6),  // TCP
+        insn(0x55, 0x02, 7, 17), // or UDP
+        insn(0x61, 0xa2, if ingress { -12 } else { -8 }, 0),
+        insn(0x55, 0x02, 5, LOCAL_DNS),
+        insn(0x69, 0xa2, if ingress { -4 } else { -2 }, 0),
+        insn(0x15, 0x02, 1, PORT_DNS),
+        insn(0x05, 0, 2, 0),
+        insn(0xb7, 0, 0, 1),
+        insn(0x95, 0, 0, 0),
+        insn(0xb7, 0, 0, 0),
+        insn(0x95, 0, 0, 0),
+    ]
+}
+/// Attach all required hooks as a set. No application may start after
+/// partial installation or if another owner already uses that hook.
+pub fn restrict_device_dns(
+    folder: &Path,
+    ino: u64,
+    mark: u32,
+    index: u32,
+    secure: bool,
+) -> io::Result<()> {
     let cg = group(folder, ino)?;
     let (bind, guard) = device_instructions(mark, index)?;
-    let programs = [
-        (Hook::Create, load(&bind, Hook::Create)?),
-        (Hook::Egress, load(&guard, Hook::Egress)?),
-        (Hook::Ingress, load(&guard, Hook::Ingress)?),
-    ];
+    let setup = if secure {
+        load(&mark_then_bind(&bind), Hook::Create)?
+    } else {
+        load(&bind, Hook::Create)?
+    };
+    let mut programs = vec![(Hook::Create, setup)];
+    if secure {
+        if index == 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        programs.extend([
+            (
+                Hook::Egress,
+                load(&guarded_dns(index, false), Hook::Egress)?,
+            ),
+            (
+                Hook::Ingress,
+                load(&guarded_dns(index, true), Hook::Ingress)?,
+            ),
+            (Hook::Connect4, load(&destination(index), Hook::Connect4)?),
+            (Hook::Send4, load(&destination(index), Hook::Send4)?),
+        ]);
+    } else {
+        programs.extend([
+            (Hook::Egress, load(&guard, Hook::Egress)?),
+            (Hook::Ingress, load(&guard, Hook::Ingress)?),
+        ]);
+    }
     for (hook, _) in &programs {
         if !attached_ids(&cg, *hook)?.is_empty() {
             return Err(io::Error::other("torrent scope in use"));

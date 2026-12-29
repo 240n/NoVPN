@@ -8,7 +8,9 @@ PartOf=novpn-route.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/novpn/novpn-core network domains
-TimeoutStartSec=50
+NotifyAccess=main
+TimeoutStartSec=12s
+TimeoutStopSec=3s
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/run/novpn

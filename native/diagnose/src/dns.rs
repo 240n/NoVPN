@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-fn query(host: &str, id: u16) -> Result<Vec<u8>, Failure> {
+pub(crate) fn query(host: &str, id: u16) -> Result<Vec<u8>, Failure> {
     let mut q = Packet::new_query(id);
     q.set_flags(PacketFlag::RECURSION_DESIRED);
     q.questions.push(Question::new(
@@ -23,7 +23,7 @@ fn query(host: &str, id: u16) -> Result<Vec<u8>, Failure> {
     ));
     q.build_bytes_vec().map_err(|_| Failure::Dns)
 }
-fn parse(host: &str, id: u16, bytes: &[u8]) -> Result<Ipv4Addr, Failure> {
+pub(crate) fn parse(host: &str, id: u16, bytes: &[u8]) -> Result<Ipv4Addr, Failure> {
     let p = Packet::parse(bytes).map_err(|_| Failure::Dns)?;
     let [q] = p.questions.as_slice() else {
         return Err(Failure::Dns);
@@ -92,7 +92,15 @@ fn ask(
         .map_err(|_| Failure::Dns)?;
     let id = u16::from_be_bytes(bytes);
     let req = query(host, id)?;
-    let addr = SocketAddr::from((ip, 53));
+    // Test exactly the path used by the application's resolver. A direct
+    // client sees .57 and a mark-scoped redirect to .56. Querying the
+    // listener itself would mask the loss of that redirect.
+    let dest = if net.mode == Mode::Direct && ip == crate::dot::STUB {
+        Ipv4Addr::new(127, 0, 0, 57)
+    } else {
+        ip
+    };
+    let addr = SocketAddr::from((dest, 53));
     let open = |udp| {
         let s = net.socket(udp)?;
         if !ip.is_loopback() {
@@ -103,6 +111,12 @@ fn ask(
         } else {
             s.connect_timeout(&addr.into(), left(end)?)
                 .map_err(Failure::dns_io)?
+        }
+        if net.mode == Mode::Strict
+            && ip == crate::dot::STUB
+            && s.device().ok().flatten().as_deref() != Some(b"lo")
+        {
+            return Err(Failure::Binding);
         }
         s.set_read_timeout(Some(left(end)?))
             .map_err(Failure::dns_io)?;
@@ -139,7 +153,9 @@ pub fn audit(net: &Network, host: &str, deadline: Instant) -> ResultRow {
     let mut row = ResultRow::new(Check::Resolver);
     for (i, &ip) in net.resolvers.iter().enumerate() {
         let t = Instant::now();
-        let mut attempt = Attempt::new(if i == 0 {
+        let mut attempt = Attempt::new(if ip == crate::dot::STUB {
+            "Локальная служба DNS over TLS"
+        } else if i == 0 {
             "Основной DNS"
         } else {
             "Резервный DNS"
@@ -157,8 +173,10 @@ pub fn lookup(
     attempt: &mut Attempt,
 ) -> Result<Ipv4Addr, Failure> {
     match net.mode {
-        // This is the same local forwarder to which NoVPN redirects the
-        // ordinary stub. A failed stub must not silently switch to system DNS.
+        // A failed protected lookup must never retry on another resolver.
+        Mode::Direct if net.resolvers == [crate::dot::STUB] => {
+            ask(net, host, crate::dot::STUB, deadline, attempt)
+        }
         Mode::Direct => ask(net, host, Ipv4Addr::new(127, 0, 0, 55), deadline, attempt),
         Mode::Strict => {
             let mut answer = Err(Failure::Dns);

@@ -22,6 +22,18 @@ use std::process::{self, Command};
 use std::time::Duration;
 
 const RESOLV: &str = "nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n";
+const TLS_RESOLV: &str = "nameserver 127.0.0.56\noptions timeout:4 attempts:1\n";
+pub const SYSTEM_RESOLV: &str =
+    "# novpn-system-dns-v1\nnameserver 127.0.0.53\noptions timeout:4 attempts:1\n";
+pub const PRIVATE_FILE: &str = "/run/novpn/resolv-direct";
+pub const SYSTEM_FILE: &str = "/run/novpn/resolv-system";
+fn resolv(secure: bool) -> &'static str {
+    if secure {
+        TLS_RESOLV
+    } else {
+        RESOLV
+    }
+}
 const BWRAP: &str = "/usr/bin/bwrap";
 const CLIENTS: [&str; 8] = [
     "qbittorrent",
@@ -108,18 +120,8 @@ fn index(dev: &str) -> io::Result<u32> {
         n => Ok(n),
     }
 }
-fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
-    let pid = support::peer(conn, user)?;
-    let (dir, ino) = peer_group(user, pid)?;
-    if let Some(owner) = dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .and_then(chromium::unit_pid)
-    {
-        if owner != pid {
-            return Err(invalid());
-        }
-    }
+/// A socket may use the physical interface only after both DNS paths have been verified.
+pub(crate) fn verified_uplink() -> io::Result<(Config, String, u32)> {
     let cfg = Config::load()?;
     if !cfg.bpf || Policy::saved()?.as_ref() != Some(&cfg.policy) {
         return Err(io::Error::other("Проверьте BPF и маршрутизацию NoVPN."));
@@ -133,10 +135,25 @@ fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
             return Err(io::Error::other("Нет прямого маршрута к DNS."));
         }
     }
+    Ok((cfg, iface, interface))
+}
+fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
+    let pid = support::peer(conn, user)?;
+    let (dir, ino) = peer_group(user, pid)?;
+    if let Some(owner) = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(chromium::unit_pid)
+    {
+        if owner != pid {
+            return Err(invalid());
+        }
+    }
+    let (cfg, iface, interface) = verified_uplink()?;
     if peer_group(user, pid)? != (dir.clone(), ino) {
         return Err(invalid());
     }
-    socket_mark::restrict_device(&dir, ino, cfg.policy.mark, interface)?;
+    socket_mark::restrict_device_dns(&dir, ino, cfg.policy.mark, interface, cfg.dns_tls)?;
     if peer_group(user, pid)? != (dir, ino) || index(&iface)? != interface || read(UPLINK)? != iface
     {
         return Err(io::Error::other("Группа или адаптер изменились."));
@@ -162,6 +179,7 @@ fn serve(user: u32) -> io::Result<()> {
     Ok(())
 }
 fn check_sockets(dev: &str, idx: &str, value: &str) -> io::Result<()> {
+    let secure = Config::load()?.dns_tls;
     let number = id(idx).ok_or_else(invalid)?;
     if index(dev)? != number {
         return Err(invalid());
@@ -173,8 +191,34 @@ fn check_sockets(dev: &str, idx: &str, value: &str) -> io::Result<()> {
     };
     let mark = mark.filter(|v| *v != 0).ok_or_else(invalid)?;
     for family in crate::policy::families() {
+        let deferred = secure && family == crate::rtnl::V4;
         for kind in [1, 2] {
-            // SAFETY: TCP or UDP probe. No connect, send, DNS or packet I/O.
+            // A UDP connect only selects a route; no datagram is submitted.
+            if deferred && kind == 2 {
+                for (peer, want) in [("127.0.0.56:53", "lo"), ("1.1.1.1:853", dev)] {
+                    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+                    socket.connect(peer)?;
+                    let mut b = [0u8; 32];
+                    let mut len = b.len() as u32;
+                    // SAFETY: kernel writes at most len bytes.
+                    if unsafe {
+                        support::getsockopt(
+                            socket.as_raw_fd(),
+                            1,
+                            25,
+                            b.as_mut_ptr().cast(),
+                            &mut len,
+                        )
+                    } != 0
+                        || b.split(|&v| v == 0).next() != Some(want.as_bytes())
+                    {
+                        return Err(io::Error::other(
+                            "Не подтверждена привязка защищённого DNS.",
+                        ));
+                    }
+                }
+            }
+            // SAFETY: Empty TCP or UDP probe, no traffic.
             let raw = unsafe { socket(family.into(), kind | 0x80000, 0) };
             if raw < 0 {
                 return Err(io::Error::last_os_error());
@@ -197,11 +241,14 @@ fn check_sockets(dev: &str, idx: &str, value: &str) -> io::Result<()> {
                 {
                     return Err(io::Error::last_os_error());
                 }
-                if len == 0 || len > data.len() as u32 || (option == 36 && len != 4) {
+                if (len == 0 && !(option == 25 && deferred))
+                    || len > data.len() as u32
+                    || (option == 36 && len != 4)
+                {
                     return Err(invalid());
                 }
             }
-            if device.split(|&v| v == 0).next() != Some(dev.as_bytes())
+            if device.split(|&v| v == 0).next() != Some(if deferred { b"" } else { dev.as_bytes() })
                 || u32::from_ne_bytes(actual) != mark
             {
                 return Err(io::Error::other(
@@ -318,7 +365,7 @@ fn protect() -> io::Result<[String; 3]> {
     Ok([dev.to_string(), idx.to_string(), mark.to_string()])
 }
 
-fn isolate(args: &[OsString], stage: &[&str], launch: &Launch) -> io::Result<()> {
+fn mounts(strict: bool, resolv: &str) -> io::Result<(Command, Vec<File>)> {
     if !Path::new(BWRAP).is_file() {
         return Err(io::Error::other(
             "Установите bubblewrap для отдельного DNS.",
@@ -331,18 +378,57 @@ fn isolate(args: &[OsString], stage: &[&str], launch: &Launch) -> io::Result<()>
             cmd.args(["--tmpfs", dir]);
         }
     }
-    if Path::new("/run/dbus/system_bus_socket").exists() {
+    if strict && Path::new("/run/dbus/system_bus_socket").exists() {
         cmd.args(["--ro-bind", "/dev/null", "/run/dbus/system_bus_socket"]);
     }
-    let nsswitch = nss(&fs::read_to_string("/etc/nsswitch.conf")?);
+    let original = fs::read_to_string("/etc/nsswitch.conf")?;
+    let nsswitch = nss(&original);
     let mut files = Vec::new();
     for (file, data) in [
         ("/etc/nsswitch.conf", nsswitch.as_str()),
-        ("/etc/resolv.conf", RESOLV),
+        ("/etc/resolv.conf", resolv),
     ] {
+        // The parent already has an immutable NSS file. Binding over
+        // bwrap's anonymous file again can fail on nested launches.
+        if file == "/etc/nsswitch.conf"
+            && original == nsswitch
+            && (crate::dns_mode::inherited()
+                || fs::read_to_string("/etc/resolv.conf").is_ok_and(|s| s == SYSTEM_RESOLV))
+        {
+            continue;
+        }
         let path = fs::canonicalize(file)?;
         if !path.is_file() || !(path.starts_with("/run") || path.starts_with("/etc")) {
             return Err(invalid());
+        }
+        // A regular /etc/resolv.conf may already be a bind mount. The
+        // next namespace needs a named backing file, not a deleted inode.
+        // The root-owned runtime templates contain only loopback addresses.
+        if file == "/etc/resolv.conf" && matches!(data, crate::dns_mode::PRIVATE | SYSTEM_RESOLV) {
+            let source = if data == SYSTEM_RESOLV {
+                SYSTEM_FILE
+            } else {
+                PRIVATE_FILE
+            };
+            let meta = fs::symlink_metadata(source)?;
+            // Inside an existing user namespace, root's UID is unmapped.
+            // Compare against the installed core and root runtime directory
+            // in that same namespace. Never accept our own writable files.
+            let owner = fs::metadata(CORE)?.uid();
+            let dir = fs::symlink_metadata("/run/novpn")?;
+            if !meta.is_file()
+                || !dir.is_dir()
+                || dir.mode() & 0o022 != 0
+                || owner == crate::uid()
+                || owner != dir.uid()
+                || meta.uid() != owner
+                || meta.mode() & 0o022 != 0
+                || fs::read_to_string(source)? != data
+            {
+                return Err(invalid());
+            }
+            cmd.args(["--ro-bind", source]).arg(path);
+            continue;
         }
         // SAFETY: only these two anonymous files cross exec for bwrap's
         // read-only DNS mounts. Neither target is written on the host.
@@ -356,6 +442,41 @@ fn isolate(args: &[OsString], stage: &[&str], launch: &Launch) -> io::Result<()>
         cmd.arg("--ro-bind-data").arg(fd.to_string()).arg(path);
         files.push(f);
     }
+    Ok((cmd, files))
+}
+
+pub fn mounted_dns(system: bool) -> io::Result<bool> {
+    let expected = if system {
+        SYSTEM_RESOLV
+    } else {
+        crate::dns_mode::PRIVATE
+    };
+    let hosts = fs::read_to_string("/etc/nsswitch.conf")?;
+    Ok(fs::read_to_string("/etc/resolv.conf")? == expected && hosts == nss(&hosts))
+}
+
+/// Use a destination that cannot fall through to systemd-resolved on
+/// mark loss. A ViaVPN child receives a separate read-only mount.
+pub fn mount_dns(args: &[OsString], system: bool) -> io::Result<()> {
+    if crate::uid() == 0 || crate::uid() != euid() || args.is_empty() {
+        return Err(invalid());
+    }
+    let resolv = if system && crate::dns_mode::inherited() {
+        SYSTEM_RESOLV
+    } else if !system && Config::load()?.dns_tls {
+        crate::dns_mode::PRIVATE
+    } else {
+        return Err(invalid());
+    };
+    let (mut cmd, _files) = mounts(false, resolv)?;
+    cmd.env_remove("SYSTEMD_NSS_RESOLVE_INTERFACE")
+        .env_remove("RES_OPTIONS")
+        .env_remove("LOCALDOMAIN")
+        .env_remove("HOSTALIASES");
+    Err(cmd.arg("--").args(args).exec())
+}
+fn isolate(args: &[OsString], stage: &[&str], launch: &Launch) -> io::Result<()> {
+    let (mut cmd, _files) = mounts(true, resolv(Config::load()?.dns_tls))?;
     clean(&mut cmd);
     launch.configure(&mut cmd);
     Err(cmd
@@ -399,7 +520,9 @@ fn browser_scope(id: &OsStr, args: &[OsString]) -> io::Result<()> {
 }
 fn check_dns() -> io::Result<()> {
     let nsswitch = fs::read_to_string("/etc/nsswitch.conf")?;
-    if fs::read_to_string("/etc/resolv.conf")? != RESOLV || nss(&nsswitch) != nsswitch {
+    if fs::read_to_string("/etc/resolv.conf")? != resolv(Config::load()?.dns_tls)
+        || nss(&nsswitch) != nsswitch
+    {
         return Err(io::Error::other("Изоляция DNS не подтверждена."));
     }
     Ok(())
@@ -466,7 +589,12 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
             )?;
             check_dns()?;
             if exe == "--check" && tail.is_empty() {
-                println!("Привязка TCP и UDP подтверждена. Адаптер {device}. DNS 1.1.1.1, 1.0.0.1. Пакеты не отправлялись.");
+                let label = if Config::load()?.dns_tls {
+                    "DNS over TLS, проверка сервера не выполнялась"
+                } else {
+                    "DNS 1.1.1.1, 1.0.0.1"
+                };
+                println!("Привязка TCP и UDP подтверждена. Адаптер {device}. {label}. Пакеты не отправлялись.");
                 return Ok(());
             }
             check_running(exe)?;

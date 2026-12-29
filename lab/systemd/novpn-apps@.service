@@ -1,0 +1,22 @@
+[Unit]
+Description=NoVPN session application rules for test UID %i
+Requires=novpn-apps@%i.socket
+BindsTo=user@%i.service
+ConditionKernelCommandLine=novpn.lab=1
+ConditionPathExists=/novpn-lab
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/novpn/novpn-core apps serve %i
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/novpn-apps /run/novpn -/sys/fs/bpf/novpn_apps_%i
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+UMask=0077

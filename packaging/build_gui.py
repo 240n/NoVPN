@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -34,12 +35,15 @@ FILES = [
     "gui/" + name
     for name in (
         "manager.py",
+        "joy.py",
+        "route_meter.py",
         "diagnostics.py",
         "integrity.py",
         "maintenance.py",
         "rules.py",
         "library.py",
         "updates.py",
+        "update_exit.py",
         "monitor.py",
         "Main.qml",
         "logo.svg",
@@ -48,7 +52,7 @@ FILES = [
 FILES += ["uninstall.sh", "bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
 
 
-def package(version, installer_digest="", diagnostic=None):
+def package(version, installer_digest="", diagnostic=None, extra=None):
     stream = io.BytesIO()
     stream.write(HEADER)
     with zipfile.ZipFile(stream, "w") as archive:
@@ -63,12 +67,20 @@ def package(version, installer_digest="", diagnostic=None):
         add("installer.sha256", installer_digest)
         if diagnostic is not None:
             add("novpn-diagnose", diagnostic)
+        for name, payload in (extra or {}).items():
+            add(name, payload)
         for name in FILES:
             path = ROOT / name
             if path.is_symlink() or not path.is_file():
                 raise ValueError(name)
             add(path.name, path.read_bytes())
     return stream.getvalue()
+
+
+def installed(version, helpers):
+    manifest = {n:hashlib.sha256(helpers[n]).hexdigest()
+                for n in ("joy-boy", "joy-shell", "joy-dns")}
+    return package(version, extra={"joy-manifest.json": json.dumps(manifest, sort_keys=True)})
 
 
 def build(dest, version=None, installer=None):

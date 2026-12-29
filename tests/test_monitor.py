@@ -247,6 +247,64 @@ class MonitorTests(unittest.TestCase):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_listener_follows_applied_dns_mode(self):
+        for enabled, addr in (("0", "127.0.0.55"), ("1", "127.0.0.56")):
+            def response(*args, **kwargs):
+                if args[0] == "ss":
+                    self.assertEqual(args[-1], "src " + addr + " and sport = :53")
+                    return "udp UNCONN\ntcp LISTEN"
+                return None
+
+            with patch.object(diag, "output", response), patch.object(diag, "config", return_value={"DNS_TLS": enabled}):
+                result = next(x for x in diag.extra_checks() if x["title"] == "Локальный DNS")
+                self.assertIn(addr, result["detail"])
+                self.assertTrue(result["ok"])
+
+    def test_adapter_dns_needs_running_listener_pairs(self):
+        cfg = {"IFACE": "lan", "DNS_TLS": "0", "ADAPTER_DNS_TLS": "1"}
+        files = {
+            "dns.conf": "# novpn-dot-v1 lan 0x2024\n# novpn-adapter-dot-v1\nno-resolv\n",
+            "resolv-direct": "# novpn-direct-dns-v1\nnameserver 127.0.0.57\n",
+        }
+        def pair(addr):
+            return f"udp UNCONN 0 0 {addr} *:*\ntcp LISTEN 0 4096 {addr} *:*\n"
+
+        with (
+            patch.object(diag, "config", return_value=cfg),
+            patch.object(diag, "route", return_value="lan"),
+            patch.object(diag, "read", lambda p: files.get(p.name, "")),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(diag, "service", return_value="Работает"),
+            patch.object(diag, "output") as output,
+        ):
+            output.return_value = pair("127.0.0.56:53") + pair("127.0.0.58:535")
+            self.assertFalse(diag.diagnostics()["dnsOk"])
+            output.return_value += pair("[::1]:535")
+            result = diag.diagnostics()
+            self.assertTrue(result["dnsOk"] and result["adapterDnsTls"] and result["dnsTls"])
+            files["dns.conf"] = files["dns.conf"].replace("# novpn-adapter-dot-v1\n", "")
+            self.assertFalse(diag.diagnostics()["dnsOk"])
+
+    def test_secure_status_requires_runtime_templates_and_live_service(self):
+        cfg = {"IFACE": "lan", "DNS_TLS": "1"}
+        files = {
+            "dns.conf": "# novpn-dot-v1 lan 0x2024\nno-resolv\n",
+            "resolv-direct": "# novpn-direct-dns-v1\nnameserver 127.0.0.57\n"
+        }
+        with (
+            patch.object(diag, "config", return_value=cfg),
+            patch.object(diag, "route", return_value="lan"),
+            patch.object(diag, "read", lambda p: files.get(p.name, "")),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(diag, "service", return_value="Работает") as service,
+        ):
+            self.assertTrue(diag.diagnostics()["dnsOk"])
+            service.return_value = "Остановлена"
+            self.assertFalse(diag.diagnostics()["dnsOk"])
+            service.return_value = "Работает"
+            files.pop("resolv-direct")
+            self.assertFalse(diag.diagnostics()["dnsOk"])
+
     def test_ping_loss(self):
         self.assertEqual(
             diag.ping_summary(

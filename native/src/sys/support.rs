@@ -70,10 +70,15 @@ pub fn atomic(path: impl AsRef<Path>, text: &str, mode: u32) -> io::Result<()> {
     let result = (|| {
         file.write_all(text.as_bytes())?;
         file.set_permissions(Permissions::from_mode(mode))?;
-        if dir == Path::new("/etc") {
+        let persistent = dir == Path::new("/etc") || dir == Path::new("/etc/novpn-apps");
+        if persistent {
             file.sync_all()?
         }
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        if persistent {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);

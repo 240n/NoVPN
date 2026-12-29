@@ -10,6 +10,7 @@ type Raw = *mut c_void;
 unsafe extern "C" {
     fn json_loadb(data: *const u8, len: usize, flags: usize, error: Raw) -> Raw;
     fn json_delete(root: Raw);
+    fn json_equal(left: Raw, right: Raw) -> c_int;
     fn json_object_getn(obj: Raw, key: *const u8, size: usize) -> Raw;
     fn json_array_size(arr: Raw) -> usize;
     fn json_array_get(arr: Raw, i: usize) -> Raw;
@@ -52,6 +53,15 @@ impl<'a> Value<'a> {
         }
         // SAFETY: json_t's first field is the public json_type C enum.
         unsafe { *self.0.cast::<c_int>() }
+    }
+    /// Deep structural equality of two live, immutable JSON values.
+    pub fn same(self, other: Self) -> bool {
+        if self.0.is_null() || other.0.is_null() {
+            return false;
+        }
+        // SAFETY: the two parent Documents outlive this call. Jansson
+        // treats both arguments as const and does not acquire ownership.
+        unsafe { json_equal(self.0, other.0) != 0 }
     }
     pub fn has(self, key: &str) -> bool {
         !self.get(key).0.is_null()

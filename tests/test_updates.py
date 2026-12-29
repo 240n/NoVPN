@@ -457,6 +457,24 @@ class UpdateTests(unittest.TestCase):
         ):
             u.install_local(self.asset, self.digest, self.tag, lambda: None)
 
+    def test_apps_must_not_close_before_authentication_and_backup(self):
+        closed=Mock()
+        with self.assertRaises(ValueError):
+            u.run_installer(self.payload,self.tag,self.fail,signature=b"invalid",before_replace=closed)
+        closed.assert_not_called()
+        self.sign_installer()
+        with self.assertRaisesRegex(ValueError,"backup"):
+            u.install_local(self.asset,self.digest,self.tag,Mock(side_effect=ValueError("backup")),before_replace=closed)
+        closed.assert_not_called()
+
+    def test_refused_exit_prevents_installer(self):
+        launched=Mock()
+        with self.mock_installer(launched):
+            with self.assertRaisesRegex(ValueError,"running"):
+                u.install_local(self.asset,self.digest,self.tag,lambda:None,
+                                before_replace=Mock(side_effect=ValueError("running")))
+        launched.assert_not_called()
+
     def test_unsigned_download_does_not_run(self):
         def github(*args, **kwargs):
             if args[:2] == ("api", "graphql"):

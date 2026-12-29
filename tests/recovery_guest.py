@@ -473,26 +473,46 @@ def exercise(ip, wait, user_command):
     print("PASS worker busy 7.5s, watchdog alive without false restart", flush=True)
     both()
 
+    # Once the network lock has been acquired, the same native worker
+    # must be able to finish a real DNS operation taking longer than the
+    # initial watchdog deadline. Stall only the guest's DNS transaction.
+    n = stable(wait)
+    with Path("/run/novpn/dns-switch.lock").open("a") as dns_lock:
+        fcntl.flock(dns_lock, fcntl.LOCK_EX)
+        run("nft-real", "delete", "table", "ip", "novpn_dns")
+        wait(lambda: pid(WORKER) > 1)
+        worker = pid(WORKER)
+        heartbeat = prop("WatchdogTimestampMonotonic")
+        started = now()
+        time.sleep(13)
+        assert prop("WatchdogTimestampMonotonic") != heartbeat
+        assert pid() == old and pid(WORKER) == worker and count() == n
+    wait(lambda: count() > n and "table ip novpn_dns" in read("nft-real","list","tables"))
+    assert prop("Result", WORKER) == "success"
+    print(f"PASS one extended DNS transaction {now()-started:.3f}s, original worker, no false timeout",flush=True)
+    both()
+
     # Keep the real worker blocked through its full service timeout. PID 1
     # must kill only the worker. The listener must repair on its own retry.
     n = stable(wait)
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        assert prop("TimeoutStartUSec", WORKER) == "50s"
+        assert prop("TimeoutStartUSec", WORKER) == "12s"
+        assert prop("NotifyAccess", WORKER) == "main"
         cut()
         wait(lambda: pid(WORKER) > 1)
         started = now()
         worker = pid(WORKER)
-        for _ in range(5):
+        for _ in range(2):
             heartbeat = prop("WatchdogTimestampMonotonic")
-            time.sleep(9)
+            time.sleep(4)
             assert pid() == old and pid(WORKER) == worker and count() == n
             assert prop("WatchdogTimestampMonotonic") != heartbeat
         both("blocked")
         wait(lambda: prop("Result", WORKER) == "timeout", 7)
         expired = now()
     wait(routed)
-    assert pid() == old and 48 <= expired - started < 53
+    assert pid() == old and 11 <= expired - started < 15
     print(
         f"PASS worker timed out after {expired - started:.3f}s, listener stayed up, "
         f"retry restored in {now() - expired:.3f}s",

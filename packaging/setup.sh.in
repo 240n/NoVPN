@@ -41,6 +41,7 @@ mode=install
 iface=()
 optional=()
 repair=()
+idle=()
 restore=0
 retention=--keep
 desktop=0
@@ -58,17 +59,19 @@ while (($#)); do
                 '  --with-github   Проверить GitHub CLI и OpenSSH' \
                 '  --uninstall   Удалить службы NoVPN и сохранить настройки' \
                 '  --purge       С --uninstall также удалить системные настройки и копии' \
+                '  --rollback    Вернуть файлы подписанной 2.3.1' \
                 '  --version     Версия установщика'
             exit 0 ;;
         --version) echo "$title"; exit 0 ;;
         --reinstall) repair=(--reinstall) ;;
+        --require-idle) idle=(--require-idle) ;;
         --repair-same)
             [[ $EUID == 0 ]] || fail 'Внутренний параметр восстановления.'
             restore=1 ;;
         --with-desktop) desktop=1; optional+=(--with-desktop) ;;
         --with-github) github=1; optional+=(--with-github) ;;
         --purge) retention=--purge ;;
-        --check|--uninstall)
+        --check|--uninstall|--rollback)
             [[ $mode == install ]] || fail 'Выберите один режим.'
             mode=${1#--} ;;
         --iface)
@@ -87,6 +90,7 @@ done
 [[ $retention == --keep || $mode == uninstall ]] || fail 'Используйте --purge только вместе с --uninstall.'
 [[ $mode != uninstall || ( ${#iface[@]} == 0 && ${#optional[@]} == 0 ) ]] || fail 'При удалении дополнительные параметры не нужны.'
 [[ $mode == install || ${#repair[@]} == 0 ]] || fail 'Параметр --reinstall применяется только при установке.'
+[[ $mode == install || ${#idle[@]} == 0 ]] || fail 'Проверка приложений нужна только при обновлении.'
 if (( restore )); then
     [[ $mode == install && $confirmed == installed && ${#repair[@]} == 1 && ${#iface[@]} == 0 ]] ||
         fail 'Несовместимые параметры восстановления.'
@@ -106,6 +110,24 @@ NOVPN_PAYLOAD
 printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status - ||
     fail 'Архив внутри установщика повреждён. Скачайте файл заново.'
 tar -xzf "$tmp/package.tar.gz" -C "$tmp" || fail 'Не удалось распаковать NoVPN.'
+
+if [[ $mode == rollback ]]; then
+    [[ $# == 0 && ${#iface[@]} == 0 && ${#optional[@]} == 0 ]] || fail 'При откате другие параметры не нужны.'
+    if (( EUID != 0 )); then
+        ask 'Восстановить подписанную 2.3.1 из резервной копии? Текущие настройки сохранятся. Завершите Steam перед продолжением.' || exit 1
+        if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v pkexec >/dev/null; then
+            exec pkexec --disable-internal-agent /usr/bin/bash "$self" --rollback --confirmed-state installed
+        fi
+        exec sudo /usr/bin/bash "$self" --rollback --confirmed-state installed
+    fi
+    if [[ $confirmed != installed ]]; then
+        ask 'Восстановить подписанную 2.3.1 из резервной копии?' || exit 1
+    fi
+    export NOVPN_UID=${PKEXEC_UID:-${SUDO_UID:-${NOVPN_UID:-}}}
+    [[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Проверьте UID пользователя.'
+    bash "$tmp/install.sh" --rollback --confirmed-state installed
+    exit 0
+fi
 
 # Recheck the state after the permissions prompt, before any package changes.
 if [[ $mode == install ]]; then
@@ -202,7 +224,7 @@ if [[ $mode == check ]]; then
 fi
 
 if (( EUID != 0 )); then
-    args=("${iface[@]}" "${optional[@]}" "${repair[@]}")
+    args=("${iface[@]}" "${optional[@]}" "${repair[@]}" "${idle[@]}")
     if [[ $mode == uninstall ]]; then
         ask 'Удалить службы и программы NoVPN? Перед удалением верните исходные ярлыки с помощью novpn-desktop remove.' || exit 1
         args+=(--uninstall)
@@ -239,14 +261,8 @@ if (( EUID != 0 )); then
         else
             notice msgbox 'Системные компоненты NoVPN удалены. Настройки и резервные копии сохранены.'
         fi
-    elif grep -Fxq 'X-Novpn=true' "${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop" 2>/dev/null; then
-        notice msgbox "$result Ярлык Steam уже настроен. Полностью закройте Steam и запустите его через этот ярлык."
-    elif [[ -f /usr/share/applications/steam.desktop || -f ${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop ]] &&
-         ask "$result Настроить ярлык Steam и его автозапуск, если он есть, для обхода VPN?"; then
-        /usr/local/bin/novpn-desktop add steam || fail 'NoVPN установлен. Ярлык Steam изменить не удалось.'
-        notice msgbox 'Готово. Полностью закройте Steam и запустите его через обычный ярлык.'
     else
-        notice msgbox "$result Для настройки ярлыка Steam выполните novpn-desktop add steam."
+        notice msgbox "$result Включите «Разделение Steam» в настройках NoVPN. Изменять ярлык не требуется."
     fi
     exit 0
 fi
@@ -264,4 +280,4 @@ fi
 if (( ${#missing[@]} )); then
     pacman -S --needed --noconfirm "${missing[@]}"
 fi
-bash "$tmp/install.sh" --confirmed-state "${confirmed:-$state}" "${iface[@]}" "${repair[@]}"
+bash "$tmp/install.sh" --confirmed-state "${confirmed:-$state}" "${iface[@]}" "${repair[@]}" "${idle[@]}"

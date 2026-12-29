@@ -85,11 +85,12 @@ class LaunchNotifications(unittest.TestCase):
 class RestartSafety(unittest.TestCase):
     def test_resume_only_for_matching_tag_and_bounded_page(self):
         restore, tag = manager.restored_view, manager.VERSION
-        for n in range(9):
+        for n in range(11):  # include the game preferences and Advanced pages
             args = ["--after-update", tag, str(n), "tray"]
             self.assertEqual(restore(args, True), (n, "tray"))
             self.assertEqual(restore(args, False), (n, "window"))
-        for args in ([], ["--after-update", tag, "-1", "tray"], ["--after-update", tag, "9", "window"],
+        for args in ([], ["--after-update", tag, "-1", "tray"], ["--after-update", tag, "11", "window"],
+                     ["--after-update", tag, "09", "window"], ["--after-update", tag, "10.0", "tray"],
                      ["--after-update", tag, "7", "exec"], ["--after-update", "v1.0.0", "7", "tray"],
                      ["--after-update", tag, "7", "window", "--install"]):
             self.assertIsNone(restore(args, True))
@@ -104,6 +105,10 @@ class RestartSafety(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     manager.restart_arguments(tag, proof, page, view)
             check.assert_not_called()
+            for page in [9, 10]:
+                for view in ("window", "tray", "minimized"):
+                    cmd = manager.restart_arguments(tag, ["ok"], page, view)
+                    self.assertEqual(manager.restored_view(cmd[1:], True), (page, view))
             self.assertEqual(manager.restart_arguments(tag, ["ok"], 4, "tray"),
                              ["/usr/local/bin/novpn-manager", "--after-update", tag, "4", "tray"])
             check.return_value = "Изменён"

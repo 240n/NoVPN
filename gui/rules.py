@@ -23,6 +23,33 @@ OLD_BRIDGES = {
 }
 
 
+def executable_rules_available():
+    return Path(f"/run/novpn/apps-{os.getuid()}.sock").is_socket()
+
+
+def executable_rules(action, path=""):
+    """UI adapter only. The Rust client validates paths and talks to systemd."""
+    if not executable_rules_available():
+        raise ValueError("Правила по файлу недоступны в этом сеансе.")
+    if action not in ("list", "direct", "via", "strict", "remove"):
+        raise ValueError("Неизвестный режим приложения.")
+    command = [NOVPN, "--apps", action]
+    if action != "list":
+        if not isinstance(path, str) or not path.startswith("/") or any(ord(c) < 32 for c in path):
+            raise ValueError("Укажите полный путь к исполняемому файлу.")
+        command.append(path)
+    result = sp.run(command, capture_output=True, text=True, timeout=7, stdin=sp.DEVNULL)
+    if result.returncode:
+        raise ValueError(result.stderr.strip()[:300] or "Не удалось изменить правило.")
+    rows = []
+    for line in result.stdout.splitlines():
+        mode, sep, target = line.partition("\t")
+        if not sep or mode not in ("direct", "via", "strict") or not target.startswith("/"):
+            raise ValueError("Проверьте версию системной части NoVPN.")
+        rows.append(dict(mode=mode, path=target, name=Path(target).name))
+    return dict(rows=rows, action=action)
+
+
 def read(path):
     try:
         return path.read_text(encoding="utf-8")
@@ -413,6 +440,7 @@ class Rules:
                         key=key,
                         title=title,
                         detail="AppID " + key,
+                        available=True,
                         icon=steam_art(cache, key),
                         mode=mode,
                     )
@@ -422,6 +450,7 @@ class Rules:
                     key=file.name,
                     title="Steam · " + file.name,
                     detail="Игра недоступна",
+                    available=False,
                     icon="",
                     mode={"direct": 1, "vpn": 2}.get(read(file).strip(), 0),
                 )

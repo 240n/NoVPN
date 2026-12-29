@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch the user's NoVPN game overrides and Steam library metadata
+ConditionKernelCommandLine=novpn.lab=1
+ConditionPathExists=/novpn-lab
+[Path]
+PathChanged=%h/.local/share/novpn/steam
+PathChanged=%h/.local/share/Steam/steamapps
+PathChanged=%h/.steam/steam/steamapps
+PathChanged=%h/.local/share/Steam/compatibilitytools.d
+PathChanged=%h/.steam/steam/compatibilitytools.d
+PathChanged=/etc/novpn.conf
+Unit=novpn-games.service
+[Install]
+WantedBy=default.target

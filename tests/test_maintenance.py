@@ -23,7 +23,7 @@ class InventoryTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        self.version = "v2.3.0"
+        self.version = "v2.3.2"
         self.files = {path: (path.name.encode(), mode) for path, mode in integrity.layout().values()}
 
     def test_inventory_is_fixed_and_excludes_settings(self):
@@ -220,6 +220,17 @@ class RemovalTests(unittest.TestCase):
         self.assertIn(str(self.archive.prefs),result["remaining"])
         self.assertEqual(self.archive.prefs.read_text(),"new settings")
 
+    def test_only_own_steam_files_in_purge(self):
+        prefs = self.client.auto.parent / "novpn-joy"
+        prefs.mkdir(mode=0o700)
+        for name in ("steam.conf", ".steam-12-123456", "other.txt"):
+            (prefs / name).write_bytes(b"v1 1 on\n")
+            (prefs / name).chmod(0o600)
+        (prefs/".steam-13-222").symlink_to(prefs/"other.txt")
+        self.remove(True)
+        self.assertEqual(sorted(x.name for x in prefs.iterdir()), [".steam-13-222", "other.txt"])
+        self.assertEqual((prefs / "other.txt").read_bytes(), b"v1 1 on\n")
+
     def test_symlink_folder_rejected(self):
         foreign=self.root/"documents"
         foreign.mkdir()
@@ -230,6 +241,42 @@ class RemovalTests(unittest.TestCase):
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_adapter_dns_needs_both_local_protocols_and_exact_address(self):
+        def pair(addr):
+            return f"udp UNCONN 0 0 {addr} *:*\ntcp LISTEN 0 4096 {addr} *:*\n"
+
+        expected = {"127.0.0.56:53", "127.0.0.58:535", "[::1]:535"}
+        sockets = "".join(map(pair, expected))
+        self.assertEqual(diagnostics.dns_listeners(sockets), expected)
+        self.assertFalse(diagnostics.dns_listeners(pair("*:535") + pair("127.0.0.58:5353")))
+        for addr in expected:
+            incomplete = sockets.replace(f"4096 {addr} ", "4096 *:535 ")
+            self.assertEqual(diagnostics.dns_listeners(incomplete), expected-{addr})
+            self.assertNotIn(addr, diagnostics.dns_listeners(sockets.replace("udp UNCONN", "udp ESTAB")))
+
+    def test_privacy_transport_is_bound_to_the_confirmed_test(self):
+        req=dict(key="",mode=1,profile="host",host="example.com")
+        for enabled,flag in ((True,"--expect-dot"),(False,"--expect-plain")):
+            self.assertEqual(diagnostics.connection_args({},{**req,"expectedDnsTls":enabled}),
+                             ["direct","host","example.com",flag])
+        for bad in (dict(mode=4),dict(profile="steam"),dict(host="other.test"),
+                    dict(expectedDnsTls=1),dict(expectedDnsTls=None),dict(expectedDnsTls="false")):
+            with self.assertRaises(ValueError):
+                diagnostics.connection_args({},{**req,"expectedDnsTls":True,**bad})
+
+    def test_explicit_comparison_only_for_custom_host_without_privacy_flags(self):
+        req = dict(key="", mode=0, profile="host", host="vk.ru")
+        self.assertEqual(diagnostics.connection_args({}, req), ["system", "host", "vk.ru"])
+        for index, name in enumerate(diagnostics.PATHS):
+            self.assertEqual(diagnostics.connection_args({}, {**req, "mode":index, "compareGet":True}),
+                             [name, "host", "vk.ru", "--compare-get"])
+        for bad in (dict(profile="steam"),dict(profile="models"),dict(compareGet=1),
+                    dict(compareGet=False),dict(compareGet="true"),dict(compareGet=None),
+                    dict(mode=1,host="example.com",expectedDnsTls=True),
+                    dict(host="vk.ru?secret"),dict(host="vk.ru\n"),dict(host="vk.ru/")):
+            with self.assertRaises(ValueError):
+                diagnostics.connection_args({}, {**req, "compareGet":True, **bad})
+
     def test_only_saved_app_rule_can_be_used(self):
         apps={"steam.desktop":dict(mode=1,category="games"),"vpn.desktop":dict(mode=0,category="vpn")}
         req=dict(key="steam.desktop",mode=1,profile="steam")

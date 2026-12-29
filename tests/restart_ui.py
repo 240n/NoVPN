@@ -34,7 +34,7 @@ def exercise(bundle, case, resume):
     flag = base / "pid"
     current = base / "VERSION"
     available = not (resume and case == "tray-lost")
-    desired = {"window": 7, "minimized": 5, "tray": 4, "tray-lost": 1}.get(case, 7)
+    desired = {"window": 7, "minimized": 9, "tray": 10, "tray-lost": 1}.get(case, 7)
     mode = "tray" if case == "tray-lost" else case
     ok = False
     icons = []

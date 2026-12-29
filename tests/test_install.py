@@ -98,9 +98,9 @@ class Networks(unittest.TestCase):
         dns = files[Path("/etc/novpn-dns.conf")][0]
         self.assertEqual(dns.count(b"@ethernet"), 2)
         self.assertNotIn(b"{{", dns)
-        self.assertEqual(len(files), 37)
+        self.assertEqual(len(files), 46)
         index = inst.integrity.parse_index(files[inst.integrity.INDEX][0])
-        self.assertEqual(len(index["files"]), 34)
+        self.assertEqual(len(index["files"]), 43)
         self.assertNotIn(str(inst.CONF), index["files"])
         self.assertEqual(files[inst.build_native.DIAG_DEST][0][:4], b"\x7fELF")
         self.assertNotIn(inst.OLD_TIMER, files)
@@ -191,6 +191,8 @@ class Networks(unittest.TestCase):
 
             with (
                 patch.object(inst, "BACKUPS", root / "backups"),
+                patch.object(inst.addon_install, "Addon"),
+                patch.object(inst, "other_sessions", return_value=[]),
                 patch.object(inst, "system", fake),
                 patch.object(inst.sp, "run") as run,
             ):

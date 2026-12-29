@@ -146,6 +146,13 @@ ExecStart=/usr/bin/dbus-daemon --nofork --nopidfile --config-file=/etc/lab-bus.c
 <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy>
 </busconfig>
 """)
+    def guest_program(source, destination):
+        # The ZIP or the unpacker's umask may restrict permissions to the
+        # owner. Only files inside the private guest need to be executable
+        # by the service user and the unprivileged client.
+        shutil.copyfile(source, destination)
+        destination.chmod(0o755)
+
     for file in (
         "novpn-route",
         "novpn-dns-rules",
@@ -153,16 +160,16 @@ ExecStart=/usr/bin/dbus-daemon --nofork --nopidfile --config-file=/etc/lab-bus.c
         "steam-bridge",
         "novpn-steam-shell",
     ):
-        shutil.copy(ROOT / "bin" / file, root / "usr/local/lib/novpn" / file)
-    shutil.copy(ROOT / "bin/novpn", root / "usr/local/bin/novpn")
-    shutil.copy(ROOT / "bin/viavpn", root / "usr/local/bin/viavpn")
+        guest_program(ROOT / "bin" / file, root / "usr/local/lib/novpn" / file)
+    guest_program(ROOT / "bin/novpn", root / "usr/local/bin/novpn")
+    guest_program(ROOT / "bin/viavpn", root / "usr/local/bin/viavpn")
     shutil.copyfile(ROOT / "tests/route_guest.py", root / "usr/local/lib/novpn/route_guest.py")
     shutil.copyfile(ROOT / "tests/network_guest.py", root / "usr/local/lib/novpn/network_guest.py")
     shutil.copyfile(ROOT / "tests/recovery_guest.py", root / "usr/local/lib/novpn/recovery_guest.py")
     hook = root / "etc/NetworkManager/dispatcher.d/50-novpn"
     hook.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(ROOT / "networkmanager/50-novpn", hook)
-    shutil.copy(ROOT / "bin/novpn-desktop", root / "usr/local/bin/novpn-desktop")
+    guest_program(ROOT / "networkmanager/50-novpn", hook)
+    guest_program(ROOT / "bin/novpn-desktop", root / "usr/local/bin/novpn-desktop")
     shutil.copyfile(ROOT / "gui/rules.py", root / "usr/local/lib/novpn/rules.py")
     apps = root / "usr/share/applications"
     apps.mkdir(parents=True, exist_ok=True)
@@ -389,6 +396,37 @@ def build_probe(root):
         game.with_name(name).symlink_to("game")
 
 
+def prepare_launcher(root, launcher=None):
+    wrapper = root / "usr/bin/steam-launch-wrapper"
+    if launcher is not None:
+        # This optional local binary never enters a release or runs on the host.
+        if not launcher.is_file() or launcher.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("invalid test launcher")
+        build_probe(root)
+        shutil.copyfile(launcher, wrapper)
+        (root / "has-launcher").touch()
+    else:
+        wrapper.write_text("""#!/usr/bin/bash
+set -eu
+scope=$STEAM_LAUNCH_WRAPPER_SCOPE
+while [[ $1 != -- ]]; do
+    case $1 in
+        --scope) scope=1 ;;
+        --no-scope) scope=0 ;;
+        --no-journal) ;;
+        *) exit 2 ;;
+    esac
+    shift
+done
+shift
+if [[ $scope == 1 ]]; then
+    exec /usr/bin/systemd-run --user --scope --quiet --collect --slice=app.slice --unit="app-steam-app$SteamAppId-$$" -- "$@"
+fi
+exec "$@"
+""")
+    wrapper.chmod(0o755)
+
+
 def run(
     folder,
     kernel,
@@ -432,34 +470,7 @@ def run(
         (root / "usr/local/lib/novpn/novpn-net-watch").chmod(0o755)
         shutil.copyfile(check, root / "usr/local/lib/novpn/novpn-first")
         (root / "usr/local/lib/novpn/novpn-first").chmod(0o755)
-        wrapper = root / "usr/bin/steam-launch-wrapper"
-        if launcher is not None:
-            # This optional local binary never enters a release or runs on the host.
-            if not launcher.is_file() or launcher.stat().st_size > 8 * 1024 * 1024:
-                raise ValueError("invalid test launcher")
-            build_probe(root)
-            shutil.copyfile(launcher, wrapper)
-            (root / "has-launcher").touch()
-        else:
-            wrapper.write_text("""#!/usr/bin/bash
-set -eu
-scope=$STEAM_LAUNCH_WRAPPER_SCOPE
-while [[ $1 != -- ]]; do
-    case $1 in
-        --scope) scope=1 ;;
-        --no-scope) scope=0 ;;
-        --no-journal) ;;
-        *) exit 2 ;;
-    esac
-    shift
-done
-shift
-if [[ $scope == 1 ]]; then
-    exec /usr/bin/systemd-run --user --scope --quiet --collect --slice=app.slice --unit="app-steam-app$SteamAppId-$$" -- "$@"
-fi
-exec "$@"
-""")
-        wrapper.chmod(0o755)
+        prepare_launcher(root, launcher)
     boot(root, folder, kernel, kvm, timeout=220 if failures else 125)
 
 
@@ -492,6 +503,9 @@ def boot(root, folder, kernel, kvm, timeout=125):
         "-append",
         "console=ttyS0,115200 rdinit=/init quiet loglevel=3 panic=-1 novpn.lab=1",
     ]
+    if (root / "test-no-bpf-lsm").is_file():
+        # Negative compatibility case for a guest kernel without BPF LSM.
+        args[-1] += " lsm=landlock,lockdown,yama"
     # Offline-only hub, with an optional second physical uplink.
     for i in range(3 if (root / "test-handover").exists() else 2):
         args.extend(

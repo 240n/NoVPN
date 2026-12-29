@@ -38,6 +38,7 @@ struct Row {
     status: String,
     chain: Vec<Step>,
     system_dns: bool,
+    managed: bool,
 }
 struct State {
     events: bool,
@@ -107,6 +108,13 @@ fn parse(input: &str, base: &Path) -> io::Result<State> {
         routes(want).ok_or_else(invalid)?;
         routes(mode).ok_or_else(invalid)?;
         status(state).ok_or_else(invalid)?;
+        // The traffic meter also lists plain Steam launches. Those are not
+        // consent to close a process during an update.
+        let managed = match (state, mode) {
+            ("marked" | "nft-only" | "inherited", "direct") => true,
+            ("system", "vpn") => matches!(reason, "explicit" | "rule" | "global" | "hook"),
+            _ => false,
+        };
         let reason = reasons(reason).ok_or_else(invalid)?;
         let evidence = evidence(origin).ok_or_else(invalid)?;
         let mut chain = Vec::new();
@@ -142,6 +150,7 @@ fn parse(input: &str, base: &Path) -> io::Result<State> {
             status: state.into(),
             chain,
             system_dns,
+            managed,
         });
     }
     Ok(data)
@@ -183,7 +192,7 @@ fn entries(folder: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
 }
-pub fn scopes(user: u32) -> Scopes {
+fn named_scopes(user: u32, review: bool) -> Scopes {
     let prefix = session(user);
     let base = Path::new(CGROUP).join(&prefix);
     let mut paths = Scopes::new();
@@ -192,7 +201,7 @@ pub fn scopes(user: u32) -> Scopes {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !canonical(folder, name) {
+            if !canonical(folder, name) || (review && legacy_id(name).is_some()) {
                 continue;
             }
             let rel = format!("{folder}/{name}");
@@ -205,10 +214,18 @@ pub fn scopes(user: u32) -> Scopes {
             }
         }
     }
-    if let Ok(Some(state)) = snapshot(user, &base) {
+    paths
+}
+
+fn with_observer(user: u32, mut paths: Scopes, state: Option<State>, review: bool) -> Scopes {
+    let prefix = session(user);
+    if let Some(state) = state {
         for row in state.rows {
             if paths.len() >= 128 {
                 break;
+            }
+            if review && !row.managed {
+                continue;
             }
             if matches!(
                 row.status.as_str(),
@@ -222,6 +239,25 @@ pub fn scopes(user: u32) -> Scopes {
         }
     }
     paths
+}
+
+pub fn scopes(user: u32) -> Scopes {
+    let base = Path::new(CGROUP).join(session(user));
+    with_observer(
+        user,
+        named_scopes(user, false),
+        snapshot(user, &base).ok().flatten(),
+        false,
+    )
+}
+
+pub fn update_scopes(user: u32) -> io::Result<Scopes> {
+    let base = Path::new(CGROUP).join(session(user));
+    let state = snapshot(user, &base)?;
+    if state.as_ref().is_some_and(|s| s.limited) {
+        return Err(io::Error::other("Неполный список процессов Steam."));
+    }
+    Ok(with_observer(user, named_scopes(user, true), state, true))
 }
 
 pub(super) fn clean(s: &str) -> Option<String> {
@@ -498,6 +534,36 @@ fn roles(s: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_ignores_plain_steam_and_unconfirmed_routes() {
+        let base = Path::new("/proc");
+        let pid = std::process::id();
+        let ino = base.join(pid.to_string()).metadata().unwrap().ino();
+        for (mode, reason, status, managed) in [
+            ("vpn", "default", "system", false),
+            ("vpn", "client", "system", false),
+            ("?", "unknown", "unconfirmed", false),
+            ("direct", "rule", "shared", false),
+            ("vpn", "rule", "system", true),
+            ("direct", "client", "marked", true),
+            ("direct", "client", "nft-only", true),
+            ("direct", "client", "inherited", true),
+        ] {
+            let s=format!("v21\tevents\tok\n{pid}\t{ino}\t42\t{mode}\t{mode}\t{reason}\tscope\t{status}\t1\t42:77:proton\n");
+            let state = parse(&s, base).unwrap();
+            assert_eq!(state.rows[0].managed, managed);
+            assert_eq!(
+                !with_observer(1000, Scopes::new(), Some(state), true).is_empty(),
+                managed
+            );
+            if status == "system" {
+                assert_eq!(
+                    with_observer(1000, Scopes::new(), Some(parse(&s, base).unwrap()), false).len(),
+                    1
+                );
+            }
+        }
+    }
     #[test]
     fn browser_counters_are_scoped_to_our_slices() {
         let name = "app-org.chromium.Chromium-152.scope";

@@ -14,10 +14,11 @@ pub enum Profile {
     Battle,
     Rockstar,
     Models,
-    Host(String),
+    Host(String, bool),
 }
 
 pub struct Service {
+    pub compare_get: bool,
     pub check: Check,
     pub targets: Vec<(String, u16)>,
 }
@@ -61,8 +62,13 @@ impl Profile {
                 "models" => Some(Self::Models),
                 _ => None,
             },
-            [k, host] if k == "host" && domain(&host.to_ascii_lowercase()) => {
-                Some(Self::Host(host.to_ascii_lowercase()))
+            [k, host, rest @ ..] if k == "host" && domain(&host.to_ascii_lowercase()) => {
+                let compare = match rest {
+                    [] => false,
+                    [flag] if flag == "--compare-get" => true,
+                    _ => return None,
+                };
+                Some(Self::Host(host.to_ascii_lowercase(), compare))
             }
             _ => None,
         }
@@ -73,7 +79,7 @@ impl Profile {
             Self::Battle => "battle",
             Self::Rockstar => "rockstar",
             Self::Models => "models",
-            Self::Host(_) => "host",
+            Self::Host(..) => "host",
         }
     }
     pub fn control(&self) -> &str {
@@ -82,12 +88,13 @@ impl Profile {
             Self::Battle => "account.battle.net",
             Self::Rockstar => "socialclub.rockstargames.com",
             Self::Models => "huggingface.co",
-            Self::Host(s) => s,
+            Self::Host(s, _) => s,
         }
     }
     pub fn services(&self) -> Vec<Service> {
         use Check::*;
         let https = |kind| Service {
+            compare_get: matches!(self, Self::Host(_, true)),
             check: kind,
             targets: vec![(self.control().to_string(), 443)],
         };
@@ -95,16 +102,18 @@ impl Profile {
             Self::Steam => vec![
                 Service {
                     check: Online,
+                    compare_get: false,
                     targets: points(&recent("connection_log.txt"), true),
                 },
                 https(Store),
                 Service {
                     check: Content,
+                    compare_get: false,
                     targets: points(&recent("content_log.txt"), false),
                 },
             ],
             Self::Battle | Self::Rockstar => vec![https(Account)],
-            Self::Models | Self::Host(_) => vec![https(Site)],
+            Self::Models | Self::Host(..) => vec![https(Site)],
         }
     }
 }
@@ -230,6 +239,40 @@ mod tests {
             assert!(!domain(n), "{n}");
         }
         assert!(domain("store.steampowered.com"));
+    }
+    #[test]
+    fn only_a_single_explicit_host_can_request_get() {
+        let parse =
+            |s: &str| Profile::parse(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+        let approved = parse("host VK.ru --compare-get").unwrap();
+        assert_eq!(approved.control(), "vk.ru");
+        let s = approved.services();
+        assert_eq!(s.len(), 1);
+        assert!(s[0].compare_get);
+        assert_eq!(s[0].targets, vec![("vk.ru".to_owned(), 443)]);
+        for safe in ["host vk.ru", "models", "battle", "rockstar"] {
+            assert!(parse(safe)
+                .unwrap()
+                .services()
+                .iter()
+                .all(|s| !s.compare_get));
+        }
+        for bad in [
+            "host vk.ru --compare-get --compare-get",
+            "host vk.ru --compare-get --expect-dot",
+            "host example.com --expect-plain --compare-get",
+            "host vk.ru --get",
+            "steam --compare-get",
+            "models --compare-get",
+            "host --compare-get vk.ru",
+            "host 127.0.0.1 --compare-get",
+            "host vk.ru/x --compare-get",
+            "host user@vk.ru --compare-get",
+            "host https://vk.ru --compare-get",
+            "host vk.ru:443 --compare-get",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
     }
     #[test]
     fn safe_pairs() {

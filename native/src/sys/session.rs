@@ -81,10 +81,14 @@ pub fn attach(client: &Client, cfg: &Config, uid: u32, restore: bool) -> io::Res
         .chain("session")
         .ok_or_else(|| io::Error::other("Не найдена цепочка NoVPN."))?;
     let mark = &cfg.mark_text;
+    // Executables classified by the user-wide BPF hooks may live outside
+    // novpn.slice. Authorize only their marked local DNS, after the explicit
+    // --dns=system exception. Never promote another user's SO_MARK alone.
     let mut script = format!(
         r#"add chain inet novpn u{uid}
 flush chain inet novpn u{uid}
 add rule inet novpn u{uid} socket cgroupv2 level 5 "{rel}/novpn-systemdns.slice" ip daddr 127.0.0.53 meta l4proto {{ udp, tcp }} th dport 53 meta mark set 0 ct mark set 0 return
+add rule inet novpn u{uid} meta mark {mark} oifname "lo" ip daddr {{ 127.0.0.53, 127.0.0.56, 127.0.0.57 }} meta l4proto {{ udp, tcp }} th dport 53 meta skuid {uid} socket mark {mark} socket cgroupv2 level 2 "user.slice/user-{uid}.slice" ct mark set meta mark
 add rule inet novpn u{uid} socket cgroupv2 level 4 "{rel}" meta mark set {mark} ct mark set {mark}
 "#
     );

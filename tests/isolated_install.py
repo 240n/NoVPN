@@ -47,6 +47,21 @@ shift 3
 export HOME=/home/demo
 exec "$@"
 """
+# The synthetic login has no real user mapping. Only relay the mock
+# systemctl calls and model the empty reviewed-app list. The persistent
+# disk suite exercises the real setpriv, logins, sockets and refusal.
+SESSION = """#!/usr/bin/python3 -I
+import os,sys
+uid=sys.argv[1].removeprefix('--reuid=')
+assert uid in ('1000','1001')
+assert sys.argv[2:7]==['--regid='+uid,'--clear-groups','/usr/bin/env','-i','PATH=/usr/bin:/bin']
+args=sys.argv[7:]
+if args==['LANG=C.UTF-8','/usr/local/bin/novpn','--apps','check-idle']:
+    assert os.path.isfile('/usr/local/bin/novpn')
+    sys.exit(0)
+assert args[:4]==['XDG_RUNTIME_DIR=/run/user/'+uid,'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/'+uid+'/bus','/usr/bin/systemctl','--user']
+os.execv(args[2],args[2:])
+"""
 CHECK = r"""
 set -eu
 [ ! -e /etc/novpn.conf ]
@@ -65,6 +80,11 @@ grep -q 'Уже выполняется' /run/blocked
 bash /installer --confirmed-state fresh
 grep -qx 'NOVPN_IFACE=lab0' /etc/novpn.conf
 grep -qx 'NOVPN_AUTO_IFACE=1' /etc/novpn.conf
+grep -qx 'NOVPN_DNS_TLS=0' /etc/novpn.conf
+grep -qx 'NOVPN_ADAPTER_DNS_TLS=0' /etc/novpn.conf
+grep -qx 'NOVPN_HAPP_DNS=0' /etc/novpn.conf
+grep -Fxq 'NOVPN_HAPP_DIRECT_DNS=""' /etc/novpn.conf
+/usr/local/lib/novpn/novpn-core --supports-happ-dns | grep -Fx happ-dot-v1
 test -x /usr/local/bin/novpn-manager
 if test -f /support/gh; then
     cmp /support/gh /usr/local/lib/novpn/gh
@@ -223,13 +243,16 @@ Exec=qbittorrent %U
 MimeType=x-scheme-handler/magnet;
 ENTRY
 /usr/local/bin/novpn-desktop add steam
-sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn.conf /etc/novpn-dns.conf >/tmp/expected
+sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf >/tmp/expected
+cp /etc/novpn.conf /tmp/original.conf
+{ cat /tmp/original.conf; printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n'; } >/tmp/expected.conf
 sha256sum /usr/local/lib/novpn/novpn-steam-watch /usr/local/bin/novpn /usr/local/bin/novpn-manager >/tmp/old
 touch /run/fail
 if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; fi
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/old
 sha256sum -c /tmp/expected
+cmp /tmp/original.conf /etc/novpn.conf
 test ! -e /usr/local/lib/novpn/novpn-steam-rs
 test ! -e /usr/local/lib/novpn/novpn-first
 test ! -e /usr/local/lib/novpn/torrent.py
@@ -238,8 +261,9 @@ test ! -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/expected
-grep -Fqx 'v2.3.1' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.3.1'
+cmp /tmp/expected.conf /etc/novpn.conf
+grep -Fqx "$TEST_VERSION" /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx "NoVPN First $TEST_VERSION"
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
@@ -273,12 +297,15 @@ X-Novpn=true
 ENTRY
 echo vpn >/home/demo/.local/share/novpn/steam/570
 printf 'server=/lab.invalid/127.0.0.53\n' >>/etc/novpn-dns.conf
-sha256sum /home/demo/.local/share/applications/qbit.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn.conf /etc/novpn-dns.conf >/tmp/content
+sha256sum /home/demo/.local/share/applications/qbit.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf >/tmp/content
+cp /etc/novpn.conf /tmp/original.conf
+{ cat /tmp/original.conf; printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n'; } >/tmp/expected.conf
 sha256sum /usr/local/lib/novpn/novpn-steam-rs /usr/local/bin/novpn-manager /usr/local/bin/viavpn >/tmp/old
 touch /run/fail
 if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; fi
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/content
+cmp /tmp/original.conf /etc/novpn.conf
 sha256sum -c /tmp/old
 sha256sum -c /tmp/timer
 test -e /run/novpn-maintain.timer
@@ -290,23 +317,24 @@ test ! -e /usr/local/lib/novpn/novpn-first
 grep -qx 'v2.1.0-rc.2' /usr/local/lib/novpn/VERSION
 bash /installer --confirmed-state installed
 sha256sum -c /tmp/content
+cmp /tmp/expected.conf /etc/novpn.conf
 test ! -e /etc/systemd/system/novpn-maintain.timer
 test ! -e /run/novpn-maintain.timer
 test ! -e /run/novpn-maintain.timer.enabled
 test -e /run/novpn-network.service
 test -e /run/novpn-network.service.enabled
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx 'NoVPN Network v2.3.1'
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fqx "NoVPN Network $TEST_VERSION"
 head -1 /usr/local/bin/viavpn | grep -Fx '#!/usr/local/lib/novpn/novpn-first --via'
 /usr/local/bin/viavpn --help 2>&1 | grep -F 'usage: viavpn'
-grep -Fqx 'v2.3.1' /usr/local/lib/novpn/VERSION
-/usr/local/lib/novpn/novpn-first --version | grep -Fqx 'NoVPN First v2.3.1'
+grep -Fqx "$TEST_VERSION" /usr/local/lib/novpn/VERSION
+/usr/local/lib/novpn/novpn-first --version | grep -Fqx "NoVPN First $TEST_VERSION"
 grep -Fq 'novpn-first" --steam' /usr/local/lib/novpn/novpn-steam-shell
 test -x /usr/local/lib/novpn/novpn-core
 for name in network.py traffic.py torrent.py game_state.py novpn-bpf; do
     test ! -e "/usr/local/lib/novpn/$name"
 done
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.3.1 ('
-/usr/local/bin/novpn-manager --version | grep -Fqx 'NoVPN Desktop v2.3.1'
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F "NoVPN Steam $TEST_VERSION ("
+/usr/local/bin/novpn-manager --version | grep -Fqx "NoVPN Desktop $TEST_VERSION"
 test -e /run/novpn-torrent@1000.socket
 test -e /run/novpn-steam@1000.service
 echo "PASS v2.1.0-rc.2 rollback and patch upgrade, preserved torrent shortcut, Steam preference and DNS"
@@ -341,10 +369,20 @@ Categories=Game;
 ENTRY
 /usr/local/bin/novpn-desktop add steam
 sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf /etc/novpn-release-signers >/tmp/settings
+if [[ $1 == v2.3.1 ]]; then
+    # Keep both the existing NoVPN command and a plain desktop action intact.
+    mkdir -p /home/demo/.config/autostart
+    grep -Fq '/usr/local/bin/novpn ' /home/demo/.local/share/applications/steam.desktop
+    cp /home/demo/.local/share/applications/steam.desktop /home/demo/.config/autostart/steam.desktop
+    printf '\n[Desktop Action Store]\nName=Store\nExec=steam steam://store\n' >>/home/demo/.config/autostart/steam.desktop
+    sha256sum /home/demo/.config/autostart/steam.desktop /usr/local/share/applications/steam.desktop >>/tmp/settings
+fi
 cp /etc/novpn.conf /tmp/migrated.conf
 if [[ $1 == v1.0.0 ]]; then
-    # The 1.0 file lacks exactly these two defaults. Existing values must not change.
-    printf 'NOVPN_AUTO_IFACE=1\nNOVPN_VIA_VPN_DOMAINS=""\n' >>/tmp/migrated.conf
+    # Existing values must not change. Only missing defaults are appended.
+    printf 'NOVPN_AUTO_IFACE=1\nNOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\nNOVPN_VIA_VPN_DOMAINS=""\n' >>/tmp/migrated.conf
+else
+    printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n' >>/tmp/migrated.conf
 fi
 sha256sum /etc/novpn.conf /usr/local/bin/{novpn,viavpn} /usr/local/lib/novpn/novpn-steam-watch >/tmp/old
 if [[ $1 == v1.0.0 ]]; then
@@ -352,7 +390,7 @@ if [[ $1 == v1.0.0 ]]; then
 else
     sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
 fi
-if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1) && -f /support/gh ]]; then
     sha256sum /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} >>/tmp/old
 fi
 touch /run/fail
@@ -360,7 +398,7 @@ if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; f
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/settings
 sha256sum -c /tmp/old
-if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4 && $1 != v2.3.0) || ! -f /support/gh ]]; then
+if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4 && $1 != v2.3.0 && $1 != v2.3.1) || ! -f /support/gh ]]; then
     test ! -e /usr/local/lib/novpn/gh
 fi
 test -e /run/novpn-dns.service
@@ -369,7 +407,7 @@ if [[ $1 == v1.0.0 ]]; then
     test ! -e /usr/local/lib/novpn/novpn-core
     test ! -e /usr/local/bin/novpn-manager
 fi
-if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0) && -f /support/gh ]]; then
+if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1) && -f /support/gh ]]; then
     # The update button passes just the verified installer, without the ZIP's support directory.
     mkdir /tmp/from-manager
     cp /installer /tmp/from-manager/NoVPN-Linux.sh
@@ -382,17 +420,51 @@ else
 fi
 sha256sum -c /tmp/settings
 cmp /tmp/migrated.conf /etc/novpn.conf
-grep -Fxq v2.3.1 /usr/local/lib/novpn/VERSION
-/usr/local/bin/novpn-manager --version | grep -Fx 'NoVPN Desktop v2.3.1'
-/usr/local/lib/novpn/novpn-core --version | grep -Fx 'NoVPN Core v2.3.1'
-/usr/local/lib/novpn/novpn-first --version | grep -Fx 'NoVPN First v2.3.1'
-/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx 'NoVPN Network v2.3.1'
-/usr/local/lib/novpn/novpn-steam-rs --version | grep -F 'NoVPN Steam v2.3.1 ('
+grep -Fxq "$TEST_VERSION" /usr/local/lib/novpn/VERSION
+/usr/local/bin/novpn-manager --version | grep -Fx "NoVPN Desktop $TEST_VERSION"
+/usr/local/lib/novpn/novpn-core --version | grep -Fx "NoVPN Core $TEST_VERSION"
+/usr/local/lib/novpn/novpn-first --version | grep -Fx "NoVPN First $TEST_VERSION"
+/usr/local/lib/novpn/novpn-net-watch --version | grep -Fx "NoVPN Network $TEST_VERSION"
+/usr/local/lib/novpn/novpn-steam-rs --version | grep -F "NoVPN Steam $TEST_VERSION ("
 test ! -e /usr/local/lib/novpn/novpn-bpf
 test -e /run/novpn-network.service
 test -e /run/novpn-dns.service
 test -e /run/novpn-steam@1000.service
-echo "PASS $1 -> v2.3.1 migration, rollback, retained Steam shortcut, game rule and DNS"
+if [[ $1 == v2.3.1 ]]; then
+    grep -Fxq 'NOVPN_DNS_TLS=0' /etc/novpn.conf
+    grep -Fxq 'ExecStart=/usr/local/lib/novpn/novpn-core dns serve' /etc/systemd/system/novpn-dns.service
+    sed -i 's/^NOVPN_DNS_TLS=0$/NOVPN_DNS_TLS=1/' /etc/novpn.conf
+    cp /etc/novpn.conf /tmp/tls.conf
+    bash /installer --confirmed-state installed
+    cmp /tmp/tls.conf /etc/novpn.conf
+    before=$(ls /var/backups/novpn | wc -l)
+    bash /installer --reinstall --confirmed-state installed
+    test "$(ls /var/backups/novpn | wc -l)" -gt "$before"
+    cmp /tmp/tls.conf /etc/novpn.conf
+    sha256sum -c /tmp/settings
+    echo "PASS previous DNS settings retain default-off, explicit opt-in survives same-version update"
+    sed -i -e 's/^NOVPN_DNS_TLS=1$/NOVPN_DNS_TLS=0/' \
+           -e 's/^NOVPN_ADAPTER_DNS_TLS=0$/NOVPN_ADAPTER_DNS_TLS=1/' \
+           -e 's/^NOVPN_HAPP_DNS=0$/NOVPN_HAPP_DNS=1/' \
+           -e 's/^NOVPN_HAPP_DIRECT_DNS=""$/NOVPN_HAPP_DIRECT_DNS="full:one.test ru vk.com"/' /etc/novpn.conf
+    cp /etc/novpn.conf /tmp/split.conf
+    grep -Fxq 'NOVPN_HAPP_DNS=1' /tmp/split.conf
+    grep -Fxq 'NOVPN_HAPP_DIRECT_DNS="full:one.test ru vk.com"' /tmp/split.conf
+    bash /installer --reinstall --confirmed-state installed
+    cmp /tmp/split.conf /etc/novpn.conf
+    echo "PASS explicit Happ split and snapshot survive a same-version reinstall"
+    sed -i 's/^NOVPN_HAPP_DNS=1$/NOVPN_HAPP_DNS=0/' /etc/novpn.conf
+    cp /etc/novpn.conf /tmp/auto.conf
+    grep -Fxq 'NOVPN_ADAPTER_DNS_TLS=1' /tmp/auto.conf
+    grep -Fxq 'NOVPN_HAPP_DNS=0' /tmp/auto.conf
+    grep -Fxq 'NOVPN_HAPP_DIRECT_DNS="full:one.test ru vk.com"' /tmp/auto.conf
+    bash /installer --reinstall --confirmed-state installed
+    cmp /tmp/auto.conf /etc/novpn.conf
+    echo "PASS automatic DNS and its dormant list survive a same-version reinstall"
+    sha256sum -c /tmp/settings
+    echo "PASS Steam menu, original shortcut, autostart and desktop action unchanged after rollback and upgrade"
+fi
+echo "PASS $1 -> $TEST_VERSION migration, rollback, retained Steam shortcut, game rule and DNS"
 """
 )
 
@@ -401,6 +473,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installer", type=Path)
     parser.add_argument("--maintenance", action="store_true", help="Test signed repair and both removal modes offline")
+    parser.add_argument("--stable-231", type=Path, help="v2.3.1 release installer")
     parser.add_argument("--stable-230", type=Path, help="v2.3.0 release installer")
     parser.add_argument("--stable-224", type=Path, help="v2.2.4 release installer")
     parser.add_argument(
@@ -432,11 +505,24 @@ def main():
             "--new-session",
             "--clearenv",
             "--setenv",
+            "TEST_VERSION",
+            (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip(),
+            "--setenv",
             "PATH",
             "/usr/bin:/bin",
+            # The /usr mount itself must be owned by the new namespace's
+            # root. Mounting the host /usr gives it the overflow uid.
+            "--dir",
+            "/usr",
             "--ro-bind",
-            "/usr",
-            "/usr",
+            "/usr/bin",
+            "/usr/bin",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind",
+            "/usr/share",
+            "/usr/share",
             "--symlink",
             "usr/bin",
             "/bin",
@@ -476,7 +562,7 @@ def main():
         support = installer.parent / "support"
         if support.is_dir():
             args += ["--ro-bind", str(support), "/support"]
-        for tool, src in [("systemctl", SYSTEM), ("ip", IP), ("runuser", USER)]:
+        for tool, src in [("systemctl", SYSTEM), ("ip", IP), ("runuser", USER), ("setpriv", SESSION)]:
             file = tmp / tool
             file.write_text(src)
             file.chmod(0o755)
@@ -516,6 +602,7 @@ def main():
             (opts.stable_223, "v2.2.3"),
             (opts.stable_224, "v2.2.4"),
             (opts.stable_230, "v2.3.0"),
+            (opts.stable_231, "v2.3.1"),
         ):
             if path:
                 previous = path.resolve(strict=True)

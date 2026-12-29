@@ -79,6 +79,11 @@ def echo():
                     + bytes.fromhex("c00c000100010000000a0004")
                     + socket.inet_aton("198.51.100.40")
                 )
+                if Path("/tmp/wan-fixture.log").is_file():
+                    # Only fixed-purpose guest DNS test names, never host data.
+                    labels=query[12:end-5]
+                    with open("/tmp/wan-fixture.log","a") as sink:
+                        print("tcp" if stream else "udp",labels[1:1+labels[0]].decode("ascii"),file=sink)
                 if b"\x07tracker\x07example\x04test" in query:
                     Path("/tmp/asked").touch()
                 if b"\x07desktop\x07example\x04test" in query:
@@ -864,6 +869,12 @@ def test_managers():
     )
     wait(lambda: Path("/sys/fs/bpf/novpn-1000").exists())
     service("is-active", "--quiet", "novpn-mark@1000.service")
+    if (LIB / "apps_guest.py").is_file():
+        import apps_guest
+
+        apps_guest.verify(user_command, ip, wait, service)
+        if apps_guest.SUITE != "compat":
+            return
     if Path("/maintenance_guest.py").is_file():
         runpy.run_path("/maintenance_guest.py")["verify"](user_command, ip, service)
         return

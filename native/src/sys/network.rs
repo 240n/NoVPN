@@ -13,7 +13,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
@@ -61,29 +61,41 @@ fn verify_dns(text: &str) -> io::Result<()> {
     }
     Ok(())
 }
-fn repair_dns(client: &Client, restart: bool) -> io::Result<()> {
+fn repair_dns(
+    client: &Client,
+    restart: bool,
+    secure: bool,
+    adapter: Option<&str>,
+    happ: bool,
+) -> io::Result<()> {
     if ctl(&["is-active", "--quiet", DNS_SERVICE])? {
-        if restart || !filter::dns_ready(client) {
+        if restart || !filter::dns_ready(client, secure, adapter, happ) {
             let _switch = lock(crate::dns::SWITCH, true)?;
             require(&["restart", DNS_SERVICE])?
         }
-    } else if ctl(&["is-failed", "--quiet", DNS_SERVICE])? {
+    } else if secure || ctl(&["is-failed", "--quiet", DNS_SERVICE])? {
         require(&["start", DNS_SERVICE])?
     }
     Ok(())
 }
 fn cleanup(client: &Client, p: &Policy) -> io::Result<()> {
+    crate::apps::network(false)?;
     // Use a fresh socket for cleanup even after a truncated earlier dump.
     let mut nl = Netlink::open()?;
     session::cleanup()?;
     policy::reconcile_rules(&mut nl, p, None)?;
     Routes::snapshot(&mut nl, p, true)?.reconcile(&mut nl, p, None)?;
     if Path::new(CREATED).exists() {
-        client.send("destroy table ip novpn_dns\ndestroy table inet novpn\n")?
+        client.send(
+            "destroy table ip novpn_dns\ndestroy table inet novpn_dns\ndestroy table inet novpn_dot\ndestroy table inet novpn\n",
+        )?
     }
     for path in [
         UPLINK,
         DNS_RUNTIME,
+        crate::dns_tunnels::PATH,
+        crate::torrent::PRIVATE_FILE,
+        crate::torrent::SYSTEM_FILE,
         "/run/novpn/domains.json",
         "/run/novpn/domains.next",
         "/run/novpn/network-event",
@@ -137,7 +149,36 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
     };
     let starting = action == "start";
     let changed = dev != old;
-    let dns = bind_dns(&fs::read_to_string(DNS)?, &dev)?;
+    let adapter = cfg.dns_policy.adapter.then_some(dev.as_str());
+    let happ = cfg.dns_policy.happ;
+    if adapter.is_some()
+        && Path::new("/sys/class/net").join(&dev).exists()
+        && !Path::new("/sys/class/net")
+            .join(&dev)
+            .join("device")
+            .exists()
+    {
+        return Err(io::Error::other(
+            "Для шифрования DNS выберите физический адаптер.",
+        ));
+    }
+    // Only the opt-in split resolver needs userspace tunnel ownership.
+    // Link changes update its sets in place, never restart an app or VPN.
+    let tunnels = if happ {
+        // A disappearing device can invalidate a netlink dump mid-flight.
+        // Retry once on a fresh socket. Keep both fences in place on error.
+        crate::tunnel_owners::inspect(&mut nl)
+            .or_else(|_| crate::tunnel_owners::inspect(&mut Netlink::open()?))
+            .map_err(|e| eprintln!("Не удалось проверить туннели DNS ({:?}).", e.kind()))
+            .ok()
+    } else {
+        None
+    };
+    let dns = if cfg.dns_tls {
+        crate::dns::template(cfg, &dev)
+    } else {
+        bind_dns(&fs::read_to_string(DNS)?, &dev)?
+    };
     let dns_changed = read(DNS_RUNTIME)? != dns.trim();
     if dns_changed {
         verify_dns(&dns)?
@@ -151,6 +192,26 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
         atomic(POLICY, &cfg.policy_json(), 0o644)?;
     }
     let result = (|| {
+        if happ {
+            crate::tunnel_owners::publish(tunnels.as_deref())?;
+        }
+        // Block plain requests independently of the redirect before any
+        // change of routes, process or listener. A dead stub must stay closed.
+        if cfg.dns_tls && (starting || dns_changed || !filter::protected(&client, adapter, happ)) {
+            client.send(&crate::dns::lockdown(&cfg.mark_text, adapter, happ))?;
+        }
+        if cfg.dns_tls {
+            crate::support::store(
+                crate::torrent::PRIVATE_FILE,
+                crate::dns_mode::PRIVATE,
+                0o644,
+            )?;
+            crate::support::store(
+                crate::torrent::SYSTEM_FILE,
+                crate::torrent::SYSTEM_RESOLV,
+                0o644,
+            )?;
+        }
         let mut records = domains::valid(&cache, now);
         let targets = domains::targets(&cfg.networks, &records);
         routes.reconcile(&mut nl, &cfg.policy, Some(&dev))?;
@@ -160,11 +221,21 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
             atomic(UPLINK, &format!("{dev}\n"), 0o644)?;
             println!("Интерфейс NoVPN: {old} → {dev}")
         }
+        crate::apps::network(true)?;
         if dns_changed {
             atomic(DNS_RUNTIME, &dns, 0o644)?
         }
         if !starting {
-            repair_dns(&client, changed || dns_changed)?;
+            repair_dns(&client, changed || dns_changed, cfg.dns_tls, adapter, happ)?;
+            if cfg.dns_tls
+                && (!filter::dns_ready(&client, true, adapter, happ)
+                    || !filter::protected(&client, adapter, happ))
+            {
+                return Err(io::Error::other("Правила защищённого DNS не подтверждены."));
+            }
+            if happ {
+                crate::dns::sync_tunnels(&client, tunnels.as_deref().unwrap_or_default())?;
+            }
             // Restore connectivity first so queries need not wait for an old link.
             let fresh = domains::refresh(&cfg.names, &cache, now, changed || action == "force");
             let next = domains::targets(&cfg.networks, &fresh);
@@ -173,6 +244,12 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
                 policy::reconcile_rules(&mut nl, &cfg.policy, Some(&next))?;
             }
             records = fresh;
+        }
+        if !cfg.dns_tls && (starting || dns_changed || action == "force") {
+            client.send("destroy table inet novpn_dot\n")?;
+        }
+        if !happ {
+            unlink(crate::dns_tunnels::PATH)?;
         }
         domains::save(&records)
     })();
@@ -183,16 +260,35 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
     }
     result
 }
-fn rewrite(text: &str, auto: &str, selected: &str, names: &str) -> io::Result<String> {
+fn rewrite(
+    text: &str,
+    auto: &str,
+    selected: &str,
+    names: &str,
+    secure: bool,
+    adapter: bool,
+    split: Option<(bool, &str)>,
+) -> io::Result<String> {
     let mut output = text.to_string();
-    for (field, val) in [
+    let mut updates = vec![
         ("AUTO_IFACE", auto.to_string()),
+        ("DNS_TLS", u8::from(secure).to_string()),
+        ("ADAPTER_DNS_TLS", u8::from(adapter).to_string()),
         ("IFACE", selected.to_string()),
         (
             "VIA_VPN_DOMAINS",
             format!("\"{}\"", config::domains(names)?.join(" ")),
         ),
-    ] {
+    ];
+    if let Some((enabled, list)) = split {
+        if enabled && !adapter {
+            return Err(invalid());
+        }
+        let names = crate::happ_rules::normalize(list)?;
+        updates.push(("HAPP_DNS", u8::from(enabled).to_string()));
+        updates.push(("HAPP_DIRECT_DNS", format!("\"{names}\"")));
+    }
+    for (field, val) in updates {
         let key = format!("NOVPN_{field}=");
         let assignment = format!("{key}{val}\n");
         let mut next = String::new();
@@ -220,7 +316,14 @@ fn rewrite(text: &str, auto: &str, selected: &str, names: &str) -> io::Result<St
     }
     Ok(output)
 }
-fn configure(auto: &str, device: &str, names: &str) -> io::Result<()> {
+fn configure(
+    auto: &str,
+    device: &str,
+    names: &str,
+    secure: Option<bool>,
+    adapter: Option<bool>,
+    split: Option<(bool, &str)>,
+) -> io::Result<()> {
     if !matches!(auto, "0" | "1") {
         return Err(invalid());
     }
@@ -235,9 +338,25 @@ fn configure(auto: &str, device: &str, names: &str) -> io::Result<()> {
     let config = Config::parse(&old)?;
     let selected = Routes::snapshot(&mut Netlink::open()?, &config.policy, false)?
         .choose((auto == "0").then_some(device), &read(UPLINK)?)?;
-    let new = rewrite(&old, auto, &selected, names)?;
+    let secure = secure.unwrap_or(config.dns_policy.apps);
+    let adapter = adapter.unwrap_or(config.dns_policy.adapter);
+    if (secure || adapter) && !Path::new("/usr/bin/bwrap").is_file() {
+        return Err(io::Error::other(
+            "Установите bubblewrap для отдельного DNS.",
+        ));
+    }
+    let new = rewrite(&old, auto, &selected, names, secure, adapter, split)?;
     let next = Config::parse(&new)?;
     require(&["is-active", "--quiet", "novpn-route.service"])?;
+    // A validated, explicit change gets a new attempt and room for rollback.
+    // Never reset the service rate limit from the watcher or a restart loop.
+    if next.dns_policy != config.dns_policy
+        || next.happ_direct != config.happ_direct
+        || (next.dns_policy.happ && next.names != config.names)
+        || (next.dns_tls && next.iface != config.iface)
+    {
+        require(&["reset-failed", DNS_SERVICE])?;
+    }
     atomic("/etc/novpn.conf.previous", &old, 0o600)?;
     atomic(CONF, &new, meta.mode() & 0o777)?;
     if let Err(e) = apply(&next, "force") {
@@ -287,12 +406,42 @@ fn status() -> io::Result<()> {
         .status()?;
     Ok(())
 }
+fn happ_input() -> io::Result<String> {
+    let mut raw = String::new();
+    io::stdin()
+        .take(crate::happ_rules::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut raw)?;
+    crate::happ_rules::normalize(&raw)
+}
+// A waiting worker cannot defer its deadline. After the lock is acquired,
+// ask systemd once for the remaining budget (12 + 38 <= 50 s). No idle timer.
+fn locked_budget(address: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let dest = match address.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(address)?,
+    };
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to_addr(b"EXTEND_TIMEOUT_USEC=38000000", &dest)?;
+    Ok(())
+}
 pub fn run(args: &[&str]) -> io::Result<()> {
     if let ["status"] = args {
         return status();
     }
     ensure_run()?;
     let _lock = lock(LOCK, true)?;
+    if matches!(args, ["sync" | "domains"]) {
+        if let Some(addr) = std::env::var_os("NOTIFY_SOCKET") {
+            // Older managers without this notification still have their timeout.
+            if let Err(e) = locked_budget(&addr) {
+                eprintln!("Не удалось продлить время обработки сети ({:?}).", e.kind());
+            }
+        }
+    }
     match args {
         ["stop"] => {
             let p = match Policy::saved()? {
@@ -302,7 +451,35 @@ pub fn run(args: &[&str]) -> io::Result<()> {
             cleanup(&Client::default(), &p)
         }
         ["configure", "--auto", auto, "--iface", dev, "--domains", names] => {
-            configure(auto, dev, names)
+            configure(auto, dev, names, None, None, None)
+        }
+        ["configure", "--auto", auto, "--iface", dev, "--domains", names, "--dns-tls", value @ ("0" | "1")] => {
+            configure(auto, dev, names, Some(*value == "1"), None, None)
+        }
+        ["configure", "--auto", auto, "--iface", dev, "--domains", names, "--adapter-dns-tls", adapter @ ("0" | "1")] => {
+            configure(auto, dev, names, None, Some(*adapter == "1"), None)
+        }
+        ["configure", "--auto", auto, "--iface", dev, "--domains", names, "--dns-tls", value @ ("0" | "1"), "--adapter-dns-tls", adapter @ ("0" | "1")] => {
+            configure(
+                auto,
+                dev,
+                names,
+                Some(*value == "1"),
+                Some(*adapter == "1"),
+                None,
+            )
+        }
+        ["configure", "--auto", auto, "--iface", dev, "--domains", names, "--dns-tls", "0", "--adapter-dns-tls", adapter @ ("0" | "1"), "--happ-dns", happ @ ("0" | "1"), "--happ-rules-stdin"] =>
+        {
+            let rules = happ_input()?;
+            configure(
+                auto,
+                dev,
+                names,
+                Some(false),
+                Some(*adapter == "1"),
+                Some((*happ == "1", &rules)),
+            )
         }
         ["mark-on" | "restore-user", uid] => session::attach(
             &Client::default(),
@@ -356,6 +533,37 @@ use std::os::unix::fs::OpenOptionsExt;
 mod tests {
     use super::*;
     #[test]
+    fn happ_settings_are_atomic_and_legacy_calls_preserve_them() {
+        let a = rewrite(
+            "NOVPN_IFACE=eth0",
+            "1",
+            "eth0",
+            "",
+            false,
+            true,
+            Some((true, "Vk.RU full:a.xx")),
+        )
+        .unwrap();
+        let b = rewrite(&a, "0", "en2", "some.site", false, true, None).unwrap();
+        let c = Config::parse(&b).unwrap();
+        assert!(c.dns_policy.happ && c.dns_policy.adapter);
+        assert_eq!(c.happ_direct, "full:a.xx vk.ru");
+        assert!(rewrite(&b, "1", "eth0", "", false, false, Some((true, "vk.ru"))).is_err());
+        assert!(rewrite(
+            &b,
+            "1",
+            "eth0",
+            "",
+            false,
+            true,
+            Some((true, "example.org\nNOVPN_MARK=1"))
+        )
+        .is_err());
+        let off = rewrite(&b, "0", "en2", "", false, true, Some((false, "vk.ru"))).unwrap();
+        let c = Config::parse(&off).unwrap();
+        assert!(!c.dns_policy.happ && c.dns_policy.adapter);
+    }
+    #[test]
     fn dns_rewrite_preserves_custom_servers() {
         let data="  server=1.1.1.1@eth0   # text\nserver=9.9.9.9@eth0\nserver=/zone/1.0.0.1@eth0\nserver=1.0.0.1@eth0";
         assert_eq!(
@@ -367,11 +575,24 @@ mod tests {
     #[test]
     fn preserve_config_comments_and_options() {
         let data = "# custom\nNOVPN_IFACE=eth0\nNOVPN_MARK=0x9\nexport NOVPN_AUTO_IFACE=1\n";
-        let out = rewrite(data, "0", "en2", "Example.ORG.").unwrap();
+        let out = rewrite(data, "0", "en2", "Example.ORG.", false, false, None).unwrap();
         assert!(out.contains("# custom\n") && out.contains("NOVPN_MARK=0x9\n"));
         let c = Config::parse(&out).unwrap();
         assert!(!c.auto);
         assert_eq!(c.iface, "en2");
         assert_eq!(c.names, ["example.org"]);
+        let secure = rewrite(&out, "1", "eth0", "", true, false, None).unwrap();
+        assert!(Config::parse(&secure).unwrap().dns_tls);
+        assert_eq!(secure.matches("NOVPN_DNS_TLS=").count(), 1);
+        let disabled = rewrite(&secure, "1", "eth0", "", false, false, None).unwrap();
+        assert!(!Config::parse(&disabled).unwrap().dns_tls);
+        let all = rewrite(&disabled, "1", "eth0", "", false, true, None).unwrap();
+        let parsed = Config::parse(&all).unwrap();
+        assert!(parsed.dns_tls && parsed.dns_policy.adapter && !parsed.dns_policy.apps);
+        assert_eq!(all.matches("NOVPN_ADAPTER_DNS_TLS=").count(), 1);
+        assert_eq!(
+            rewrite(&all, "1", "eth0", "", false, false, None).unwrap(),
+            disabled
+        );
     }
 }

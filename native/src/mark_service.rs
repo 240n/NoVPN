@@ -58,7 +58,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
         ("--mark-torrent", [name, raw_mark, raw_index]) if torrent_name(name) => {
             let mark = value(raw_mark).ok_or_else(invalid)?;
             let index = number(raw_index).ok_or_else(invalid)?;
-            socket_mark::restrict_device(&folder.join(name), ino, mark, index)
+            socket_mark::restrict_device_dns(&folder.join(name), ino, mark, index, false)
         }
         _ => Err(invalid()),
     }

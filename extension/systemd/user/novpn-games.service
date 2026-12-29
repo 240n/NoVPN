@@ -1,0 +1,15 @@
+[Unit]
+ConditionPathIsSocket=/run/novpn/apps-%U.sock
+Description=Refresh saved Steam policy from the unprivileged user session
+# steam-refresh coalesces events for 60 ms before reading the newest state.
+# Keep a finite failure limit above that maximum activation rate.
+StartLimitIntervalSec=1s
+StartLimitBurst=24
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/novpn/joy-boy steam-refresh
+NoNewPrivileges=yes
+TimeoutStartSec=12
+UMask=0077
+[Install]
+WantedBy=default.target

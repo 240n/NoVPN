@@ -14,6 +14,7 @@ if not getattr(sys.modules[__name__].__loader__, "archive", None):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import game_state
 import traffic
+import route_meter
 from rules import read
 
 HISTORY = 60
@@ -132,6 +133,9 @@ def session_rows(uid, snapshot=None):
     }
     scopes = traffic.scopes(uid, state=snapshot)
     for scope, (rel, inode) in sorted(scopes.items(), key=lambda x: -x[1][0].count("/")):
+        if route_meter.SESSION.fullmatch(scope.removeprefix("steam/")):
+            # The host observes bridge processes, not the originating game.
+            continue
         names = Counter()
         for file in (traffic.CGROUP / rel).rglob("cgroup.procs"):
             for pid in read(file).splitlines():
@@ -211,6 +215,8 @@ class LiveMeter:
 
     def __init__(self):
         self.uid = os.getuid()
+        self.split = {}
+        self.split_previous = {}
         self.launches = []
         self.observer = "missing"
         self.limited = False
@@ -225,15 +231,20 @@ class LiveMeter:
         self.history = defaultdict(lambda: deque(maxlen=HISTORY))
         self.tcp = {}
 
-    def close(self):
+    def close_host(self):
         if self.sock:
             self.sock.close()
         self.sock = None
         self.buffer = b""
         self.previous = None
+
+    def close(self):
+        self.close_host()
         self.last_scan = 0
         self.tcp = {}
         self.history.clear()
+        self.split.clear()
+        self.split_previous.clear()
         self.last_path.clear()
         self.stamp = None
 
@@ -241,7 +252,7 @@ class LiveMeter:
         path = traffic.RUNTIME / f"traffic-{self.uid}.sock"
         if not path.is_socket():
             if self.sock:
-                self.close()
+                self.close_host()
             return None
         try:
             if not self.sock:
@@ -260,7 +271,7 @@ class LiveMeter:
                 return None
             return sample
         except (OSError, ValueError):
-            self.close()
+            self.close_host()
             return None
 
     def fallback(self):
@@ -293,7 +304,9 @@ class LiveMeter:
         same = old and old["generation"] == source and 0 < elapsed < 10
         self.previous = sample
         if not same:
-            self.last_path.clear()
+            for key in list(self.last_path):
+                if key not in self.split:
+                    self.last_path.pop(key, None)
         items = []
         total = [0, 0]
         for name, row in self.rows.items():
@@ -326,15 +339,58 @@ class LiveMeter:
                     history=list(self.history[name]),
                 )
             )
+        current_split = route_meter.sample(self.uid, self.split)
+        now = time.monotonic() if self.split else 0
+        for key, row in self.split.items():
+            new = current_split.get(key)
+            rates = route_meter.rates(self.split_previous.get(key), new)
+            valid = rates is not None
+            if not valid:
+                self.history[key].clear()
+                self.last_path.pop(key, None)
+            rx1, tx1, rx2, tx2 = rates or (0, 0, 0, 0)
+            rx, tx = rx1 + rx2, tx1 + tx2
+            total[0] += rx
+            total[1] += tx
+            self.history[key].append([rx, tx])
+            path = ""
+            if new:
+                _, wan_name, vpn_name = new[0]
+                path = " + ".join(label for label, amount in
+                                  [(wan_name, rx1 + tx1), (vpn_name, rx2 + tx2)] if amount > 0)
+            if path:
+                self.last_path[key] = (now, path)
+            stamp, last = self.last_path.get(key, (0, ""))
+            age = round(now - stamp)
+            role = row["role"]
+            items.append(dict(row, mode=role if new else "?", routeReady=bool(new),
+                protection=new[3] if new else None,
+                routeLabel=route_meter.ROUTE[role] if new else "Нет данных",
+                splitLabel=(f"Напрямую ↓{speed(rx1)} ↑{speed(tx1)}   ·   VPN ↓{speed(rx2)} ↑{speed(tx2)}"
+                            if valid else ("Собираю показания…" if new else "Нет счётчиков сеанса")),
+                rx=speed(rx) if valid else "—", tx=speed(tx) if valid else "—",
+                path=path, tunnel="", uplink=new[0][1] if new else "",
+                observed=last if age <= 30 else "", age=age if last and age <= 30 else -1,
+                measured=valid, history=list(self.history[key])))
+        self.split_previous = current_split
         self.history[""].append(total)
         for key in list(self.history):
-            if key and key not in self.rows:
+            if key and key not in self.rows and key not in self.split:
                 del self.history[key]
                 self.last_path.pop(key, None)
         lookup = {row["scope"]: row for row in items}
         launches = []
+        active_games = {(m[1], g["appid"]) for g in self.launches
+                        if (m := route_meter.SESSION.fullmatch(g.get("group", "")))
+                        and m[2] != "client" and g["key"] in lookup}
         for game in self.launches:
             reading = lookup.get(game["key"], {})
+            session = route_meter.SESSION.fullmatch(game.get("group", ""))
+            if session:
+                if session[2] == "client" and (session[1], game["appid"]) in active_games:
+                    continue
+                launches.append(route_meter.decorate(game, reading))
+                continue
             final = full and "devices" in sample
             launches.append(
                 dict(
@@ -344,18 +400,28 @@ class LiveMeter:
                     age=reading.get("age", -1) if final else -1,
                 )
             )
+        measured = any(row["measured"] for row in items)
         return dict(
             items=items,
+            isolated=bool(self.split),
             launches=launches,
             observer=self.observer,
             limited=self.limited,
             finalDevices=full and "devices" in sample,
             history=list(self.history[""]),
-            rx=speed(total[0]),
-            tx=speed(total[1]),
+            rx=speed(total[0]) if measured else "—",
+            tx=speed(total[1]) if measured else "—",
             source="nft" if full else source,
-            measured=any(row["measured"] for row in items),
+            measured=measured,
         )
+
+    def poll_session(self, unit):
+        """One unit only. No host socket, application scan, browser or TCP fallback."""
+        self.rows = {}
+        self.owners = {}
+        self.launches = []
+        self.split = route_meter.groups(self.uid, [], only=unit)
+        return self.update(dict(time=time.monotonic(), generation="none", values={}))
 
     def poll(self):
         try:
@@ -368,6 +434,8 @@ class LiveMeter:
             self.observer = (snapshot or {}).get("source", "missing")
             self.limited = (snapshot or {}).get("limited", False)
             self.launches = [game_state.describe(row, self.uid) for row in (snapshot or {}).get("rows", [])]
+            self.launches = [route_meter.aggregate_game(game) for game in self.launches]
+            self.split = route_meter.groups(self.uid, self.launches)
             self.last_scan = time.monotonic()
             self.stamp = stamp
         return self.update(self.full() or self.fallback())

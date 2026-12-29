@@ -1,0 +1,30 @@
+[Unit]
+ConditionPathExists=/etc/novpn-apps/%i.rules
+Description=Restore NoVPN rules for UID %i before login
+# Arm from the saved profile before the earliest user service or XDG
+# autostart can run. The separate VPN may not exist until after login.
+Requires=user-%i.slice novpn-route.service
+After=user-%i.slice novpn-route.service
+BindsTo=user@%i.service
+Wants=novpn-apps@%i.socket
+Before=user@%i.service novpn-apps@%i.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/novpn/novpn-core apps resume %i
+ExecStop=/usr/local/lib/novpn/novpn-core apps disarm %i
+RemainAfterExit=yes
+TimeoutStartSec=16s
+TimeoutStopSec=15s
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/novpn -/sys/fs/bpf
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+UMask=0077
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=user@%i.service

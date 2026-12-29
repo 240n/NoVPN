@@ -24,7 +24,7 @@ PROTO = "242"
 
 NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}")
 
-VIRTUAL = re.compile(r"^(?:lo$|amn|tun|tap|wg|awg|tailscale|docker|veth|virbr|br-|zt|vpn|ppp|ipsec)", re.I)
+VIRTUAL = re.compile(r"^(?:lo$|happ-xray$|amn|tun|tap|wg|awg|tailscale|docker|veth|virbr|br-|zt|vpn|ppp|ipsec)", re.I)
 
 
 def output(*args):
@@ -107,6 +107,37 @@ def domains(text):
     return hosts
 
 
+def happ_domains(text):
+    """Match the Rust reader. The GUI supports IDNA, the service only receives ASCII."""
+    error = "Укажите до 4096 доменов через пробел. Допустимы vk.ru и full:vk.ru. Лимит 64 КиБ."
+    if not isinstance(text, str) or len(text.encode("utf-8")) > 65536:
+        raise ValueError(error)
+    names = set()
+    for item in text.replace(",", " ").lower().split():
+        exact = item.startswith("full:")
+        name = item[5:] if exact else item.removeprefix("domain:").removeprefix(".")
+        name = name.removesuffix(".")
+        try:
+            name = name.encode("idna").decode("ascii")
+        except UnicodeError as err:
+            raise ValueError(error) from err
+        if (
+            not name or len(name) > 253
+            or "." not in name and (len(name) < 2 or exact)
+            or name.rsplit(".", 1)[-1].isdigit()
+            or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                       for part in name.split("."))
+        ):
+            raise ValueError(error)
+        names.add(("full:" if exact else "") + name)
+        if len(names) > 4096:
+            raise ValueError(error)
+    result = " ".join(sorted(names))
+    if len(result) > 65536:
+        raise ValueError(error)
+    return result
+
+
 def settings(text):
     """Parse literal assignments only. Do not execute shell expansions."""
     data = {}
@@ -131,6 +162,17 @@ def settings(text):
         raise ValueError(
             "Параметры AUTO_IFACE, BPF, STEAM_GAMES и STEAM_FIRST_SOCKET принимают только 0 или 1."
         )
+    for field in ("DNS_TLS", "ADAPTER_DNS_TLS", "HAPP_DNS"):
+        if data.get(field, "0") not in ("0", "1") or (
+            data.get(field) == "1" and data.get("BPF", "1") != "1"
+        ):
+            raise ValueError(f"Проверьте NOVPN_{field}. Для шифрования DNS нужна маркировка BPF.")
+    if data.get("HAPP_DNS") == "1" and data.get("ADAPTER_DNS_TLS") != "1":
+        raise ValueError("Для разделения DNS включите защищённый DNS на адаптере.")
+    if "HAPP_DIRECT_DNS" in data:
+        if not data["HAPP_DIRECT_DNS"].isascii():
+            raise ValueError("Для разделения DNS укажите в novpn.conf домены в формате ASCII.")
+        happ_domains(data["HAPP_DIRECT_DNS"])
     for key, default in [("MARK", "0x2024"), ("PRIO", "1000"), ("TABLE", "100")]:
         data.setdefault(key, default)
     if (

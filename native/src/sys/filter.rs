@@ -109,7 +109,8 @@ impl Table {
             && self.sets.contains("via6")
             && !self.uplinks.is_empty()
             && [
-                ("output", 2),
+                ("output", 4),
+                ("local_classify", 2),
                 ("nat_post", 1),
                 ("mss_post", 3),
                 ("direct_guard", 6),
@@ -139,12 +140,74 @@ impl Table {
     }
 }
 
-pub fn dns_ready(client: &Client) -> bool {
+pub fn protected(client: &Client, adapter: Option<&str>, happ: bool) -> bool {
+    let auto = usize::from(adapter.is_some() && !happ);
+    client
+        .json(&["list", "table", "inet", "novpn_dot"])
+        .and_then(|d| Table::parse(&d))
+        .is_ok_and(|t| {
+            t.count("protect") == 2
+                && t.count("local_dns") == 2
+                && t.count("happ_fence") == 8 * usize::from(happ)
+                && t.count("auto_fence") == 2 * auto
+                && t.count("auto_target") == 5 * auto
+                && t.count("stale_dns") == 2 * auto
+                && t.count("split_check") == 4 * usize::from(happ)
+                && t.count("split_target") == 6 * usize::from(happ)
+                && t.sets.contains("dns_outside") == happ
+                && match adapter {
+                    Some(dev) => t.count("adapter_fence") == 1 && t.uplinks == [dev],
+                    None => !t.chains.contains("adapter_fence"),
+                }
+        })
+}
+
+pub fn dns_ready(client: &Client, secure: bool, adapter: Option<&str>, happ: bool) -> bool {
+    if let Some(dev) = adapter {
+        let adapter_ready = client
+            .json(&["list", "table", "inet", "novpn_dns"])
+            .and_then(|d| Table::parse(&d))
+            .is_ok_and(|t| {
+                t.count("adapter_dns") == 4
+                    && t.count("auto_udp") == 4 * usize::from(!happ)
+                    && t.count("source_local") == 2
+                    && t.count("adapter_input") == 3
+                    && t.count("happ_dns") == 5 * usize::from(happ)
+                    && t.sets.contains("dns_intent") == happ
+                    && t.count("split_udp") == 3 * usize::from(happ)
+                    && t.count("split_reply") == 2 * usize::from(happ)
+                    && t.count("direct_intent") == 4 * usize::from(happ)
+                    && t.count("direct_restore") == usize::from(happ)
+                    && t.sets.contains("dns_watched") == happ
+                    && t.count("happ_source") == 2 * usize::from(happ)
+                    && t.count("happ_input") == 3 * usize::from(happ)
+                    && t.uplinks == [dev]
+            });
+        if !adapter_ready {
+            return false;
+        }
+    }
     client
         .json(&["list", "table", "ip", "novpn_dns"])
         .and_then(|d| Table::parse(&d))
         .is_ok_and(|t| {
-            t.count("intercept") >= 2 && t.count("guard") >= 3 && t.count("local_only") >= 2
+            t.count("local_zone") == 2
+                && t.count("intercept") >= 2
+                && t.count("guard") >= 3
+                && t.count("local_only") >= 3
+                && t.sets.contains("dns_encrypted") == happ
+                && t.sets.contains("dot_tunnels") == happ
+                && t.count("dot_last") == usize::from(happ)
+                && t.count("dot_exit") == 3 * usize::from(happ)
+                && t.count("dot_pin") == usize::from(happ)
+                && t.count("dot_guard")
+                    == if happ {
+                        7
+                    } else if secure {
+                        3
+                    } else {
+                        0
+                    }
         })
 }
 
@@ -194,7 +257,7 @@ pub fn reconcile(
             };
             let chain = format!("u{uid}");
             if create
-                || t.count(&chain) < 2
+                || t.count(&chain) < 3
                 || !t.jumps.contains(&chain)
                 || session::changed(uid, cfg.bpf)?
             {
@@ -229,7 +292,8 @@ mod tests {
         t.sets.extend(["via4".into(), "via6".into()]);
         t.uplinks.push("labWan".into());
         for (c, n) in [
-            ("output", 2),
+            ("output", 4),
+            ("local_classify", 2),
             ("nat_post", 1),
             ("mss_post", 3),
             ("direct_guard", 6),
@@ -238,6 +302,9 @@ mod tests {
             t.counts.insert(c.into(), n);
         }
         assert!(t.healthy());
+        t.counts.insert("output".into(), 3);
+        assert!(!t.healthy());
+        t.counts.insert("output".into(), 4);
         t.drop_rule = false;
         assert!(!t.healthy());
     }

@@ -135,6 +135,10 @@ impl Files {
                     out.sync |= matches!(name, b"novpn.conf" | b"novpn-dns.conf");
                 } else if wd == self.runtime {
                     out.sync |= name == b"network-event";
+                    // Recover from deletion, atomic replacement, edits or
+                    // chmod. The owner publisher skips identical contents
+                    // and permissions, so reconciliation reaches a fixed point.
+                    out.sync |= name == b"dns-tunnels" && mask & 0x2cc != 0;
                     // A non-atomic writer may have created an empty file.
                     // Only inspect its contents after close or rename/removal.
                     out.domains |= name == b"domains.next" && mask & 0x2c8 != 0;

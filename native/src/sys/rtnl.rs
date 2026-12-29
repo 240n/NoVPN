@@ -51,6 +51,57 @@ unsafe extern "C" {
     ) -> isize;
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const Timeout, len: u32) -> c_int;
 }
+pub fn bind_tunnel(fd: c_int, dev: &str) -> io::Result<()> {
+    if !crate::assignments::iface(dev) {
+        return Err(invalid());
+    }
+    let name = std::ffi::CString::new(dev).map_err(|_| invalid())?;
+    // SAFETY: Linux setsockopt takes const void*. Option 25 consumes
+    // exactly the supplied NUL-terminated IFNAMSIZ-limited interface.
+    if unsafe { setsockopt(fd, 1, 25, name.as_ptr().cast(), (dev.len() + 1) as u32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+/// Bind the socket before opening a DNS connection. A connect followed by
+/// SO_BINDTODEVICE would already have sent the SYN via the default route.
+pub fn dns_stream(
+    dev: &str,
+    server: Ipv4Addr,
+    timeout: std::time::Duration,
+) -> io::Result<std::net::TcpStream> {
+    #[repr(C)]
+    struct Endpoint {
+        family: u16,
+        port: u16,
+        address: [u8; 4],
+        pad: [u8; 8],
+    }
+    unsafe extern "C" {
+        fn connect(fd: c_int, peer: *const Endpoint, size: u32) -> c_int;
+    }
+    // SAFETY: Linux AF_INET, SOCK_STREAM | SOCK_CLOEXEC. No borrowed pointers.
+    let raw = unsafe { socket(2, 1 | 0o2000000, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a new stream descriptor returned by socket(), owned once.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(raw) };
+    bind_tunnel(raw, dev)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let peer = Endpoint {
+        family: 2,
+        port: 53u16.to_be(),
+        address: server.octets(),
+        pad: [0; 8],
+    };
+    // SAFETY: Linux sockaddr_in, family in host order, port/IP network order.
+    if unsafe { connect(raw, &peer, std::mem::size_of::<Endpoint>() as u32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stream)
+}
 fn align(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -178,6 +229,21 @@ impl Netlink {
         result
     }
     /// Match ip route get ... mark ... oif ..., without sending any traffic.
+    pub fn egress(&mut self, address: Ipv4Addr, mark: u32) -> io::Result<u32> {
+        let mut m = Message::new(V4);
+        m.0[1] = 32;
+        m.addr(1, address.into());
+        m.number(16, mark);
+        let mut interface = None;
+        self.request(26, ACK, m, |op, data| {
+            if op != 24 || data.len() < 12 || data[0] != V4 || data[7] != 1 {
+                return Err(invalid());
+            }
+            interface = Attrs::parse(&data[12..])?.n(4);
+            Ok(())
+        })?;
+        interface.ok_or_else(invalid)
+    }
     pub fn direct(&mut self, address: Ipv4Addr, mark: u32, index: u32) -> io::Result<bool> {
         let mut m = Message::new(V4);
         m.0[1] = 32;

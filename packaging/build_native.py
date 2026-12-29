@@ -28,6 +28,8 @@ PROGRAMS = {
     FIRST_BINARY: (FIRST_DEST, "novpn_first", "src/first.rs"),
     NET_BINARY: (NET_DEST, "novpn_net_watch", "src/net_watch.rs"),
 }
+for helper in ("joy-boy", "joy-shell", "joy-dns"):
+    PROGRAMS["native/" + helper] = (DEST.with_name(helper), helper, "")
 ARCHES = {"x86_64": 62, "aarch64": 183}
 
 
@@ -136,7 +138,21 @@ def payload(version, binary=BINARY):
     if binary not in PROGRAMS:
         raise ValueError("Неизвестный компонент NoVPN.")
     if (ROOT / "native/src/main.rs").is_file():
-        return _compile(version, binary)
+        if os.geteuid() == 0:
+            raise ValueError("Соберите локальный комплект от обычного пользователя.")
+        name = PROGRAMS[binary][0].name
+        if name == "novpn-steam-rs":
+            name = "novpn-steam-watch"
+        path = (ROOT / "native/split/target/release" if name.startswith("joy-") else
+                ROOT / "native/target/release") / name
+        if binary == DIAG_BINARY:
+            path = ROOT / binary
+        import hashlib
+        hashes = {p: d for d,p in (line.split() for line in (ROOT / "results/SHA256SUMS").read_text().splitlines())}
+        data = path.read_bytes()
+        if path.resolve()!=path or hashes.get(path.relative_to(ROOT).as_posix())!=hashlib.sha256(data).hexdigest():
+            raise ValueError("Выполните build.sh и проверьте контрольные суммы.")
+        return validate(data)
     binary = ROOT / binary
     if binary.is_symlink() or not binary.is_file():
         raise ValueError("В установщике отсутствует компонент NoVPN.")

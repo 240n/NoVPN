@@ -1,0 +1,25 @@
+[Unit]
+Description=Restore saved application rules in the isolated guest
+# Arm from the saved profile before the earliest user service or XDG
+# autostart can run. The separate VPN may not exist until after login.
+Requires=user-%i.slice novpn-route.service
+After=user-%i.slice novpn-route.service
+BindsTo=user@%i.service
+Wants=novpn-apps@%i.socket
+Before=user@%i.service novpn-apps@%i.socket
+ConditionKernelCommandLine=novpn.lab=1
+ConditionPathExists=/novpn-lab
+ConditionPathExists=/etc/novpn-apps/%i.rules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/novpn/novpn-core apps resume %i
+RemainAfterExit=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=user@%i.service

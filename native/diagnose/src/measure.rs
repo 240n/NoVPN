@@ -48,7 +48,7 @@ fn ip(args: &[&str]) -> Option<Value> {
     }
     serde_json::from_slice(&out.stdout).ok()
 }
-fn device(ipaddr: Ipv4Addr, mark: u32) -> Option<String> {
+pub(crate) fn device(ipaddr: Ipv4Addr, mark: u32) -> Option<String> {
     let row = ip(&[
         "route",
         "get",
@@ -83,7 +83,7 @@ fn addresses() -> BTreeMap<Ipv4Addr, String> {
     }
     list
 }
-fn tunnel(name: &str) -> bool {
+pub(crate) fn tunnel(name: &str) -> bool {
     if !assignments::iface(name) || name == "lo" {
         return false;
     }
@@ -183,6 +183,7 @@ impl Network {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let mut secure = false;
         let mark = if mode.marked() {
             if !assignments::iface(&wan) || wan == "lo" {
                 return Err(Failure::Route);
@@ -193,6 +194,17 @@ impl Network {
             // A rule changed on disk but not applied yet is not safe to probe.
             let text = fs::read_to_string("/etc/novpn.conf").map_err(|_| Failure::Scope)?;
             let settings = assignments::parse(&text).map_err(|_| Failure::Scope)?;
+            if matches!(mode, Mode::Direct | Mode::Strict) {
+                let policy =
+                    crate::dns_policy::DnsPolicy::parse(&settings).map_err(|_| Failure::Scope)?;
+                secure = policy.secure();
+                let live = fs::read_to_string("/run/novpn/dns.conf").unwrap_or_default();
+                if secure != live.starts_with("# novpn-dot-")
+                    || secure && !policy.runtime_matches(&live, &wan, m)
+                {
+                    return Err(Failure::Scope);
+                }
+            }
             let mark = |raw: &str| {
                 if let Some(h) = raw.strip_prefix("0x") {
                     u32::from_str_radix(h, 16)
@@ -223,10 +235,25 @@ impl Network {
                     .lines()
                     .filter_map(|s| s.strip_prefix("nameserver "))
                     .collect();
-                if ips != ["1.1.1.1", "1.0.0.1"] {
+                if secure && ips == ["127.0.0.56"] {
+                    vec![crate::dot::STUB]
+                } else if !secure && ips == ["1.1.1.1", "1.0.0.1"] {
+                    vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
+                } else {
                     return Err(Failure::Scope);
                 }
-                vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)]
+            }
+            Mode::Direct if secure => {
+                let mounted = fs::read_to_string("/etc/resolv.conf").map_err(|_| Failure::Scope)?;
+                if mounted
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("nameserver "))
+                    .collect::<Vec<_>>()
+                    != ["127.0.0.57"]
+                {
+                    return Err(Failure::Scope);
+                }
+                vec![crate::dot::STUB]
             }
             Mode::Direct => primary_dns(
                 &fs::read_to_string("/run/novpn/dns.conf")
@@ -258,14 +285,19 @@ impl Network {
         if s.mark().ok() != Some(self.mark) {
             return Err(Failure::Mark);
         }
-        if self.mode == Mode::Strict
-            && s.device().ok().flatten().as_deref() != Some(self.wan.as_bytes())
-        {
-            return Err(Failure::Binding);
+        if self.mode == Mode::Strict {
+            let at_create = if self.resolvers == [crate::dot::STUB] {
+                None
+            } else {
+                Some(self.wan.as_bytes())
+            };
+            if s.device().map_err(|_| Failure::Binding)?.as_deref() != at_create {
+                return Err(Failure::Binding);
+            }
         }
         Ok(s)
     }
-    pub fn check(&self, s: &Socket, address: Ipv4Addr) -> Result<(), Failure> {
+    pub fn check(&self, s: &Socket, address: Ipv4Addr) -> Result<String, Failure> {
         if !public(address) {
             return Err(Failure::Private);
         }
@@ -281,7 +313,7 @@ impl Network {
             s.bind_device(Some(dev.as_bytes()))
                 .map_err(|_| Failure::Binding)?;
         }
-        Ok(())
+        Ok(dev)
     }
     pub fn interface(&self, s: &Socket) -> Option<String> {
         let ip = s.local_addr().ok()?.as_socket_ipv4()?.ip().to_owned();

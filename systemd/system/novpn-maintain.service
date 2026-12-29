@@ -7,7 +7,11 @@ PartOf=novpn-route.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/novpn/novpn-core network sync
-TimeoutStartSec=50
+# Bound a stalled network lock. The worker may request a single extension
+# only after acquiring the lock, so legit DNS and session work can finish.
+NotifyAccess=main
+TimeoutStartSec=12s
+TimeoutStopSec=3s
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/run/novpn

@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 
-from network import NAME, VIRTUAL, domains
+from network import NAME, VIRTUAL, domains, happ_domains
 from rules import config, read, write
 from rules import snapshot as file_snapshot
 
@@ -67,11 +67,17 @@ def difference(entries, desired):
 
 def network_values():
     cfg = config()
-    return dict(
+    values = dict(
         auto=cfg.get("AUTO_IFACE", "0" if cfg.get("IFACE") else "1") == "1",
         iface=cfg.get("IFACE", ""),
         domains=cfg.get("VIA_VPN_DOMAINS", ""),
+        dnsTls=cfg.get("DNS_TLS", "0") == "1",
+        adapterDnsTls=cfg.get("ADAPTER_DNS_TLS", "0") == "1",
     )
+    if "HAPP_DNS" in cfg or "HAPP_DIRECT_DNS" in cfg:
+        values.update(happDns=cfg.get("HAPP_DNS") == "1",
+                      happDirect=happ_domains(cfg.get("HAPP_DIRECT_DNS", "")))
+    return values
 
 
 def pack(data):
@@ -96,6 +102,10 @@ def load_backup(path):
     if (
         not isinstance(net, dict)
         or type(net.get("auto")) is not bool
+        or any(k in net and type(net[k]) is not bool for k in ("dnsTls", "adapterDnsTls", "happDns"))
+        or ("happDns" in net) != ("happDirect" in net)
+        or ("happDns" in net and "adapterDnsTls" not in net)
+        or (net.get("happDns") and not net.get("adapterDnsTls"))
         or not isinstance(net.get("iface"), str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]{0,15}", net["iface"])
         or not isinstance(net.get("domains"), str)
@@ -105,6 +115,8 @@ def load_backup(path):
     if net["iface"] and (not NAME.fullmatch(net["iface"]) or VIRTUAL.match(net["iface"])):
         raise ValueError("Некорректный адаптер в файле копии.")
     net["domains"] = " ".join(domains(net["domains"]))
+    if "happDirect" in net:
+        net["happDirect"] = happ_domains(net["happDirect"])
     return data
 
 
@@ -124,13 +136,13 @@ class Library:
             return {
                 k: v
                 for k, v in values.items()
-                if k in ("updates", "notifications", "browserAlerts") and type(v) is bool
+                if k in ("updates", "notifications", "browserAlerts", "closeOnUpdate") and type(v) is bool
             }
         except (ValueError, RecursionError):
             return {}
 
     def preferences_set(self, key, flag):
-        if key not in ("updates", "notifications", "browserAlerts"):
+        if key not in ("updates", "notifications", "browserAlerts", "closeOnUpdate"):
             raise ValueError("Неизвестный параметр.")
         write(self.prefs, pack({**self.preferences(), key: bool(flag)}))
 

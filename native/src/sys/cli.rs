@@ -14,6 +14,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     };
     match head.to_str() {
         Some("-h" | "--help") => usage(),
+        Some("--apps") => return crate::apps::client(rest),
         Some("--list" | "-l") => return games::list(uid()),
         Some("--diagnose") => {
             return Err(process::Command::new("/usr/local/lib/novpn/novpn-diagnose")
@@ -32,20 +33,66 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         }
         _ => (),
     }
-    let system = head == "--dns=system";
-    let args = if system { rest } else { args };
+    start(args, None)
+}
+
+// bubblewrap forks. Give Chromium, Electron and the monitor the PID of
+// the process that actually execs the app, not the namespace supervisor.
+pub fn start(args: &[OsString], mounted: Option<bool>) -> io::Result<()> {
+    let system = args.first().is_some_and(|s| s == "--dns=system");
+    let original_args = args;
+    let args = if system { &args[1..] } else { args };
     let Some(exe) = args.first() else { usage() };
     let uid = uid();
     if uid == 0 || uid != crate::euid() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // Let the split profile own Steam DNS, even if a legacy direct shortcut was used.
+    let name = Path::new(exe).file_name().unwrap_or(exe);
+    if mounted.is_none()
+        && matches!(
+            name.to_str(),
+            Some(
+                "steam"
+                    | "steam.sh"
+                    | "steam-runtime"
+                    | "steam-native"
+                    | "bin_steam.sh"
+                    | "steam-launcher"
+            )
+        )
+        && crate::apps::managed_steam(exe)?
+    {
+        return Err(process::Command::new(exe).args(&args[1..]).exec());
+    }
+    let cfg = Config::load()?;
+    if let Some(expected_system) = mounted {
+        if system != expected_system || (!system && !cfg.dns_tls) || !torrent::mounted_dns(system)?
+        {
+            return Err(invalid());
+        }
+    } else if (cfg.dns_tls && !system) || (system && crate::dns_mode::inherited()) {
+        let mut next = vec![
+            OsString::from(crate::CORE),
+            OsString::from(if system {
+                "launch-system-dns"
+            } else {
+                "launch-encrypted-dns"
+            }),
+        ];
+        next.extend_from_slice(original_args);
+        return torrent::mount_dns(&next, system);
+    }
     if !session::ready(uid) {
+        if cfg.dns_tls && !system {
+            return Err(io::Error::other(
+                "Без метки NoVPN защищённый DNS не гарантирован. Проверьте службы.",
+            ));
+        }
         eprintln!(
             "novpn: Маркировка novpn-mark@{uid} не подтверждена. Возможен системный маршрут."
         );
     }
-    let cfg = Config::load()?;
-    let name = Path::new(exe).file_name().unwrap_or(exe);
     let mut cmd = scope(args);
     let mut description = OsString::from("--description=novpn: ");
     description.push(name);
@@ -113,8 +160,9 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
                 .env("NOVPN_GAME_SOURCE", "explicit")
                 .env("STEAM_LAUNCH_WRAPPER_SCOPE", "0");
         }
-        if (app.is_some()
-            || env::var_os("NOVPN_GAME_MODE").as_deref() == Some(OsStr::new("direct")))
+        if (!cfg.dns_tls || system)
+            && (app.is_some()
+                || env::var_os("NOVPN_GAME_MODE").as_deref() == Some(OsStr::new("direct")))
             && cfg.bpf
             && cfg.first
         {
@@ -124,10 +172,15 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     if launch != crate::chromium::Launch::Plain {
         crate::browsers::direct(&unit, system);
     }
+    if cfg.dns_tls && !system {
+        // Check real IPv4/IPv6 stream and datagram marks inside the new
+        // scope. A stale service marker alone must not allow the launch.
+        cmd.args(["/usr/local/lib/novpn/novpn-first", "verify", &cfg.mark_text]);
+    }
     Err(cmd.args(args).exec())
 }
 fn usage() -> ! {
-    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --list | --games | --browsers\n       novpn --diagnose RULE SERVICE");
+    eprintln!("usage: novpn [--dns=system] <command> [args...]\n       novpn --torrent {{--check | <command> [args...]}}\n       novpn --apps {{list | inspect PATH | direct PATH | strict PATH | via PATH | remove PATH}}\n       novpn --list | --games | --browsers\n       novpn --diagnose RULE SERVICE");
     process::exit(2)
 }
 #[cfg(test)]

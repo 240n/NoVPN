@@ -2,9 +2,9 @@ use super::*;
 use Check::*;
 use Failure::*;
 
-type Outcome = Result<u16, Failure>;
+pub(super) type Outcome = Result<u16, Failure>;
 
-fn row(kind: Check, outcomes: &[Outcome]) -> ResultRow {
+pub(super) fn row(kind: Check, outcomes: &[Outcome]) -> ResultRow {
     let mut row = ResultRow::new(kind);
     for &result in outcomes {
         let mut a = Attempt::new("example.org");
@@ -41,9 +41,9 @@ fn steam(
 }
 
 const ONLINE: &[Outcome] = &[Ok(101)];
-const OK: Outcome = Ok(200);
+pub(super) const OK: Outcome = Ok(200);
 const TIMEOUT: Outcome = Err(Timeout);
-const DNS_OK: &[Outcome] = &[Ok(0), Ok(0)];
+pub(super) const DNS_OK: &[Outcome] = &[Ok(0), Ok(0)];
 
 #[test]
 fn normal() {

@@ -145,6 +145,28 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             net.check_policy(self.cfg, [legacy], [], 4, active=True, legacy=True)
 
+    def test_dns_tls_requires_explicit_opt_in_and_socket_marks(self):
+        self.assertEqual(self.cfg["DNS_TLS"], "0")
+        self.assertNotIn("DNS_TLS", net.settings(self.text.replace("NOVPN_DNS_TLS=0", "")))
+        secure = self.text.replace("NOVPN_DNS_TLS=0", "NOVPN_DNS_TLS=1")
+        self.assertEqual(net.settings(secure)["DNS_TLS"], "1")
+        for value in ("", "off", "01", "2", "-1"):
+            with self.assertRaises(ValueError):
+                net.settings(self.text.replace("NOVPN_DNS_TLS=0", "NOVPN_DNS_TLS=" + value))
+        with self.assertRaises(ValueError):
+            net.settings(secure.replace("NOVPN_BPF=1", "NOVPN_BPF=0"))
+
+    def test_adapter_dns_is_optional_and_strictly_boolean(self):
+        self.assertEqual(self.cfg["ADAPTER_DNS_TLS"], "0")
+        self.assertNotIn("ADAPTER_DNS_TLS", net.settings(self.text.replace("NOVPN_ADAPTER_DNS_TLS=0","")))
+        toggle = lambda x: self.text.replace("NOVPN_ADAPTER_DNS_TLS=0","NOVPN_ADAPTER_DNS_TLS="+x)
+        self.assertEqual(net.settings(toggle("1"))["DNS_TLS"], "0")
+        for value in ("", "off", "01", "2", "-1"):
+            with self.assertRaises(ValueError):
+                net.settings(toggle(value))
+        with self.assertRaises(ValueError):
+            net.settings(toggle("1").replace("NOVPN_BPF=1","NOVPN_BPF=0"))
+
     def test_locked_install_does_not_race_network_config(self):
         path = self.root / "lock"
         with net.install_lock(path):

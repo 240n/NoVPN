@@ -1,0 +1,25 @@
+[Unit]
+ConditionPathExists=/etc/novpn-apps/%i.rules
+Description=NoVPN session application rules for UID %i
+# Normal demand activations may exceed five in ten seconds (the worker
+# exits 450 ms after its last client). Keep a limit for crash loops.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
+Requires=novpn-apps@%i.socket
+BindsTo=user@%i.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/novpn/novpn-core apps serve %i
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/novpn-apps /run/novpn -/sys/fs/bpf/novpn_apps_%i
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+UMask=0077

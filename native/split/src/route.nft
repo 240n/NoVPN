@@ -1,0 +1,85 @@
+table ip joy_steam {
+ map targets { type ipv4_addr : ipv4_addr; }
+ # After two transport failures and a verified second HTTPS origin,
+ # return a prompt error only on fresh Steam client SYNs. A successful
+ # alternative must be used under its own name by Steam's downloader.
+ set unavailable_https { type ipv4_addr; flags timeout; timeout 60s; }
+ counter skipped_cdn {}
+ counter game_tx {}
+ counter cdn_tx {}
+ counter direct_tx {}
+ counter vpn_tx {}
+ counter wan_rx {}
+ counter vpn_rx {}
+ # The terminal rules below are the sole source of accept/drop verdicts.
+ counter ssdp_blocked {}
+ counter ssdp_vpn {}
+ counter blocked {}
+ counter client_vpn_tx {}
+ counter auto_vpn_tx {}
+ counter forced_vpn_tx {}
+ counter client_vpn_rx {}
+ counter auto_vpn_rx {}
+ counter forced_vpn_rx {}
+ counter game_rx {}
+ counter cdn_rx {}
+ counter direct_rx {}
+ chain select_route {
+   type route hook output priority mangle; policy accept;
+   oifname "lo" return
+   meta mark set 0x204
+   socket cgroupv2 level @L@ "@B@/auto" meta mark set 0x205
+   socket cgroupv2 level @L@ "@B@/vpn" meta mark set 0x206
+   # Only Steam itself may use the download exception. ViaVPN never inherits it.
+   ip daddr 198.18.96.0/21 tcp dport { 80,443 } socket cgroupv2 level @L@ "@B@/client" meta mark set 0x202
+   meta l4proto { tcp,udp } socket cgroupv2 level @L@ "@B@/direct" meta mark set 0x203
+   ip daddr != { 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,198.18.0.0/15,224.0.0.0/3 } udp dport 1024-65535 udp dport != { 1900,5353,5355 } socket cgroupv2 level @L@ "@B@/auto" meta mark set 0x201
+   # Shared DNS including the secondary must never inherit the direct exception.
+   meta mark 0x203 meta l4proto { tcp,udp } th dport 53 meta mark set 0x204
+   # TIME_WAIT no longer has the original cgroup. Only established, non-SYN TCP can inherit.
+   ct state established tcp flags & syn == 0 ct mark { 0x202,0x203,0x204,0x205,0x206 } meta mark set ct mark
+   # Pins an existing tuple. A change of class cannot migrate an active flow.
+   ct state new ct mark 0 ct mark set meta mark
+ }
+ chain avoid_stall {
+   type filter hook output priority -125; policy accept;
+   ct state new ct mark 0x202 tcp dport 443 tcp flags & (syn | ack) == syn ip daddr @unavailable_https counter name skipped_cdn reject with tcp reset
+ }
+ chain translate {
+   type nat hook output priority dstnat; policy accept;
+   ip daddr 198.18.96.0/21 tcp dport { 80,443 } dnat ip to ip daddr map @targets
+ }
+ chain post {
+   type filter hook postrouting priority filter; policy drop;
+   oifname "lo" accept
+   oifname "jbwan" meta l4proto { tcp,udp } th dport 53 counter name blocked drop
+   ip daddr 198.18.96.0/21 counter name blocked drop
+   oifname "jbwan" ct mark 0x201 meta mark 0x201 udp dport 1024-65535 counter name game_tx accept
+   oifname "jbwan" ct mark 0x202 meta mark 0x202 ct status dnat tcp dport { 80,443 } counter name cdn_tx accept
+   oifname "jbwan" ct mark 0x203 meta mark 0x203 counter name direct_tx accept
+   ip daddr 239.255.255.250 udp dport 1900 oifname "jbvpn" ct mark 0x204 meta mark 0x204 counter name ssdp_vpn
+   oifname "jbvpn" ct mark 0x204 meta mark 0x204 counter name client_vpn_tx counter name vpn_tx accept
+   oifname "jbvpn" ct mark 0x205 meta mark 0x205 counter name auto_vpn_tx counter name vpn_tx accept
+   oifname "jbvpn" ct mark 0x206 meta mark 0x206 counter name forced_vpn_tx counter name vpn_tx accept
+   ip daddr 239.255.255.250 udp dport 1900 meta mark 0x204 counter name ssdp_blocked
+   counter name blocked drop
+ }
+ chain snat_wan {
+   type nat hook postrouting priority srcnat; policy accept;
+   oifname "jbwan" snat to 10.224.82.2
+ }
+ chain recv {
+   type filter hook input priority filter; policy accept;
+   iifname "jbwan" ct mark 0x201 counter name game_rx
+   iifname "jbwan" ct mark 0x202 counter name cdn_rx
+   iifname "jbwan" ct mark 0x203 counter name direct_rx
+   iifname "jbvpn" ct mark 0x204 counter name client_vpn_rx
+   iifname "jbvpn" ct mark 0x205 counter name auto_vpn_rx
+   iifname "jbvpn" ct mark 0x206 counter name forced_vpn_rx
+   iifname "jbwan" counter name wan_rx
+   iifname "jbvpn" counter name vpn_rx
+ }
+}
+table ip6 joy6 {
+ chain out { type filter hook output priority filter; policy drop; oifname "lo" accept; }
+}

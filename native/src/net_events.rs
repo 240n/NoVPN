@@ -90,15 +90,29 @@ fn route_event(kind: u16, body: &[u8]) -> bool {
 fn nft_event(kind: u16, body: &[u8]) -> bool {
     // NFT_MSG_DEL{TABLE,CHAIN,RULE,SET,SETELEM} and matching DESTROY requests.
     // In particular, ignore NEWGEN, unrelated tables and dynamic set traffic.
-    if kind >> 8 != 10 || !matches!(kind & 255, 2 | 5 | 8 | 11 | 14 | 26..=30) {
+    // A replacement may arrive as NEWCHAIN or NEWRULE with no net
+    // change in count. Listen to those only on our static split tables.
+    // NEWSETELEM (normal DNS answers) must never wake maintenance.
+    let replacement = matches!(kind & 255, 3 | 6);
+    if kind >> 8 != 10 || !(replacement || matches!(kind & 255, 2 | 5 | 8 | 11 | 14 | 26..=30)) {
         return false;
     }
     let Some(attrs) = body.get(4..) else {
         return true;
-    }; // nfgenmsg
-       // The first attribute ID is NAME for a table, TABLE for the other objects.
-    match attribute(attrs, 1) {
-        Some(b"novpn_dns\0") | None => true,
+    };
+    // The first attribute ID is NAME for a table, TABLE for the other objects.
+    let table = attribute(attrs, 1);
+    if replacement && !table.is_some_and(|s| s.starts_with(b"nv_split_")) {
+        return false;
+    }
+    match table {
+        Some(b"novpn_dns\0" | b"novpn_dot\0") | None => true,
+        Some(value) if value.starts_with(b"nv_split_") => value
+            .strip_prefix(b"nv_split_")
+            .and_then(|v| v.strip_suffix(&[0]))
+            .is_some_and(|id| {
+                !id.is_empty() && id.len() <= 10 && id.iter().all(u8::is_ascii_digit)
+            }),
         Some(b"novpn\0") => {
             // Game-specific chains have their own observer. A table deletion,
             // session or base-chain flush still needs the main repair path.
@@ -227,9 +241,18 @@ mod tests {
         for k in [2, 5, 8, 11, 14, 26, 27, 28, 29, 30] {
             assert!(changed(&m(k, b"novpn\0", b"session\0"), true));
             assert!(changed(&m(k, b"novpn_dns\0", b"guard\0"), true));
+            assert!(changed(&m(k, b"novpn_dot\0", b"protect\0"), true));
             assert!(!changed(&m(k, b"novpn_other\0", b"session\0"), true));
+            assert!(changed(&m(k, b"nv_split_1000\0", b"choose\0"), true));
+            assert!(!changed(&m(k, b"nv_split_other\0", b"choose\0"), true));
         }
         assert!(!changed(&m(8, b"novpn\0", b"steam1000\0"), true));
+        for k in [3, 6] {
+            assert!(changed(&m(k, b"nv_split_1000\0", b"choose\0"), true));
+            assert!(!changed(&m(k, b"nv_split_x\0", b"choose\0"), true));
+            assert!(!changed(&m(k, b"novpn_dns\0", b"guard\0"), true));
+        }
+        assert!(!changed(&m(12, b"nv_split_1000\0", b"aliases\0"), true));
         for k in [0, 1, 3, 6, 9, 12, 15, 16] {
             assert!(!changed(&m(k, b"novpn\0", b""), true));
         }

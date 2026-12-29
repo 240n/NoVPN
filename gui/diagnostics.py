@@ -45,6 +45,32 @@ def route(mark=None, target="1.1.1.1"):
         return ""
 
 
+def dns_listeners(text):
+    """Report only exact local UDP/TCP pairs. No DNS queries or process details."""
+    endpoints = set()
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and (fields[0], fields[1]) in (("udp", "UNCONN"), ("tcp", "LISTEN")):
+            endpoints.add((fields[0], fields[4]))
+    return {
+        addr for addr in ("127.0.0.55:53", "127.0.0.56:53", "127.0.0.58:535", "[::1]:535",
+                          "127.0.0.59:536", "[::1]:536")
+        if all((proto, addr) in endpoints for proto in ("tcp", "udp"))
+    }
+
+
+TUNNEL_NAMES = {
+    "happ": "Happ", "sing-box": "sing-box", "awg-go": "AmneziaWG-Go", "amneziawg": "AmneziaWG",
+    "offline": "VPN отключён", "online": "Туннель поднят",
+}
+
+
+def happ_link():
+    """Use the resolver's read-only selection. This is not a TLS exit test."""
+    status = output(str(DIAGNOSE), "--dns-tunnel-status", timeout=2)
+    return status if status in TUNNEL_NAMES and status != "online" else "unknown"
+
+
 def diagnostics():
     uid = os.getuid()
     cfg = config()
@@ -54,7 +80,21 @@ def diagnostics():
     dns_file = Path("/run/novpn/dns.conf")
     if not dns_file.is_file():
         dns_file = Path("/etc/novpn-dns.conf")
-    dns = re.findall(r"(?m)^server=([^/\s]+@[^\s]+)", read(dns_file))
+    runtime = read(dns_file)
+    dns = re.findall(r"(?m)^server=([^/\s]+@[^\s]+)", runtime)
+    adapter = cfg.get("ADAPTER_DNS_TLS") == "1"
+    happ = cfg.get("HAPP_DNS") == "1"
+    status = happ_link() if happ else "disabled"
+    secure = adapter or happ or cfg.get("DNS_TLS") == "1"
+    tls_ready = (
+        secure and dns_file == Path("/run/novpn/dns.conf")
+        and runtime.startswith("# novpn-dot-v1 " + iface + " " + cfg.get("MARK", "0x2024") + "\n")
+        and ("# novpn-adapter-dot-v1" in runtime.splitlines()) == adapter
+        and ("# novpn-happ-dot-v1" in runtime.splitlines()) == happ
+        and (not happ or (adapter and status != "unknown"))
+        and read(Path("/run/novpn/resolv-direct")).splitlines()[:2]
+        == ["# novpn-direct-dns-v1", "nameserver 127.0.0.57"]
+    )
     units = [
         ("Маршрутизация", "novpn-route"),
         ("Маркировка", f"novpn-mark@{uid}"),
@@ -88,6 +128,16 @@ def diagnostics():
         for name, unit, state in states
     ]
     good = bool(iface and marked == iface and all(row["ok"] for row in rows[:3]))
+    service_running = next(row["ok"] for row in rows if row["title"] == "DNS")
+    tls_ready = tls_ready and service_running
+    if tls_ready and adapter:
+        ports = "( sport = :53 or sport = :535 or sport = :536 )" if happ else "( sport = :53 or sport = :535 )"
+        ready = dns_listeners(output("ss", "-Hlnut", ports) or "")
+        tls_ready = {"127.0.0.56:53", "127.0.0.58:535", "[::1]:535"} <= ready
+        if happ:
+            tls_ready = tls_ready and {"127.0.0.59:536", "[::1]:536"} <= ready
+    if secure and not tls_ready:
+        good = False
     rows[:0] = [
         dict(
             title="Прямой маршрут",
@@ -99,10 +149,22 @@ def diagnostics():
         dict(
             title="DNS в настройках",
             detail=str(dns_file),
-            value="  ·  ".join(dns) or "Нет данных",
-            ok=bool(iface and dns and all(value.endswith("@" + iface) for value in dns)),
+            value=(("DNS over TLS  ·  " + iface) if tls_ready else "Требуется проверка")
+            if secure else ("  ·  ".join(dns) or "Нет данных"),
+            ok=tls_ready if secure else bool(
+                service_running and iface and dns and all(value.endswith("@" + iface) for value in dns)
+            ),
         ),
     ]
+    if happ:
+        rows.append(dict(title="Разделение DNS",
+                         detail="Состояние интерфейса и локальной службы DNS",
+                         value=TUNNEL_NAMES.get(status, "Проверьте туннели")
+                         if tls_ready else "Требуется проверка", ok=tls_ready))
+    elif adapter:
+        rows.append(dict(title="Защищённый DNS",
+                         detail="NoVPN шифрует прямой DNS. Запросы внутри VPN обрабатывает сам VPN.",
+                         value="Авто" if tls_ready else "Требуется проверка", ok=tls_ready))
     state = "Маршрут совпал" if good else "Проверьте сеть"
     if not marked:
         state = "Маршрут неизвестен"
@@ -120,6 +182,10 @@ def diagnostics():
         regular=regular,
         direct=marked,
         dnsOk=rows[2]["ok"],
+        dnsTls=secure,
+        adapterDnsTls=adapter,
+        happDns=happ,
+        happState=status,
         mode=cfg.get("AUTO_IFACE", "0") == "1",
     )
 
@@ -184,9 +250,21 @@ def extra_checks():
     if iface and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", iface):
         servers = (output("resolvectl", "dns", iface) or "").partition(": ")[2]
         add("DNS сетевого адаптера", "systemd-resolved · " + iface, servers or "Не задан", bool(servers))
-    sockets = output("ss", "-Hlnut", "src 127.0.0.55 and sport = :53") or ""
+    secure = cfg.get("DNS_TLS") == "1" or cfg.get("ADAPTER_DNS_TLS") == "1"
+    listener = "127.0.0.56" if secure else "127.0.0.55"
+    sockets = output("ss", "-Hlnut", f"src {listener} and sport = :53") or ""
     ready = all(re.search("(?m)^" + proto + r"\s", sockets) for proto in ("tcp", "udp"))
-    add("Локальный DNS", "127.0.0.55 · порт 53", "TCP и UDP" if ready else "Проверьте службу", ready)
+    add("Локальный DNS", listener + " · порт 53", "TCP и UDP" if ready else "Проверьте службу", ready)
+    if cfg.get("ADAPTER_DNS_TLS") == "1":
+        listeners = dns_listeners(output("ss", "-Hlnut", "sport = :535") or "")
+        ready = {"127.0.0.58:535", "[::1]:535"} <= listeners
+        add("Защищённый DNS", "Локальные порты для прямых запросов",
+            "IPv4 и IPv6" if ready else "Проверьте службу", ready)
+    if cfg.get("HAPP_DNS") == "1":
+        listeners = dns_listeners(output("ss", "-Hlnut", "sport = :536") or "")
+        ready = {"127.0.0.59:536", "[::1]:536"} <= listeners
+        add("Разделение DNS", "Обычные DNS-запросы на обоих маршрутах",
+            "IPv4 и IPv6" if ready else "Проверьте службу", ready)
     devs = output("ip", "-j", "link", "show")
     try:
         names = [
@@ -356,6 +434,10 @@ DIAGNOSE = Path("/usr/local/lib/novpn/novpn-diagnose")
 
 
 def connection_args(entries, args):
+    if args.get("profile") == "dns-split":
+        if args != {"profile": "dns-split"}:
+            raise ValueError("Для сравнения DNS используются только встроенные адреса.")
+        return ["auto", "dns-split"]
     key, index, profile = (args.get(k) for k in ("key", "mode", "profile"))
     if not isinstance(key, str) or type(index) is not int or index not in range(len(PATHS)):
         raise ValueError("Выберите правило подключения.")
@@ -373,6 +455,15 @@ def connection_args(entries, args):
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9.-]{3,253}", name):
             raise ValueError("Укажите только домен без адреса страницы, порта и параметров.")
         request.append(name)
+    if "compareGet" in args:
+        if profile != "host" or args["compareGet"] is not True or "expectedDnsTls" in args:
+            raise ValueError("Сравнение с GET доступно только для проверки отдельного сайта.")
+        request.append("--compare-get")
+    if "expectedDnsTls" in args:
+        expected = args["expectedDnsTls"]
+        if key or request != ["direct", "host", "example.com"] or type(expected) is not bool:
+            raise ValueError("Неверные параметры проверки прямого DNS.")
+        request.append("--expect-dot" if expected else "--expect-plain")
     return request
 
 
@@ -417,6 +508,8 @@ def connection(request, cancelled, embedded=None):
         if cancelled.is_set():
             return {"cancelled": True}
         if proc.returncode == 2:
+            if request == ["auto", "dns-split"]:
+                raise ValueError("Модуль диагностики не поддерживает сравнение DNS. Откройте свежий переносной менеджер.")
             raise ValueError("Укажите полное публичное имя сайта, например example.org.")
         if proc.returncode or len(data) > 65536:
             raise ValueError("Не удалось запустить проверку в выбранном режиме. Проверьте службы NoVPN.")
@@ -429,5 +522,45 @@ def connection(request, cancelled, embedded=None):
             and all(isinstance(result.get(k), list) for k in ("rows", "attempts", "outputs"))
         ):
             raise ValueError("Получен неизвестный формат результата. Проверьте версию NoVPN.")
+        if request == ["auto", "dns-split"] and not valid_split(result):
+            raise ValueError("Не удалось подтвердить результат сравнения DNS.")
         result["time"] = time.strftime("%H:%M:%S")
         return result
+
+
+def valid_split(result):
+    """Keep regular site diagnostics and the two fixed DNS probes distinct."""
+    state = result.get("comparison")
+    severity = {"different": "ok", "incomplete": "error", "unknown": "warning",
+                "changed": "warning", "no-tunnel": "warning", "same": "warning"}
+    if (result.get("kind") != "controlled" or not isinstance(state, str)
+            or state not in severity or result.get("severity") != severity[state]):
+        return False
+    rows = result.get("rows")
+    if result.get("attempts") != [] or result.get("profile") != "dns-split":
+        return False
+    if state in ("changed", "no-tunnel"):
+        return rows == [] and result.get("outputs") == []
+    if not isinstance(rows, list) or len(rows) != 2:
+        return False
+    for (name, path), row in zip((("vk.ru", "Напрямую"), ("example.com", "ViaVPN")), rows):
+        if not (isinstance(row, dict) and row.get("title") == name and row.get("path") == path
+                and row.get("status") in ("ok", "error") and isinstance(row.get("result"), str)
+                and isinstance(row.get("device"), str)):
+            return False
+        if row["status"] == "error":
+            if row["device"]:
+                return False
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", row["device"]) or row["device"] == "lo":
+            return False
+        ms = row.get("ms")
+        if type(ms) is not int or not 0 <= ms <= 22000:
+            return False
+        if row["result"] not in (f"TLS 1.3 · {ms} мс", f"TLS 1.2 · {ms} мс"):
+            return False
+    if result.get("outputs") != [row["device"] for row in rows if row["status"] == "ok"]:
+        return False
+    if state == "incomplete":
+        return any(row["status"] == "error" for row in rows)
+    return all(row["status"] == "ok" for row in rows) and rows[0]["device"] != rows[1]["device"]
