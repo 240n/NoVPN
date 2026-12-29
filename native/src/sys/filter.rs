@@ -200,14 +200,7 @@ pub fn dns_ready(client: &Client, secure: bool, adapter: Option<&str>, happ: boo
                 && t.count("dot_last") == usize::from(happ)
                 && t.count("dot_exit") == 3 * usize::from(happ)
                 && t.count("dot_pin") == usize::from(happ)
-                && t.count("dot_guard")
-                    == if happ {
-                        7
-                    } else if secure {
-                        3
-                    } else {
-                        0
-                    }
+                && t.count("dot_guard") == crate::dns::guard_count(secure, happ)
         })
 }
 

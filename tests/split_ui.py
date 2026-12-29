@@ -42,7 +42,12 @@ def exercise(w):
     assert manager.diag.valid_split(result)
     def with_direct(**changes):
         return dict(rows=[dict(result["rows"][0], **changes), result["rows"][1]])
-    for bad in [dict(severity="warning"), dict(kind="other"), dict(rows=[]),
+    for proto in ("1.2", "1.3"):
+        for note in ("резерв", "резерв с фильтром"):
+            assert manager.diag.valid_split(dict(result, **with_direct(result=f"TLS {proto} · 88 мс · {note}")))
+    for bad in [with_direct(result="TLS 1.3 · 88 мс · резерв с фильтром · произвольный текст"),
+                with_direct(result="TLS 1.1 · 88 мс · резерв"),
+                with_direct(result="TLS 1.2 · 89 мс · резерв с фильтром"), dict(severity="warning"), dict(kind="other"), dict(rows=[]),
                 dict(outputs=["tun0","lan0"]), dict(attempts=[{}]), dict(profile="host"),
                 with_direct(result="DNS без шифрования"), with_direct(ms=True),
                 with_direct(ms=91), with_direct(device="lo"), with_direct(device="<b>lan0</b>"),
@@ -57,6 +62,9 @@ def exercise(w):
         try: manager.diag.connection_args({},{"profile":"dns-split",key:"x"})
         except ValueError: pass
         else: raise AssertionError(key)
+    result["rows"] = [dict(row, result=row["result"]+" · резерв с фильтром") for row in result["rows"]]
+    assert manager.diag.valid_split(result)
+    print("PASS both fallback labels, time and TLS version checks")
     def connection(req,cancel,embedded):
         assert req==["auto","dns-split"],req
         calls.append(req)
@@ -86,6 +94,7 @@ def exercise(w):
         click("dialogAction")
         finished()
         assert prop("splitResult")["comparison"]=="different"
+        assert all(row["result"].endswith("резерв с фильтром") for row in prop("splitResult")["rows"])
         assert btn("splitSystem").property("text")==result["systemHint"]
         assert "порт 53" in btn("splitAdapter").property("text")
         assert not prop("privacyResult") and not prop("connection")

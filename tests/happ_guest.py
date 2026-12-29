@@ -21,6 +21,10 @@ DIRECT="93.184.216.34"
 TUNNEL="93.184.216.35"
 H1="1.1.1.1"
 H2="1.0.0.1"
+H3="1.1.1.2"
+H4="1.0.0.2"
+DOT_SERVERS=(H1,H2,H3,H4)
+ONLY={"only-first":H1,"only-second":H2,"only-third":H3,"only-fourth":H4}
 MARK=0x2024
 CONF=Path("/etc/novpn.conf")
 MODE=Path("/run/happ-mode")
@@ -38,7 +42,7 @@ def server(ns):
     addr=DIRECT if ns=="lab" else TUNNEL
     expected=WAN if ns=="lab" else VPN
     contexts=[]
-    for stem in ("dns","https"):
+    for stem in ("dns","https","security"):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain("/"+stem+".pem","/"+stem+".key")
         ctx.set_servername_callback(lambda s,n,_:setattr(s,"verified_name",n))
@@ -48,6 +52,20 @@ def server(ns):
             try:
                 mode=MODE.read_text().strip()
                 if mode=="drop-"+ns or mode=="primary" and ip==H1:return
+                if ip in (H3,H4) and mode in ("retire","silent","failover","delay-lab","delay-vpn","primary"):
+                    return
+                if mode in ONLY or mode in ("wrong-security","silent-standard","silent-three","different-security","filtered-answer","recovery"):
+                    with open("/run/attempts-"+ns,"a") as f:f.write(mode+" "+ip+"\n")
+                    if mode in ONLY and ip!=ONLY[mode]:
+                        if CASE=="auto" and ns=="lab":
+                            with open("/run/auto-unavailable","ab") as f:f.write(b"x")
+                        return
+                    if mode in ("wrong-security","filtered-answer") and ip in (H1,H2):return
+                    if mode=="recovery" and ip!=H4 and not Path("/run/ordinary-up").is_file():return
+                    if mode=="different-security" and ip != (H3 if ns=="lab" else H4):return
+                    if (mode=="silent-standard" and ip in (H1,H2)) or (mode=="silent-three" and ip!=H4):
+                        time.sleep(4)
+                        return
                 if mode in ("retire","silent") and ns=="vpn" and ip==H2:
                     with open("/run/backup-down","ab") as f:f.write(b"x")
                     return
@@ -63,19 +81,19 @@ def server(ns):
                 if mode=="stall-"+ns:
                     time.sleep(4)
                     return
-                if CASE=="auto" and ns=="lab" and mode in ("only-first","only-second"):
-                    if ip!=(H1 if mode=="only-first" else H2):
-                        with open("/run/auto-unavailable","ab") as f:f.write(b"x")
-                        return
-                wrong=mode=="wrong-"+ns
+                # For wrong-security, use an otherwise trusted ordinary DNS
+                # certificate. Only identity checking can reject the mix-up.
+                index=2 if ip in (H3,H4) else 0
+                if mode=="wrong-"+ns:index=1
+                if mode=="wrong-security":index=0
                 s.settimeout(90)
-                with contexts[int(wrong)].wrap_socket(s,server_side=True) as tls:
+                with contexts[index].wrap_socket(s,server_side=True) as tls:
                     answered=False
                     while True:
                         q=receive(tls)
                         if CASE.endswith("-cpu") and Path("/run/idle-window").exists():
                             Path("/run/idle-query").touch()
-                        assert tls.verified_name=="one.one.one.one"
+                        assert tls.verified_name==("security.cloudflare-dns.com" if ip in (H3,H4) else "one.one.one.one")
                         if mode!=MODE.read_text().strip():return
                         tail=q[12:]
                         labels=[]
@@ -119,7 +137,11 @@ def server(ns):
                             gate=Path("/run/hold-"+ns)
                             end=time.monotonic()+6
                             while gate.exists() and time.monotonic()<end:time.sleep(.01)
-                        if CASE=="auto" and ns=="lab" and mode=="only-second":
+                        if mode=="recovery" and ty==1 and name.startswith(b"recovery-"):
+                            with open("/run/answered-by","a") as out:out.write(ip+"\n")
+                        if mode=="filtered-answer" and ty==1 and name==b"blocked.auto.test":
+                            a=a[:-4]+bytes(4)
+                        if CASE=="auto" and ns=="lab" and mode in ("only-second","only-fourth"):
                             if name.startswith(b"burst-"):
                                 # Hold each TLS channel long enough to make
                                 # different workers open their own connection.
@@ -136,7 +158,7 @@ def server(ns):
                             time.sleep(4)
                             return
                         tls.sendall(frame(a))
-                        if CASE=="auto" and ns=="lab" and mode in ("only-first","only-second"):
+                        if CASE=="auto" and ns=="lab" and mode in ONLY:
                             # Retire a valid upstream between requests. The other
                             # endpoint is unavailable for this entire phase.
                             with open("/run/closed-"+mode,"ab") as f:f.write(b"x")
@@ -145,7 +167,7 @@ def server(ns):
                             if mode=="retire":return
                             answered=True
             except (OSError, EOFError):return
-    sockets=[socket.create_server((i,853),backlog=64) for i in [H1,H2]]
+    sockets=[socket.create_server((i,853),backlog=64) for i in DOT_SERVERS]
     Path("/run/tls-"+ns).touch()
     while True:
         for s in select.select(sockets,[],[])[0]:
@@ -269,7 +291,8 @@ def verify(user,ip,ctl,wait):
             ip("link","delete","tunTest")
             ip("netns","add","vpn")
             ip("-n","vpn","link","set","lo","up")
-            for server_ip in (H1,H2):ip("-n","vpn","addr","add",server_ip+"/32","dev","lo")
+            for server_ip in DOT_SERVERS:ip("-n","vpn","addr","add",server_ip+"/32","dev","lo")
+            for server_ip in (H3,H4):ip("-n","lab","addr","add",server_ip+"/32","dev","lo")
             set_mode("ok")
             if CASE in ("auto","auto-cpu"):
                 import runpy
@@ -615,6 +638,23 @@ def faults(user,ip,ctl,wait,spawn,up,t,restart):
     assert "9.9.9.9" not in repr(stats) and "8.8.8.8" not in repr(stats)
     no_plain()
     print("PASS diagnostic on backup only, same exits protected, no plaintext",flush=True)
+    for mode in ("only-third","only-fourth","different-security"):
+        set_mode(mode)
+        stats=json.loads(cmd(*user(N,"--diagnose","auto","dns-split")))
+        expected="unknown" if mode=="different-security" else "different"
+        assert stats.get("comparison")==expected,stats
+        assert all("резерв с фильтром" in row["result"] for row in stats["rows"]),stats
+        assert not any(ip in repr(stats) for ip in (*DOT_SERVERS,"9.9.9.9","8.8.8.8"))
+        if mode!="different-security":
+            for tcp in (False,True):
+                assert ask(mode+"-direct.vk.ru",tcp=tcp)==DIRECT
+                assert ask(mode+"-vpn.example",tcp=tcp)==TUNNEL
+            assert mode+"-direct.vk.ru" not in seen("vpn") and mode+"-vpn.example" not in seen("lab")
+    set_mode("wrong-security")
+    assert ask("no-cert.vk.ru")=="rcode2" and ask("no-cert.example")=="rcode2"
+    assert all(not {"no-cert.vk.ru","no-cert.example"}.intersection(seen(ns)) for ns in ("lab","vpn"))
+    no_plain()
+    print("PASS both filtered endpoints over direct and tunnel, reject wrong SNI cert and mismatched resolver comparison",flush=True)
     set_mode("ok")
     assert "vk.ru" not in seen("vpn")
     remove_tunnel(t,wait)

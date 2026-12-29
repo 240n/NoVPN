@@ -200,6 +200,9 @@ def network_settings():
     data.setdefault("happDirect", "")
     data["compatible"] = available_network()
     data["canAdapterDns"] = adapter_dns_available()
+    # A portable manager can run over an older installed resolver.
+    tag = updates.installed()
+    data["securityDnsFallback"] = bool(tag and updates.version(tag) >= updates.version("v2.4.1-rc.1"))
     data["canHappDns"] = data["canAdapterDns"] and happ_dns_available()
     data["happState"] = diag.happ_link() if data["canHappDns"] and data["happDns"] else "unknown"
     data["dnsNeedsMark"] = config().get("BPF", "1") != "1"

@@ -31,6 +31,18 @@ def check_commands():
             raise AssertionError(data)
         assert process.call_count == 3
     print("PASS explicit, atomic adapter-only migration, no unsupported commands")
+    with (patch.object(manager, "network_values", side_effect=dict),
+          patch.object(manager, "config", side_effect=dict),
+          patch.object(manager, "available_network", return_value=True),
+          patch.object(manager, "adapter_dns_available", return_value=True),
+          patch.object(manager, "happ_dns_available", return_value=True),
+          patch.object(manager.routing, "json_cmd", side_effect=OSError),
+          patch.object(manager.updates, "installed") as installed):
+        for tag, expected in (("", False), ("v2.3.2", False), ("v2.4.0", False),
+                              ("v2.4.1-rc.1", True), ("v2.4.1", True), ("v2.5.0", True)):
+            installed.return_value = tag
+            assert manager.network_settings()["securityDnsFallback"] is expected
+    print("PASS portable manager uses the installed resolver version")
 
 
 def exercise(w):
@@ -56,7 +68,7 @@ def exercise(w):
             assert w.grabWindow().save(str(Path(dest) / (label + ".png")))
 
     state = dict(interfaces=["lan"], records=[], iface="lan", auto=True, domains="",
-                 dnsTls=False, adapterDnsTls=False, canAdapterDns=True)
+                 dnsTls=False, adapterDnsTls=False, canAdapterDns=True, securityDnsFallback=True)
     outgoing, changes = [], []
     waiting = Event()
     answer = {}
@@ -135,8 +147,13 @@ def exercise(w):
         click("adapterDnsSwitch")
         assert w.property("adapterDnsTls") and w.property("dirty")
         assert "Будет" in control("adapterDnsStatus").property("text")
+        policy = control("dnsUpstreamPolicy").property("text")
+        assert all(ip in policy for ip in ("1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2"))
+        assert "фильтром вредоносных сайтов" in policy
         screenshot("draft-small")
         click("configure")
+        notice = control("dialogDescription").property("text")
+        assert "1.1.1.1" in notice and "1.0.0.2" in notice and "фишинга" in notice
         screenshot("adapter-prompt")
         click("dialogCancel")
         assert not changes and w.property("dirty")
@@ -222,10 +239,13 @@ def exercise(w):
         wait(lambda: not w.property("dirty") and not variant("config").get("adapterDnsTls"))
         assert len(changes) == 5 and not changes[-1]["adapterDnsTls"] and not state["dnsTls"]
         print("PASS one switch, legacy preference expands only on consent, explicit off")
+        state["securityDnsFallback"] = False
         state["canAdapterDns"] = False
         click("nav-3")
         click("nav-4")
         wait(lambda: not control("adapterDnsSwitch").isEnabled())
+        assert "1.1.1.2" not in control("dnsUpstreamPolicy").property("text")
+        print("PASS Cloudflare fallback disclosed only for supporting services")
         assert len(outgoing) == 4 and not ui.messages, ui.messages
         print("PASS settings preservation, explicit disable and compatibility with older services")
 

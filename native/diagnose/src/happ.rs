@@ -310,7 +310,7 @@ type Cached = (Ticket, Box<Session>);
 struct Renewed {
     // Separate direct, automatic-offline and tunnel tickets. The tunnel
     // and direct workers already have independent queues.
-    upstreams: [Pool<Ticket>; 2],
+    upstreams: [Upstreams<Ticket>; 2],
     ready: std::sync::atomic::AtomicBool,
     idle: Mutex<Vec<(Cached, usize)>>,
 }
@@ -360,14 +360,20 @@ impl Worker {
                 lend = true;
             }
         }
-        let reuse = self.open.as_ref().is_some_and(|(old, _)| *old == path);
         let slot = usize::from(matches!(path.route, Route::Offline));
-        if !reuse {
-            // Validate before creating a new generation of priority data.
-            // Reused sessions already validate at both ends of attempt().
+        let health = &self.shared.upstreams[slot];
+        let cached = self.open.as_ref().is_some_and(|(old, _)| *old == path);
+        if cached && self.next >= 2 {
+            // Validate before touching this generation's priority data.
             path.check(&self.links)?;
-            self.next = self.shared.upstreams[slot].first(path, Instant::now());
         }
+        let reuse = cached && health.may_reuse(path, self.next, Instant::now());
+        if !reuse {
+            self.open = None;
+            lend = false;
+        }
+        let mut order = [0; SERVERS.len()];
+        let mut defer = None;
         let mut faults = [(Phase::Queue, io::ErrorKind::TimedOut); 1 + SERVERS.len()];
         let mut count = 0;
         let limit = SERVERS.len() + usize::from(reuse);
@@ -380,13 +386,20 @@ impl Worker {
                 break;
             }
             let began = Instant::now();
-            let until = end.min(began + LEG);
+            if i == usize::from(reuse) {
+                path.check(&self.links)?;
+                order = self.shared.upstreams[slot].order(path, began, defer);
+            }
+            if !(reuse && i == 0) {
+                self.next = order[i - usize::from(reuse)];
+            }
+            let until = upstream::until(began, end, LEG, limit - i);
             let mut phase = Phase::Link;
             match self.attempt(query, path, until, &mut phase) {
                 Ok(answer) => {
-                    if !(reuse && i == 0) {
-                        self.shared.upstreams[slot].observe(path, self.next, began, true);
-                    }
+                    // Reused ordinary streams can also prove a recovery
+                    // while another worker still holds a filtered stream.
+                    self.shared.upstreams[slot].observe(path, self.next, began, true);
                     if lend {
                         if let Some(saved) = self.open.take() {
                             self.shared.put(saved, self.next);
@@ -408,13 +421,11 @@ impl Worker {
             }
             // An idle close is not an outage. Also never punish an
             // upstream for a local bind failure or a changing route.
-            if retired(*fault) {
-                self.next = self.shared.upstreams[slot].first(path, Instant::now());
-            } else {
-                if !matches!(phase, Phase::Bind | Phase::Compare) {
-                    self.shared.upstreams[slot].observe(path, self.next, began, false);
+            if !retired(*fault) && !matches!(phase, Phase::Bind | Phase::Compare) {
+                self.shared.upstreams[slot].observe(path, self.next, began, false);
+                if reuse && i == 0 {
+                    defer = Some(self.next);
                 }
-                self.next = (self.next + 1) % SERVERS.len();
             }
         }
         if vpn {
@@ -497,7 +508,7 @@ fn pool(
     let (tx, rx) = mpsc::sync_channel::<Work>(SLOTS);
     let incoming = Arc::new(Mutex::new(rx));
     let shared = Arc::new(Renewed {
-        upstreams: [Pool::new(), Pool::new()],
+        upstreams: [Upstreams::new(), Upstreams::new()],
         ready: std::sync::atomic::AtomicBool::new(false),
         idle: Mutex::new(Vec::with_capacity(count)),
     });

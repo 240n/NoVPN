@@ -11,6 +11,7 @@ V="/usr/local/bin/viavpn"
 D=Path("/usr/local/lib/novpn/novpn-diagnose")
 CORE=str(D.with_name("novpn-core"))
 SITE="93.184.216.34"
+FILTERED=("1.1.1.2","1.0.0.2")
 TLS="127.0.0.56"
 STUB="127.0.0.53"
 PRIVATE="127.0.0.57"
@@ -30,7 +31,7 @@ def frame(b):return len(b).to_bytes(2,"big")+b
 def recv(s):return take(s,int.from_bytes(take(s,2),"big"))
 def server():
     contexts={}
-    for name in ("https","dns"):
+    for name in ("https","dns","security"):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain("/"+name+".pem","/"+name+".key")
         ctx.set_servername_callback(lambda s,n,_:setattr(s,"verified_name",n))
@@ -42,9 +43,9 @@ def server():
                 # synthetic server FIN and the resulting TCP acknowledgments.
                 s.settimeout(12 if ip==SITE else 45)
                 mode=MODE.read_text().strip() if MODE.exists() else ""
-                if mode=="drop":return
+                if mode=="drop" or (mode=="fourth" and ip!=FILTERED[1]):return
                 wrong=mode=="wrong" or (mode=="secondary" and ip=="1.1.1.1")
-                label="https" if (ip==SITE or wrong) else "dns"
+                label="https" if (ip==SITE or wrong) else ("security" if ip in FILTERED else "dns")
                 if ip==SITE and WEB_CASE.is_file() and WEB_CASE.read_text()=="reject-tls":
                     label="dns" # different SAN, the comparison must stop before GET
                     record("reject-tls")
@@ -80,7 +81,7 @@ def server():
                         return
                     while True:
                         q=recv(tls)
-                        assert tls.verified_name=="one.one.one.one"
+                        assert tls.verified_name==("security.cloudflare-dns.com" if ip in FILTERED else "one.one.one.one")
                         # Force rollover of an established session on a
                         # simulated outage without restarting the resolver.
                         if MODE.read_text().strip()!=mode:return
@@ -109,7 +110,7 @@ def server():
             except (OSError,EOFError):
                 return
     sources=[]
-    for ip in ("1.1.1.1","1.0.0.1",SITE):
+    for ip in ("1.1.1.1","1.0.0.1",*FILTERED,SITE):
         s=socket.socket()
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         s.bind((ip,443 if ip==SITE else 853))
@@ -210,6 +211,9 @@ def client(kind):
         with socket.socket(type=socket.SOCK_DGRAM) as so:
             assert so.getsockopt(socket.SOL_SOCKET,socket.SO_MARK)==0x2024
         assert os.getenv("NOVPN_CHROMIUM_APP_ID") is None
+    elif kind=="strict-backup":
+        assert "nameserver "+TLS+"\n" in Path("/etc/resolv.conf").read_text()
+        assert query(target=TLS)==SITE and query(target=TLS,tcp=True)==SITE
     elif kind=="strict-failure":
         try: answer=query(target=TLS)
         except OSError:return
@@ -242,7 +246,7 @@ def client(kind):
         assert socket.gethostbyname("example.com")==SITE
         assert query("private.local",target=ns)=="rcode5"
         assert query("badreply.example.com",target=ns)=="rcode2"
-        for ip in ("1.1.1.1","1.0.0.1") + ((STUB,) if strict else ()):
+        for ip in ("1.1.1.1","1.0.0.1",*FILTERED) + ((STUB,) if strict else ()):
             for typ in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
                 with socket.socket(type=typ) as so:
                     so.settimeout(.22)
@@ -517,10 +521,10 @@ def verify(user,ip,ctl,wait):
             wait(lambda:Path("/tmp/vpn-echo-up").exists())
             start("ip","netns","exec","vpn",PY,"-IB","/dot_guest.py","witness")
             wait(lambda:Path("/run/witness").is_file())
-            for addr in ["1.1.1.1","1.0.0.1",SITE]:
+            for addr in ["1.1.1.1","1.0.0.1",*FILTERED,SITE]:
                 ip("-n","vpn","addr","add",addr+"/32","dev","lo")
                 ip("route","add",addr+"/32","via","203.0.113.1","dev","labVpn")
-            ip("-n","lab","addr","add",SITE+"/32","dev","lo")
+            for addr in (*FILTERED,SITE):ip("-n","lab","addr","add",addr+"/32","dev","lo")
             stub_service=start("dnsmasq","--keep-in-foreground","--no-hosts","--no-resolv","--conf-file=/dev/null","--bind-interfaces",
                   "--user=root","--group=root","--listen-address="+STUB,"--pid-file=/run/mock.pid","--address=/#/203.0.113.53")
             start("ip","netns","exec","lab",PY,"-IB","/dot_guest.py","server")
@@ -632,6 +636,13 @@ def verify(user,ip,ctl,wait):
             ctl("restart","novpn-dns.service")
             probe("udp",N)
             assert "1.0.0.1" in Path("/run/answers").read_text()
+            stopmode("fourth")
+            old = Path("/run/answers").read_text().splitlines()
+            probe("strict-backup",N,"--torrent")
+            probe("via",V)
+            assert Path("/run/answers").read_text().splitlines()[len(old):] == [FILTERED[1]]*2
+            quiet("fourth-only strict TLS")
+            print("PASS strict UDP and TCP on fourth TLS resolver, independent ViaVPN", flush=True)
             stopmode("wrong")
             probe("tls-rejected",N)
             stopmode("drop")

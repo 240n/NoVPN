@@ -156,7 +156,8 @@ def main():
             for source, target in ((prod, lib / "novpn-diagnose"), (trial, root / "test-diagnose")):
                 shutil.copyfile(source, target)
                 target.chmod(0o755)
-            for name in ("edge.key", "edge.pem", "dns.key", "dns.pem", "directory.key", "directory.pem"):
+            for name in ("edge.key", "edge.pem", "dns.key", "dns.pem", "security.key", "security.pem",
+                         "directory.key", "directory.pem"):
                 shutil.copyfile(fixture / name, root / name)
                 (root / name).chmod(0o600)
             dot.tls_modules(root)

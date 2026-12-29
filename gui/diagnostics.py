@@ -641,7 +641,11 @@ def valid_split(result):
         ms = row.get("ms")
         if type(ms) is not int or not 0 <= ms <= 22000:
             return False
-        if row["result"] not in (f"TLS 1.3 · {ms} мс", f"TLS 1.2 · {ms} мс"):
+        # The Rust worker adds only one of these fixed policy labels.
+        # Keep the protocol and measured time bound to the displayed row.
+        if not any(row["result"] == f"TLS {version} · {ms} мс{suffix}"
+                   for version in ("1.3", "1.2")
+                   for suffix in ("", " · резерв", " · резерв с фильтром")):
             return False
     if result.get("outputs") != [row["device"] for row in rows if row["status"] == "ok"]:
         return False

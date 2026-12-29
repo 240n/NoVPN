@@ -322,13 +322,16 @@ def benchmark(h, activate, wait):
                 Path("/run/idle-window").touch()
             before = h.no_plain()
             u, w = h.usage(h.DNS), h.usage(watcher)
+            latency = []
             start = time.monotonic()
             if count:
                 for i in range(count):
                     time.sleep(max(0, start + i / 20 - time.monotonic()))
                     vpn = online and (phase == "vpn" or i % 2 == 0)
+                    sent = time.monotonic_ns()
                     assert h.send(s if vpn else direct, f"q{run}-{i}.auto.test") == (
                         REMOTE if vpn else h.DIRECT)
+                    latency.append((time.monotonic_ns()-sent)//1000)
                 time.sleep(max(0, start + count / 20 - time.monotonic()))
             else:
                 time.sleep(12)
@@ -344,7 +347,10 @@ def benchmark(h, activate, wait):
             elif count:
                 assert after["owned"] - before["owned"] == (count // 2 if online else 0)
                 assert after["direct"] > before["direct"]
+            latency.sort()
             print("AUTO-CPU", json.dumps(dict(path=path, activity=phase, run=run,
+                  p50_us=latency[count//2] if count else None,
+                  p95_us=latency[(95*count-1)//100] if count else None,
                   seconds=round(seconds, 6), requests=count, worker_us=dns_us, watcher_us=net_us,
                   one_core_pct=round((dns_us + net_us) / (seconds * 1e4), 5))), flush=True)
 
@@ -363,6 +369,18 @@ def benchmark(h, activate, wait):
                 sample(path, "vpn", n, 100)
             sample(path, "mixed" if path == "online" else "direct", n, 120)
     print("PASS idle without queries and 1020 timed lookups at 20/s", flush=True)
+    # Same offline link and pacing. Force a live fallback and warm the
+    # fourth resolver first. The clock runs well inside the recovery hold.
+    h.set_mode("only-fourth")
+    assert h.ask("warm-fourth.test", target=EXTRA, limit=3.5) == h.DIRECT
+    trace = Path("/run/attempts-lab")
+    assert trace.read_text().splitlines()[-1] == "only-fourth " + h.H4
+    attempts = trace.read_bytes()
+    sample("offline", "idle-reserve", 1)
+    for n in range(1, 4):
+        sample("offline", "reserve", n, 120)
+    assert trace.read_bytes() == attempts
+    print("PASS fourth resolver idle, 360 measured lookups, no extra attempts", flush=True)
 
 
 def faults(h, wait, ctl, pid):
@@ -422,11 +440,66 @@ def faults(h, wait, ctl, pid):
     print("PASS existing negative DNS answer preserved, no extra connection", flush=True)
     assert h.no_plain()["vpn"] == 0
     print("PASS 24 direct answers after TLS expiry with only one server, recovery in both directions, VPN DNS intact", flush=True)
+    attempts = Path("/run/attempts-lab")
+    assert not any(row.split()[-1] in (h.H3,h.H4) for row in attempts.read_text().splitlines())
+    print("PASS filtered DNS not contacted when an ordinary server works",flush=True)
+    for mode in ("only-third","only-fourth","only-first"):
+        h.set_mode(mode)
+        before=failures.stat().st_size
+        for i in range(8):
+            label=f"{mode}-{i}.pool.test"
+            assert h.ask(label,target=EXTRA,tcp=bool(i%2),limit=3.5)==h.DIRECT
+            assert label in h.seen("lab") and label not in h.seen("auto-vpn")
+            assert h.ask(f"vpn-{label}",limit=1)==REMOTE
+        misses=failures.stat().st_size-before
+        print("AUTO-SECURITY",mode,"answers",8,"unavailable",misses,flush=True)
+        assert misses<=2 and pid()==initial,(mode,misses)
+        if mode == "only-fourth":
+            before = failures.stat().st_size
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                jobs = [pool.submit(h.ask, f"burst-filter-{i}.auto.test", target=EXTRA, limit=2)
+                        for i in range(6)]
+                assert all(job.result() == h.DIRECT for job in jobs)
+            assert failures.stat().st_size == before
+            print("PASS six workers reuse fourth preference without probing failed peers", flush=True)
+    assert h.no_plain()["vpn"]==0
+    h.set_mode("wrong-security")
+    assert h.ask("wrong-cert.auto.test",target=EXTRA,limit=3.5)=="rcode2"
+    assert "wrong-cert.auto.test" not in h.seen("lab")
+    h.set_mode("silent-three")
+    start=time.monotonic()
+    assert h.ask("last-only.auto.test",target=EXTRA,limit=3.5)==h.DIRECT
+    took=time.monotonic()-start
+    tried=[r.split()[1] for r in attempts.read_text().splitlines() if r.startswith("silent-three ")]
+    assert tried==list(h.DOT_SERVERS) and took<3.25,(tried,took)
+    print("PASS three silent servers, fourth answered inside original budget, ms",round(took*1000),flush=True)
+    h.set_mode("filtered-answer")
+    assert h.ask("blocked.auto.test",target=EXTRA,tcp=True)=="0.0.0.0"
+    assert h.seen("lab").count("blocked.auto.test")==1
+    assert "blocked.auto.test" not in h.seen("auto-vpn")
+    print("PASS valid filtered response returned once without any alternative lookup",flush=True)
+    # The normal pair recovers while the fourth resolver keeps answering
+    # on the very same connection. No active health probes are needed.
+    h.set_mode("recovery")
+    answers = Path("/run/answered-by")
+    assert h.ask("recovery-1.auto.test", target=EXTRA) == h.DIRECT
+    assert answers.read_text().splitlines() == [h.H4]
+    Path("/run/ordinary-up").touch()
+    assert h.ask("recovery-2.auto.test", target=EXTRA) == h.DIRECT
+    assert answers.read_text().splitlines() == [h.H4, h.H4]
+    attempts_before = attempts.read_bytes()
+    time.sleep(60.25)
+    assert attempts.read_bytes() == attempts_before and pid() == initial
+    assert h.ask("recovery-3.auto.test", target=EXTRA) == h.DIRECT
+    assert answers.read_text().splitlines()[-1] in (h.H1, h.H2)
+    assert len(answers.read_text().splitlines()) == 3
+    assert h.ask("vpn-recovery.auto.test", limit=1) == REMOTE
+    print("PASS no background probes for 60s, live filtered connection retired for ordinary DNS on next query", flush=True)
     h.set_mode("drop-lab")
     isolated_failure()
     h.set_mode("ok")
     wait(healthy)
-    print("PASS both direct TLS servers down, no fallback, VPN DNS intact", flush=True)
+    print("PASS four direct TLS servers down, no plaintext fallback, VPN DNS intact",flush=True)
     h.cmd("nft-real", "delete", "table", "inet", "novpn_dns")
     isolated_failure()
     h.cmd(h.CORE, "network", "force")

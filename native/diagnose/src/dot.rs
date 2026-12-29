@@ -4,7 +4,6 @@
 //! The workers sleep on sockets/channels when idle. Queries are never logged.
 use crate::{
     assignments,
-    cloudflare::{Pool, SERVERS},
     transport::{self, Timed},
 };
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
@@ -21,9 +20,12 @@ use std::{
 
 #[path = "happ.rs"]
 pub(crate) mod happ;
+#[path = "dot_pool.rs"]
+mod upstream;
+use upstream::Upstreams;
+pub(crate) use upstream::{until as attempt_until, SERVERS};
 
 pub const STUB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 56);
-const NAME: &str = "one.one.one.one";
 const MAX: usize = 4096;
 const DIRECT_WORKERS: usize = 8;
 const BUDGET: Duration = Duration::from_millis(2900);
@@ -101,11 +103,12 @@ impl Settings {
 }
 
 pub(crate) fn connect(s: Socket, ip: Ipv4Addr, end: Instant) -> io::Result<Secure> {
+    let identity = upstream::tls_name(ip).ok_or_else(bad)?;
     let dest = SocketAddr::from((ip, 853));
     s.connect_timeout(&dest.into(), remaining(end)?)?;
     let session = ClientConnection::new(
         transport::config(),
-        ServerName::try_from(NAME).map_err(|_| bad())?,
+        ServerName::try_from(identity).map_err(|_| bad())?,
     )
     .map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(
@@ -289,13 +292,13 @@ pub(crate) fn exchange(tls: &mut Secure, request: &[u8], end: Instant) -> io::Re
 // owned by a single request. No lock is held during network operations.
 struct DirectPool<T> {
     idle: Mutex<Vec<(usize, T)>>,
-    health: Pool<()>,
+    health: Upstreams<()>,
 }
 impl<T> DirectPool<T> {
     fn new() -> Self {
         Self {
             idle: Mutex::new(Vec::with_capacity(DIRECT_WORKERS)),
-            health: Pool::new(),
+            health: Upstreams::new(),
         }
     }
     fn take(&self) -> Option<(usize, T)> {
@@ -313,7 +316,7 @@ fn after_reuse_error(server: usize, cause: io::ErrorKind) -> usize {
     match cause {
         // The peer retiring an idle connection says nothing about a new one.
         UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected => server,
-        _ => (server + 1) % SERVERS.len(),
+        _ => server ^ 1,
     }
 }
 struct Relay {
@@ -329,34 +332,40 @@ impl Relay {
         connect(socket, SERVERS[server], end).map(Box::new)
     }
     fn answer(&mut self, query: &[u8], end: Instant) -> Vec<u8> {
-        let deadline = |at| end.min(at + Duration::from_millis(1400));
+        let cap = Duration::from_millis(1400);
         let at = Instant::now();
         if at >= end {
             return reply(query, 2, false);
         }
-        let mut start = None;
-        if let Some((server, mut tls)) = self.pool.take() {
-            match exchange(&mut tls, query, deadline(at)) {
+        let mut defer = None;
+        if let Some((server, mut tls)) = self
+            .pool
+            .take()
+            .filter(|(slot, _)| self.pool.health.may_reuse((), *slot, at))
+        {
+            match exchange(
+                &mut tls,
+                query,
+                upstream::until(at, end, cap, SERVERS.len() + 1),
+            ) {
                 Ok(body) => {
+                    // A working standard stream on another worker cancels
+                    // the filtered fallback as soon as it answers again.
+                    self.pool.health.observe((), server, at, true);
                     self.pool.save(server, tls);
                     return body;
                 }
-                Err(e) => {
-                    let next = after_reuse_error(server, e.kind());
-                    if next != server {
-                        self.pool.health.observe((), server, at, false);
-                        start = Some(next);
-                    }
+                Err(e) if after_reuse_error(server, e.kind()) != server => {
+                    self.pool.health.observe((), server, at, false);
+                    defer = Some(server);
                 }
+                Err(_) => {}
             }
         }
-        // A stale connection does not consume either fresh attempt.
-        // Queue time, reuse and both endpoints share the original budget.
-        let first = start.unwrap_or_else(|| self.pool.health.first((), Instant::now()));
-        for offset in 0..SERVERS.len() {
-            let server = (first + offset) % SERVERS.len();
+        let order = self.pool.health.order((), Instant::now(), defer);
+        for (offset, server) in order.into_iter().enumerate() {
             let at = Instant::now();
-            let until = deadline(at);
+            let until = upstream::until(at, end, cap, SERVERS.len() - offset);
             if at >= until {
                 break;
             }
@@ -554,7 +563,7 @@ mod tests {
                 assert_eq!(after_reuse_error(id, kind), id);
             }
             for kind in [TimedOut, InvalidData, WouldBlock] {
-                assert_eq!(after_reuse_error(id, kind), (id + 1) % SERVERS.len());
+                assert_eq!(after_reuse_error(id, kind), id ^ 1);
             }
         }
     }

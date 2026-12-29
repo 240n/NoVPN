@@ -28,7 +28,8 @@ def prepare(d):
             "-noenc","-x509","-days","2","-keyout","ca.key","-out","ca.pem",
             "-subj","/CN=Local offline NoVPN tests","-addext","basicConstraints=critical,CA:TRUE")
     openssl("x509","-in","ca.pem","-outform","DER","-out","ca.der")
-    for label,host in [("dns","one.one.one.one"),("https","example.com"),
+    for label,host in [("dns","one.one.one.one"),("security","security.cloudflare-dns.com"),
+                       ("https","example.com"),
                        ("edge","cache1-fra1.steamcontent.com"), ("directory","api.steampowered.com")]:
         openssl("req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
             "-noenc","-keyout",label+".key","-out",label+".csr","-subj","/CN="+host)
@@ -165,7 +166,7 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
         shutil.copyfile(trial,root/"test-diagnose")
         (root/"test-diagnose").chmod(0o755)
         print("TEST ONLY",digest(trial))
-        for name in ("dns.key","dns.pem","https.key","https.pem"):
+        for name in ("dns.key","dns.pem","security.key","security.pem","https.key","https.pem"):
             shutil.copyfile(d/name,root/name)
             (root/name).chmod(0o600)
         # Python TLS code is only the fake server, on the far side of the

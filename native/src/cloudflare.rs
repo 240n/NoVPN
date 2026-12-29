@@ -21,9 +21,10 @@ impl<K: Copy + Eq> Pool<K> {
         Self(Mutex::new(None))
     }
 
-    /// Keep a failed peer as a last resort. A working connection can be
-    /// reused even after this short preference expires. No timer is armed.
-    pub(crate) fn first(&self, path: K, now: Instant) -> usize {
+    /// Prefer healthy peers, then untested ones. No timer is armed.
+    /// The encrypted resolver may try a different filtering policy only
+    /// after *both* ordinary peers failed recently on this exact path.
+    pub(crate) fn preference(&self, path: K, now: Instant) -> (usize, bool) {
         let mut locked = self.0.lock().unwrap();
         if locked.as_ref().is_none_or(|s| s.path != path) {
             *locked = Some(State {
@@ -42,7 +43,8 @@ impl<K: Copy + Eq> Pool<K> {
             }
             _ => 1,
         };
-        (0..SERVERS.len()).min_by_key(rank).unwrap_or(0)
+        let first = (0..SERVERS.len()).min_by_key(rank).unwrap_or(0);
+        (first, rank(&first) == 2)
     }
 
     /// Use the start time, so a late timeout cannot overwrite a more
@@ -68,31 +70,31 @@ mod tests {
         let other = Pool::new();
         let t = Instant::now();
         let later = t + Duration::from_millis(1);
-        assert_eq!(pool.first(1, t), 0);
+        assert_eq!(pool.preference(1, t).0, 0);
         pool.observe(1, 0, t, false);
-        assert_eq!(pool.first(1, t), 1);
+        assert_eq!(pool.preference(1, t).0, 1);
         pool.observe(1, 1, later, true);
         pool.observe(1, 1, t, false);
-        assert_eq!(pool.first(1, later), 1);
-        assert_eq!(other.first(1, later), 0);
-        assert_eq!(pool.first(1, later + HOLD), 0);
+        assert_eq!(pool.preference(1, later).0, 1);
+        assert_eq!(other.preference(1, later).0, 0);
+        assert_eq!(pool.preference(1, later + HOLD).0, 0);
         pool.observe(1, 0, later + HOLD, false);
-        assert_eq!(pool.first(2, later + HOLD), 0);
+        assert_eq!(pool.preference(2, later + HOLD).0, 0);
         pool.observe(1, 1, later + HOLD, true);
-        assert_eq!(pool.first(2, later + HOLD), 0);
+        assert_eq!(pool.preference(2, later + HOLD).0, 0);
     }
     #[test]
     fn retry_the_primary_if_both_failed_or_it_returns() {
         let pool = Pool::new();
         let t = Instant::now();
         let later = t + Duration::from_secs(1);
-        assert_eq!(pool.first((), t), 0);
+        assert_eq!(pool.preference((), t).0, 0);
         pool.observe((), 0, t, false);
         pool.observe((), 1, t, false);
-        assert_eq!(pool.first((), t), 0);
+        assert_eq!(pool.preference((), t).0, 0);
         pool.observe((), 0, later, true);
         pool.observe((), 0, t, false);
-        assert_eq!(pool.first((), later), 0);
+        assert_eq!(pool.preference((), later).0, 0);
         assert_eq!(SERVERS.map(|ip| ip.to_string()), ["1.1.1.1", "1.0.0.1"]);
     }
 }

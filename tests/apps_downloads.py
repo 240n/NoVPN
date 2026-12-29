@@ -31,6 +31,7 @@ OTHER = "google2.cdn.steampipe.steamcontent.com"
 EXAMPLES = {"cache5-fra1.steamcontent.com", "cache9-tyo3.steamcontent.com"}
 IPS = ("151.8.8.7", "151.8.8.8", "151.8.8.9")
 PEERS = ("1.1.1.1", "1.0.0.1")
+FILTERED = ("1.1.1.2", "1.0.0.2")
 RAW = Path("/run/edge-mode")
 EVIDENCE = Path("/run/edge-proof")
 HINT = Path("/run/novpn/steam-preferred-1000")
@@ -49,7 +50,9 @@ def answer(query, mode, side):
         return query[:2] + bytes.fromhex(code + "0001000000000000") + query[12:]
     assert owner in (HOST, OTHER, API, "store.steampowered.com", "example.com"), owner
     values = IPS
-    if mode == "rotated":
+    if mode == "dns-blocked":
+        values = ("0.0.0.0",)
+    elif mode == "rotated":
         values = (IPS[2], IPS[0], IPS[1])
     elif mode == "without-preferred":
         values = (IPS[0], IPS[2])
@@ -89,7 +92,7 @@ def serve(side):
     assert os.getuid() == 0
     tls = {}
     if side == "lab":
-        for tag in ("dns", "edge"):
+        for tag in ("dns", "security", "edge"):
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain("/"+tag+".pem", "/"+tag+".key")
             ctx.set_servername_callback(lambda s, name, _: setattr(s, "expected", name))
@@ -159,9 +162,13 @@ def serve(side):
                     return
                 if mode == "all-down" and port == 443:
                     return
-                with tls["dns" if port == 853 else "edge"].wrap_socket(s, server_side=True) as peer:
+                if port == 853 and mode in ("dns-fourth", "dns-blocked"):
+                    if ip in PEERS or (mode == "dns-fourth" and ip == FILTERED[0]):
+                        return
+                tag = ("security" if ip in FILTERED else "dns") if port == 853 else "edge"
+                with tls[tag].wrap_socket(s, server_side=True) as peer:
                     if port == 853:
-                        assert peer.expected == "one.one.one.one"
+                        assert peer.expected == ("security.cloudflare-dns.com" if ip in FILTERED else "one.one.one.one")
                         q = take(peer, int.from_bytes(take(peer, 2), "big"))
                         ans = answer(q, mode, side)
                         peer.sendall(len(ans).to_bytes(2, "big") + ans)
@@ -196,7 +203,7 @@ def serve(side):
                 record("API-TCP" if ip==API_IP else port, side, ip, peer[0])
                 threading.Thread(target=connection, args=(conn, ip, port), daemon=True).start()
 
-    for ip in (*IPS, *PEERS, API_IP):
+    for ip in (*IPS, *PEERS, *FILTERED, API_IP):
         ports = ([80,443] if side == "lab" else [80]) if ip in IPS else ([853] if side == "lab" else [53])
         if ip == API_IP:
             ports = [443]
@@ -318,9 +325,9 @@ print(json.dumps(sorted(elapsed)))"""
          "stats: (SteamCache, 2) cache3-fra1.steamcontent.com: 0 Bytes\\n')")
     ip("netns","add","vpn")
     ip("-n","vpn","link","set","lo","up")
-    for addr in (*IPS, *PEERS, API_IP):
+    for addr in (*IPS, *PEERS, *FILTERED, API_IP):
         ip("-n","vpn","addr","add",addr+"/32","dev","lo")
-    for addr in (*IPS, API_IP):
+    for addr in (*IPS, *FILTERED, API_IP):
         ip("-n","lab","addr","add",addr+"/32","dev","lo")
     with ExitStack() as tasks:
         for side in ("lab", "vpn"):
@@ -352,6 +359,19 @@ print(json.dumps(sorted(elapsed)))"""
             counts = nw.diff(baseline, "offline-preview")
             assert counts["direct_853"] > 0 and not counts["wan_tcp"] and not counts["wan_udp"]
             print("PASS offline manual check, direct DoT and HTTPS only, no ranking saved",flush=True)
+            assert not any(events("853 lab " + ip) for ip in FILTERED)
+            mode("dns-fourth")
+            fourth = test()
+            assert fourth["state"] == "offline" and any(r["status"] == "ok" for r in fourth["rows"])
+            assert all(len(events("853 lab " + ip)) == 2 for ip in FILTERED)
+            before_http, before_last = len(events("443 ")), len(events("853 lab " + FILTERED[1]))
+            mode("dns-blocked")
+            blocked = test()
+            assert len(blocked["rows"]) == 2 and all(r["status"] == "dns" and "ip" not in r for r in blocked["rows"])
+            assert len(events("443 ")) == before_http and len(events("853 lab " + FILTERED[1])) == before_last
+            assert not HINT.exists() and not events("API-")
+            print("PASS direct Steam check uses fourth DoT server, filtered zero stops retry and HTTPS",flush=True)
+            mode("normal")
             content = Path("/home/test/.local/share/Steam/logs/content_log.txt")
             moved = content.with_suffix(".missing")
             content.rename(moved)
@@ -525,7 +545,9 @@ print(json.dumps(sorted(elapsed)))"""
                     assert look("store.steampowered.com") == IPS[0]
                 first = len(events("UDP vpn "+PEERS[0])) - sent
                 assert first == 1, first
-                print("PASS six tunnel DNS lookups, first upstream failed once only", flush=True)
+                for resolver in FILTERED:
+                    assert not events("UDP vpn " + resolver) and not events("53 vpn " + resolver)
+                print("PASS six tunnel DNS lookups, first upstream failed once only, no filtered plaintext targets", flush=True)
                 mode("normal")
                 assert test()["state"] == "saved"
             wait(lambda: not HINT.exists(), 9)

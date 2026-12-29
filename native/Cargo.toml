@@ -1,6 +1,6 @@
 [package]
 name = "novpn-steam-watch"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 publish = false
 description = "Per-user systemd cgroup observer for NoVPN on Linux"

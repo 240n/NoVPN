@@ -242,7 +242,7 @@ fn upstream(vpn: &str, epoch: Link, q: &[u8], end: usize, tcp: bool) -> io::Resu
     // This worker belongs to one fixed VPN. Never share results with
     // either TLS route or move a Steam lookup to a physical interface.
     static POOL: cloudflare::Pool<Link> = cloudflare::Pool::new();
-    let first = POOL.first(epoch, Instant::now());
+    let (first, _) = POOL.preference(epoch, Instant::now());
     for offset in 0..cloudflare::SERVERS.len() {
         if offset > 0 && link(vpn) != Some(epoch) {
             return Err(invalid());

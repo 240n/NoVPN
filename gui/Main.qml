@@ -338,6 +338,10 @@ ApplicationWindow {
     property bool privacyPending: false
     property bool privacyChanged: false
     property bool adapterDnsTls: false
+    readonly property string dnsReserveHint: config.securityDnsFallback ?
+        "Если 1.1.1.1 и 1.0.0.1 недоступны, NoVPN попробует 1.1.1.2 и 1.0.0.2 с фильтром вредоносных сайтов и фишинга." : ""
+    readonly property string directDnsProvider: (net.dnsTls || config.adapterDnsTls || config.dnsTls) ?
+        "Cloudflare по TLS" : "1.1.1.1 и 1.0.0.1"
     property bool adapterDnsEdited: false
     property bool happDns: false
     property string happDirect: ""
@@ -1143,7 +1147,8 @@ ApplicationWindow {
         property string route
         title: "Сравнить маршруты DNS?"
         action: "Сравнить"
-        description: "NoVPN запросит у Cloudflare адрес vk.ru напрямую и example.com через VPN. Оба запроса шифруются. Если первый DNS-сервер не ответит, NoVPN попробует второй на том же маршруте.\n\n"+
+        description: "NoVPN запросит у Cloudflare адрес vk.ru напрямую и example.com через VPN. Оба запроса шифруются. При сбое NoVPN попробует другой адрес Cloudflare на том же маршруте."+
+            (dnsReserveHint ? " " + dnsReserveHint : "")+"\n\n"+
             "Чтобы сравнить выходы в интернет, модуль запросит whoami.cloudflare на каждом соединении. Cloudflare увидит оба IP. NoVPN сравнит их в памяти и не сохранит. Проверка не меняет сеть и не открывает сайты."
         onAccepted: {
             if (dirty || !installed || busy || tasks.connection || tasks.network ||
@@ -1217,6 +1222,8 @@ ApplicationWindow {
             "Если защищённый DNS недоступен, прямые запросы остановятся. Локальные имена могут перестать открываться.\n\n" :
             !adapterDnsEdited ? "" :
             "Защищённый DNS отключится для всех прямых подключений NoVPN и адаптера. Провайдер сможет видеть открытые DNS-запросы.\n\n")+
+            (dnsReserveHint && (adapterDnsEdited || happEdited) && (autoDns || happDns) ?
+                dnsReserveHint+"\n\n" : "")+
             "Изменения затронут всех пользователей. Соединения могут прерваться. Открытым приложениям может потребоваться перезапуск. Потребуется подтверждение администратора."
         onAccepted: {
             if ((adapterDnsEdited && !config.canAdapterDns) || (happEdited && !config.canHappDns)) {
@@ -1354,9 +1361,9 @@ ApplicationWindow {
             Body { visible: modified.some(a=>!a.key.endsWith(".desktop") && mode(a)>0)
                 text: "Для игр будет установлен обработчик NoVPN в ~/.local/bin. Неизвестный обработчик останется без изменений." }
             Alert { caution: true
-                message: disablingStrict && enablingStrict ? "У части клиентов снимается привязка, их трафик может попасть в VPN. Для остальных выбран прямой DNS 1.1.1.1 и 1.0.0.1. Участники раздачи увидят IP провайдера." :
+                message: disablingStrict && enablingStrict ? "У части клиентов снимается привязка, их трафик может попасть в VPN. Для остальных выбран прямой DNS "+win.directDnsProvider+". Участники раздачи увидят IP провайдера." :
                     disablingStrict ? "У выбранных торрент-клиентов снимается привязка. Их соединения и DNS снова могут попасть в VPN." :
-                    enablingStrict ? "Участники раздачи увидят IP провайдера. Запросы DNS пойдут напрямую к 1.1.1.1 и 1.0.0.1. Закройте уже запущенные клиенты и откройте их из меню." :
+                    enablingStrict ? "Участники раздачи увидят IP провайдера. Запросы DNS пойдут напрямую к "+win.directDnsProvider+". Закройте уже запущенные клиенты и откройте их из меню." :
                     "При прямом подключении сайты видят IP провайдера. Kill Switch может заблокировать соединение. Без этой защиты при обрыве VPN другой трафик тоже может пойти напрямую."
             }
             RowLayout {
@@ -1533,7 +1540,7 @@ ApplicationWindow {
                             }
                             Body {
                                 color: win.ink
-                                text: torrents ? (protectedCount ? "DNS 1.1.1.1 и 1.0.0.1. При потере адаптера передача блокируется." :
+                                text: torrents ? (protectedCount ? "DNS "+win.directDnsProvider+". При потере адаптера передача блокируется." :
                                                  "В режиме «Только напрямую» и трафик, и DNS идут через этот адаптер. При его отключении передача блокируется.") :
                                     vpnClients ? "Клиенты сами управляют туннелем. Правила других категорий на них не влияют." :
                                     (rows.length<members.length ? "Действие затронет всю категорию, включая скрытые приложения. Всего — "+members.length+"." :
@@ -1723,7 +1730,7 @@ ApplicationWindow {
                                 Txt { text: modelData.title; font.weight: Font.DemiBold; Layout.fillWidth: true }
                                 Txt { objectName: "speed-"+modelData.scope
                                     text: itemLive.compact ? modelData.splitLabel.replace("   ·   ", "\n") :
-                                          modelData.splitLabel || (modelData.torrent ? "Отдельный DNS  ·  1.1.1.1 и 1.0.0.1" : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : "")); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
+                                          modelData.splitLabel || (modelData.torrent ? "Отдельный DNS  ·  "+win.directDnsProvider : modelData.scope+(modelData.systemDns ? "   ·   DNS системы" : "")); font.pixelSize: 12; color: win.sub; Layout.fillWidth: true }
                             }
                             ColumnLayout {
                                 Layout.preferredWidth: 137; spacing: 2
@@ -2379,7 +2386,13 @@ ApplicationWindow {
                         visible: autoDns && happCount>0
                         text: "Список доменов сохранится. В режиме «Авто» он не применяется."
                     }
-                    Body { text: "Для защищённого DNS NoVPN выбирает между 1.1.1.1 и 1.0.0.1 Cloudflare по ответам на обычные запросы. Отдельных фоновых проверок нет." }
+                    Body {
+                        objectName: "dnsUpstreamPolicy"
+                        text: (win.dnsReserveHint ?
+                            "Защищённый DNS работает через Cloudflare. "+win.dnsReserveHint+
+                            " Через минуту при следующем запросе NoVPN снова попробует основные адреса. " :
+                            "Основные адреса Cloudflare — 1.1.1.1 и 1.0.0.1. ")+"Фоновых проверок нет."
+                    }
                     Body { text: "Передача по TLS защищает обычные запросы на порт 53. Маршруты сайтов и собственный защищённый DNS программ сохраняются." }
                     Body {
                         objectName: "adapterDnsState"

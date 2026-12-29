@@ -375,6 +375,18 @@ fn owned(lines: &str, pid: u32) -> bool {
             .any(|l| l.split_whitespace().next() == Some(*kind) && l.contains(&needle))
     })
 }
+// Used by the health check. Keep its expected rule count beside the
+// generator and test the rendered chain for every supported mode.
+pub(crate) fn guard_count(secure: bool, happ: bool) -> usize {
+    if happ {
+        7
+    } else if secure {
+        4
+    } else {
+        0
+    }
+}
+
 fn script(mark: &str, iface: &str, uid: u32, secure: bool, happ: bool) -> String {
     let addr = if secure { "127.0.0.56" } else { "127.0.0.55" };
     // A previous UDP client on 127.0.0.53 can leave a NAT mapping
@@ -390,6 +402,8 @@ fn script(mark: &str, iface: &str, uid: u32, secure: bool, happ: bool) -> String
     } else {
         "127.0.0.53"
     };
+    // The security-filtered pair is permitted only for encrypted upstreams.
+    let tls_peers = "1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2";
     let extra = if happ {
         // Marked TLS may leave only via the direct device. Only the
         // unmarked TLS socket bound to the selected, validated tunnel can use it.
@@ -404,13 +418,13 @@ fn script(mark: &str, iface: &str, uid: u32, secure: bool, happ: bool) -> String
     set dot_tunnels {{ typeof ct id; flags dynamic,timeout; timeout 5m; gc-interval 30s; size 4096; }}
     chain dot_pin {{
         type nat hook output priority mangle - 6; policy accept;
-        meta skuid {uid} ip daddr {{ 1.1.1.1, 1.0.0.1 }} tcp dport 853 counter dnat to :853
+        meta skuid {uid} ip daddr {{ {tls_peers} }} tcp dport 853 counter dnat to :853
     }}
     chain dot_guard {{
         type filter hook output priority filter - 9; policy accept;
         meta skuid {uid} meta l4proto {{ udp, tcp }} th dport 53 counter reject
         meta skuid {uid} tcp dport != 853 ct direction original ct original proto-dst 853 counter reject
-        meta skuid {uid} tcp dport 853 ip daddr != {{ 1.1.1.1, 1.0.0.1 }} counter reject
+        meta skuid {uid} tcp dport 853 ip daddr != {{ {tls_peers} }} counter reject
         meta skuid {uid} tcp dport 853 meta mark {mark} oifname "{iface}" ct mark set meta mark counter return
         meta skuid {uid} tcp dport 853 meta mark 0 oifname "happ-xray" meta oifkind "tun" ct id != 0 update @dot_tunnels {{ ct id }} counter return
         meta skuid {uid} tcp dport 853 meta mark 0 meta oif @dns_encrypted meta oifkind {{ "tun", "amneziawg" }} ct id != 0 update @dot_tunnels {{ ct id }} counter return
@@ -435,8 +449,9 @@ fn script(mark: &str, iface: &str, uid: u32, secure: bool, happ: bool) -> String
             r#"    chain dot_guard {{
         type filter hook output priority filter - 9; policy accept;
         meta skuid {uid} tcp dport 853 oifname != "{iface}" counter reject
+        meta skuid {uid} tcp dport 853 ip daddr != {{ {tls_peers} }} counter reject
         meta skuid {uid} meta l4proto {{ udp, tcp }} th dport 53 counter reject
-        meta skuid {uid} meta mark {mark} ip daddr {{ 1.1.1.1, 1.0.0.1 }} tcp dport 853 oifname "{iface}" ct mark set meta mark
+        meta skuid {uid} meta mark {mark} ip daddr {{ {tls_peers} }} tcp dport 853 oifname "{iface}" ct mark set meta mark
     }}
 "#
         )
@@ -601,7 +616,7 @@ mod tests {
         assert!(!update("ip", "novpn_dns", "dns_encrypted", &[]).contains("add element"));
         let rules = script("0x2024", "en0", 42, true, true);
         assert!(rules.contains(
-            "meta skuid 42 ip daddr { 1.1.1.1, 1.0.0.1 } tcp dport 853 counter dnat to :853"
+            "meta skuid 42 ip daddr { 1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2 } tcp dport 853 counter dnat to :853"
         ));
         assert!(rules.contains("ct id @dot_tunnels jump dot_exit"));
         for inactive in [
@@ -733,13 +748,36 @@ mod tests {
         }
     }
     #[test]
+    fn filtered_peers_are_tls_only_and_rule_counts_match_health_checks() {
+        for (secure, happ) in [(false, false), (true, false), (true, true)] {
+            let rules = script("0x2024", "eth0", 50, secure, happ);
+            let count = rules
+                .split_once("chain dot_guard {")
+                .map_or(0, |(_, tail)| {
+                    let (chain, _) = tail.split_once("\n    }").unwrap();
+                    chain
+                        .lines()
+                        .filter(|s| s.trim().starts_with("meta skuid "))
+                        .count()
+                });
+            assert_eq!(count, guard_count(secure, happ));
+            for ip in ["1.1.1.2", "1.0.0.2"] {
+                assert_eq!(rules.contains(ip), secure);
+                for line in rules.lines().filter(|s| s.contains(ip)) {
+                    assert!(line.contains("tcp dport 853"), "{line}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn secure_dns_has_no_plain_or_system_fallback() {
         let text = secure_template("eth0", "0x2024", false);
         assert!(text.contains("no-resolv") && !text.contains("server="));
         let script = script("0x2024", "eth0", 50, true, false);
         assert!(script.contains("dnat to 127.0.0.56:53") && !script.contains("127.0.0.55"));
         assert!(script.contains("tcp dport 853 oifname != \"eth0\" counter reject"));
-        assert!(script.contains("meta skuid 50 meta mark 0x2024 ip daddr { 1.1.1.1, 1.0.0.1 } tcp dport 853 oifname \"eth0\" ct mark set meta mark"));
+        assert!(script.contains("meta skuid 50 meta mark 0x2024 ip daddr { 1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2 } tcp dport 853 oifname \"eth0\" ct mark set meta mark"));
         assert!(lockdown("0x2024", None, false).contains("ct mark 0x2024 meta l4proto"));
     }
 }

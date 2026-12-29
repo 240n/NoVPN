@@ -77,22 +77,33 @@ fn direct_lookup(
     let a = dot::exchange(&mut tls, &q, until).map_err(Failure::dns_io)?;
     Ok((q, a))
 }
-/// NXDOMAIN, REFUSED and NOERROR without an A record are answers, not
-/// outages. Validate the whole response before deciding not to retry.
+/// Negative answers and filtered private/unspecified addresses (including
+/// Cloudflare's 0.0.0.0) must neither be probed nor retried as outages.
 fn negative(name: &str, query: &[u8], reply: &[u8]) -> bool {
     wire::matches_query(query, reply, query.len())
         && matches!(
             dns::parse(name, u16::from_be_bytes([query[0], query[1]]), reply),
-            Err(Failure::Name | Failure::DnsRefused | Failure::NoAddress)
+            Err(Failure::Name | Failure::DnsRefused | Failure::NoAddress | Failure::Private)
         )
 }
 fn resolve(net: &Network, name: &str, deadline: Instant) -> Vec<Ipv4Addr> {
-    for ip in SERVERS {
+    // Never mix the encrypted Security DNS fallback into VPN port 53.
+    let peers = if net.mode == Mode::Direct {
+        &dot::SERVERS[..]
+    } else {
+        &SERVERS[..]
+    };
+    for (offset, &ip) in peers.iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let until = deadline.min(now + Duration::from_millis(1700));
+        let cap = Duration::from_millis(1700);
+        let until = if net.mode == Mode::Direct {
+            dot::attempt_until(now, deadline, cap, peers.len() - offset)
+        } else {
+            deadline.min(now + cap)
+        };
         let reply = match net.mode {
             Mode::Vpn => dns::ask_wire(net, name, ip, until, &mut Attempt::new(name)),
             Mode::Direct => direct_lookup(net, ip, name, until),
@@ -510,6 +521,21 @@ mod tests {
             assert!(verified_keys(&summary(Value::Array(list))).is_err());
         }
     }
+    #[test]
+    fn filtered_download_is_neither_a_candidate_nor_an_outage() {
+        let host = "cache1-fra1.steamcontent.com";
+        let q = dns::query(host, 83).unwrap();
+        let mut a = q.clone();
+        a[2] |= 0x80;
+        a[3] = 0x80;
+        a[7] = 1;
+        a.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+        assert!(wire::content_addresses(&q, &a).is_none());
+        assert!(negative(host, &q, &a));
+        a.pop();
+        assert!(!negative(host, &q, &a));
+    }
+
     #[test]
     fn valid_no_data_does_not_trigger_another_cloudflare_request() {
         let host = "cache1-fra1.steamcontent.com";
