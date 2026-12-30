@@ -1,6 +1,12 @@
 [Unit]
 Description=NoVPN native torrent launcher for UID %i
-After=novpn-route.service
+# Session sockets follow network services, which already follow basic.target.
+# Keep the normal sysinit and shutdown ordering, but omit Before=sockets.target.
+DefaultDependencies=no
+Requires=sysinit.target
+Conflicts=shutdown.target
+After=sysinit.target novpn-route.service
+Before=shutdown.target
 PartOf=novpn-route.service
 BindsTo=user@%i.service
 

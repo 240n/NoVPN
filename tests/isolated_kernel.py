@@ -450,7 +450,9 @@ def run(
         shutil.copyfile(ROOT / "tests/maintenance_guest.py", root / "maintenance_guest.py")
         shutil.copyfile(ROOT / "uninstall.sh", root / "uninstall.sh")
         shutil.copyfile(ROOT / "VERSION", root / "usr/local/lib/novpn/VERSION")
-        shutil.copy(observer.with_name("novpn-diagnose"), root / "usr/local/lib/novpn/novpn-diagnose")
+        diagnose = root / "usr/local/lib/novpn/novpn-diagnose"
+        shutil.copyfile(observer.with_name("novpn-diagnose"), diagnose)
+        diagnose.chmod(0o755)
     if handover:
         (root / "test-handover").touch()
         (root / "etc/systemd/system/novpn-dns.service.d/pause.conf").write_text(
@@ -462,7 +464,11 @@ def run(
     if not systemd:
         build_nft_probe(root)
     core = observer.with_name("novpn-core")
-    shutil.copy(core, root / "usr/local/lib/novpn/novpn-core")
+    # Match the installer in the disposable guest. The staging directory
+    # can be private (0700), but DynamicUser services also execute the core.
+    guest_core = root / "usr/local/lib/novpn/novpn-core"
+    shutil.copyfile(core, guest_core)
+    guest_core.chmod(0o755)
     if systemd:
         check = first or observer.with_name("novpn-first")
         listener = net_watch or observer.with_name("novpn-net-watch")

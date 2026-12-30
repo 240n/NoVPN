@@ -1,6 +1,13 @@
 [Unit]
 Description=NoVPN application rule editor for test UID %i
 BindsTo=user@%i.service
+# Session sockets follow network services, which already follow basic.target.
+# Keep the normal sysinit and shutdown ordering, but omit Before=sockets.target.
+DefaultDependencies=no
+Requires=sysinit.target
+Conflicts=shutdown.target
+After=sysinit.target
+Before=shutdown.target
 ConditionKernelCommandLine=novpn.lab=1
 ConditionPathExists=/novpn-lab
 

@@ -2,8 +2,14 @@
 ConditionPathExists=/etc/novpn-apps/%i.rules
 Description=NoVPN application rule editor for UID %i
 BindsTo=user@%i.service
+# Session sockets follow network services, which already follow basic.target.
+# Keep the normal sysinit and shutdown ordering, but omit Before=sockets.target.
+DefaultDependencies=no
+Requires=sysinit.target
+Conflicts=shutdown.target
+After=sysinit.target
+Before=user@%i.service shutdown.target
 
-Before=user@%i.service
 [Socket]
 ListenStream=/run/novpn/apps-%i.sock
 SocketUser=%i
