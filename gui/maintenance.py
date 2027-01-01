@@ -48,8 +48,8 @@ def repair(tag, portable=None, pin=""):
         if status["needsSupport"]:
             dest = script.parent / "support"
             dest.mkdir(mode=0o700)
-            for name in updates.SUPPORT:
-                (dest / name).write_bytes(updates.support_file(source.parent / "support", name))
+            for name in integrity.LEGACY_SUPPORT:
+                (dest / name).write_bytes(integrity.legacy_support_file(source, name))
         updates.verify_signature(script.read_bytes(), signature, tag)
         _admin(script, "--reinstall", "--repair-same", "--confirmed-state", "installed")
     result = integrity.check(portable, pin)

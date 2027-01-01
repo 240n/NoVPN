@@ -16,8 +16,6 @@ from PySide6.QtCore import (
     QFileSystemWatcher,
     QLockFile,
     QObject,
-    QProcess,
-    QProcessEnvironment,
     QStandardPaths,
     QThread,
     QThreadPool,
@@ -476,7 +474,6 @@ class Manager(QObject):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(4)
         self.completed.connect(self.finish)
-        self.login = None
         self.release = None
         self.notified = ""
         self.installation = QFileSystemWatcher(self)
@@ -486,7 +483,6 @@ class Manager(QObject):
         self.periodic = QTimer(self)
         self.periodic.setInterval(6 * 3600 * 1000)
         self.periodic.timeout.connect(self.check_periodic)
-        # No background GitHub traffic from the private window.
         self.joy_stamp = None
         self.joy_recorded = False
         self.joy_watch = QFileSystemWatcher(self)
@@ -520,6 +516,7 @@ class Manager(QObject):
             self.watcher.start()
             QTimer.singleShot(1500, self.watch_games)
             QTimer.singleShot(0, self.check_browsers)
+        self.sync_update_timer()
 
     def joy_changed(self, *_):
         # Game decision files are read with the live meter. Only rescan the
@@ -634,7 +631,6 @@ class Manager(QObject):
             steam=os.access(STEAM, os.X_OK),
             advanced=available_network(),
             version=VERSION,
-            gh=bool(updates.github_path()),
             prefs=self.library.preferences(),
         )
         self.refresh_library()
@@ -749,9 +745,8 @@ class Manager(QObject):
             return
         if result.get("error"):
             if result.get("proofError") and self.release and kind in ("signature", "download", "install"):
-                account = self.release["account"]
                 self.release = None
-                self.emit("release", account=account, proofError=result["error"])
+                self.emit("release", proofError=result["error"])
                 return
             if kind in ("apply", "configure", "install"):
                 self.refresh_library()
@@ -793,7 +788,8 @@ class Manager(QObject):
             )
             self.emit("network", **result)
             return
-        if kind in ("periodic", "release") and result.get("newer") and result["tag"] != self.notified:
+        if (kind in ("periodic", "release") and result.get("newer") and result["tag"] != self.notified
+                and (result.get("available") or result.get("archive"))):
             self.notified = result["tag"]
             self.notify.emit("Доступно обновление NoVPN " + self.notified)
         if kind == "meter":
@@ -850,10 +846,20 @@ class Manager(QObject):
             self.notify.emit(msg)
             self.message(msg, True)
 
+    def sync_update_timer(self):
+        # Only the installed manager performs automatic update checks.
+        enabled = (joy.INSTALLED and not self.portable and not self.removed
+                   and self.library.preferences().get("updates", False))
+        if enabled and not self.periodic.isActive():
+            self.periodic.start()
+            QTimer.singleShot(0, self.check_periodic)
+        elif not enabled:
+            self.periodic.stop()
+
     def check_periodic(self):
-        if self.removed or "maintenance" in self.jobs:
+        if not self.periodic.isActive() or self.removed or "maintenance" in self.jobs:
             return
-        if self.library.preferences().get("updates", False) and not self.github_busy():
+        if self.library.preferences().get("updates", False) and not self.update_busy():
             self.work("periodic", lambda: updates.check(VERSION))
 
     def browser_changed(self, *_):
@@ -899,8 +905,8 @@ class Manager(QObject):
                 self.library.event(msg)
                 self.notify.emit(msg)
 
-    def github_busy(self):
-        return self.login is not None or not self.jobs.isdisjoint(
+    def update_busy(self):
+        return not self.jobs.isdisjoint(
             {"install", "updatePlan", "release", "periodic", "download", "signature"}
         )
 
@@ -970,65 +976,6 @@ class Manager(QObject):
         self.imported = data
         self.emit("stage", changes=changes, skipped=skipped, restore=True, name="Восстановление копии")
 
-    def login_github(self):
-        if self.github_busy():
-            return
-        program = updates.github()
-        self.release = None
-        self.emit("release")
-        proc = QProcess(self)
-        self.login = proc
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        env = QProcessEnvironment()
-        for key, value in updates.environment(login=True).items():
-            env.insert(key, value)
-        proc.setProcessEnvironment(env)
-        buffer = ""
-
-        def read_code():
-            nonlocal buffer
-            if self.login is not proc or proc.property("cancelled"):
-                return
-            buffer = (buffer + bytes(proc.readAllStandardOutput()).decode(errors="replace"))[-2000:]
-            code = re.search(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b", buffer)
-            if code:
-                self.emit("login", code=code[0], active=True)
-
-        def finished(code, *_):
-            if self.login is not proc:
-                return
-            self.login = None
-            self.emit("login", code="", active=False)
-            proc.deleteLater()
-            if proc.property("cancelled"):
-                self.message("Вход в GitHub отменён.")
-            elif code == 0:
-                self.work("release", lambda: updates.check(VERSION))
-            else:
-                self.message("Вход через GitHub не завершён.", True)
-
-        proc.readyReadStandardOutput.connect(read_code)
-        proc.finished.connect(finished)
-        proc.errorOccurred.connect(
-            lambda error: finished(1) if error == QProcess.ProcessError.FailedToStart else None
-        )
-        self.emit("login", code="", active=True)
-        proc.start(
-            program,
-            [
-                "auth",
-                "login",
-                "--web",
-                "--hostname",
-                "github.com",
-                "--git-protocol",
-                "https",
-                "--skip-ssh-key",
-            ],
-        )
-        proc.write(b"\n")
-        proc.closeWriteChannel()
-
     def meter_job(self):
         with self.meter_lock:
             if not self.active:
@@ -1091,7 +1038,7 @@ class Manager(QObject):
                 self.jobs.intersection({"joyCheck", "joyStart", "joySet", "joyDownloads", "joyForget"}) or joy.RUNTIME.is_dir()):
             raise ValueError("Дождитесь окончания проверки или завершите сеанс Steam через меню «Выход».")
         if kind in ("integrity", "removalPlan", "repairFiles", "removeSystem"):
-            if self.github_busy() or self.jobs.intersection(
+            if self.update_busy() or self.jobs.intersection(
                     {"install", "apply", "configure", "connection", "compare", "integrity", "removalPlan"}):
                 raise ValueError("Дождитесь окончания других операций.")
             if kind == "integrity":
@@ -1150,20 +1097,16 @@ class Manager(QObject):
         elif kind == "journal":
             self.work(kind, lambda: dict(rows=diag.journal(), events=self.library.events()))
         elif kind == "release":
-            if not self.github_busy():
+            if not self.update_busy():
                 self.work(kind, lambda: updates.check(VERSION))
-        elif kind == "login":
-            self.login_github()
-        elif kind == "cancel-login":
-            if self.login:
-                self.login.setProperty("cancelled", True)
-                self.login.terminate()
         elif kind == "preference":
             if args["key"] == "closeOnUpdate":
                 if type(args["value"]) is not bool or "install" in self.jobs:
                     raise ValueError("Дождитесь окончания обновления.")
                 self.update_review = None
             self.library.preferences_set(args["key"], args["value"])
+            if args["key"] == "updates":
+                self.sync_update_timer()
             self.emit("prefs", prefs=self.library.preferences())
         elif kind == "hide":
             self.hideWindow.emit()
@@ -1225,7 +1168,7 @@ class Manager(QObject):
         elif kind in ("install", "updatePlan", "download", "signature"):
             if kind in ("install","updatePlan") and self.jobs.intersection({"integrity", "connection", "compare", "removalPlan"}):
                 raise ValueError("Дождитесь окончания проверки.")
-            if self.github_busy():
+            if self.update_busy():
                 return
             self.sync_installation()
             release = self.release
@@ -1233,12 +1176,12 @@ class Manager(QObject):
             if not local and kind != "signature" and release and not release["newer"]:
                 return
             if not local and (not release or release["tag"] != args.get("tag")
-                              or release["accountId"] != args.get("accountId")):
-                raise ValueError("Аккаунт или релиз изменился. Повторите проверку.")
+                              or release["revision"] != args.get("revision")):
+                raise ValueError("Состав выпуска изменился. Повторите проверку.")
             if kind == "signature":
                 def check_signature():
                     updates.checked_installer(VERSION, release, check_only=True)
-                    return {"tag": release["tag"], "accountId": release["accountId"]}
+                    return {"tag": release["tag"], "revision": release["revision"]}
 
                 self.work(kind, check_signature)
                 return
@@ -1254,7 +1197,7 @@ class Manager(QObject):
                 self.work(kind, download)
                 return
 
-            target=(VERSION if local else release["tag"],None if local else release["accountId"],updates.installed())
+            target=(VERSION if local else release["tag"],None if local else release["revision"],updates.installed())
             auto=bool(target[2]) and self.library.preferences().get("closeOnUpdate") is True
             if kind == "updatePlan":
                 if not auto:
@@ -1304,13 +1247,6 @@ class Manager(QObject):
         self.active = False
         for timer in (self.periodic, self.settle, self.watcher, self.browser_settle):
             timer.stop()
-        proc = self.login
-        if proc:
-            self.login = None
-            proc.terminate()
-            if not proc.waitForFinished(1800):
-                proc.kill()
-                proc.waitForFinished(1000)
         self.pool.clear()
         self.pool.waitForDone()
         self.meter.close()

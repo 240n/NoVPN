@@ -20,7 +20,6 @@ mkdir -p /tmp/kit /run/user/1000
 cd /tmp/kit
 cp /installer NoVPN-Linux.sh
 cp /preview NoVPN-Desktop.sh
-if [ -d /support ]; then cp -r /support .; fi
 tag=$(bash NoVPN-Linux.sh --version | cut -d' ' -f2)
 if [[ -e /publisher-proof ]]; then
     cp /publisher-proof NoVPN-Linux.sh.sig
@@ -120,8 +119,7 @@ maintenance.repair(tag,kit,pin)
 clean()
 integrity.INDEX.write_bytes(b'{"broken":true}')
 integrity.CACHE.write_bytes(b"wrong")
-if (Path.cwd()/"support/gh").exists():
-    (lib/"gh").unlink()
+assert not any((lib/name).exists() for name in ("gh", "GitHub-CLI-LICENSE.txt", "support.installed"))
 status=integrity.check(kit,pin)
 assert status["repairable"] and status["signed"],status
 maintenance.repair(tag,kit,pin)

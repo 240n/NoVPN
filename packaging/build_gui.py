@@ -43,6 +43,7 @@ FILES = [
         "rules.py",
         "library.py",
         "updates.py",
+        "release_http.py",
         "update_exit.py",
         "monitor.py",
         "Main.qml",

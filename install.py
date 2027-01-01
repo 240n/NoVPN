@@ -22,7 +22,8 @@ OLD_TIMER = Path("/etc/systemd/system/novpn-maintain.timer")
 # included in the same backup and rollback as the native executables.
 RETIRED = tuple(
     Path("/usr/local/lib/novpn") / name
-    for name in ("novpn-bpf", "network.py", "traffic.py", "game_state.py", "torrent.py")
+    for name in ("novpn-bpf", "network.py", "traffic.py", "game_state.py", "torrent.py",
+                 "gh", "GitHub-CLI-LICENSE.txt", "support.installed")
 )
 # Source checkout and extracted installer both carry the same selector.
 sys.path.insert(0, str(SRC / "lib"))
@@ -98,13 +99,6 @@ def payload(name, existing=None, manual=False, existing_dns=None):
             raise ValueError("Подпись относится к другому составу сборки.")
         files[integrity.CACHE] = (block, 0o644)
         files[integrity.SIGNATURE] = (signature, 0o644)
-    support = os.environ.get("NOVPN_GITHUB_SUPPORT")
-    if support:
-        for component in updates.SUPPORT:
-            dest = integrity.LIB / component
-            files[dest] = (updates.support_file(Path(support), component), 0o755 if component == "gh" else 0o644)
-    if support or (not building and any((integrity.LIB / name).is_file() for name in updates.SUPPORT)):
-        files[integrity.LIB / "support.installed"] = (b"1\n", 0o644)
     return files
 
 
