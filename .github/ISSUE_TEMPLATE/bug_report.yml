@@ -1,0 +1,29 @@
+name: Сообщить об ошибке
+description: Помогите воспроизвести проблему в NoVPN.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Всё, что вы здесь отправите, будет видно всем. Уберите IP-адреса, имена пользователей и компьютеров. Не прикладывайте профили VPN, ссылки подписки, ключи, токены и полные журналы.
+  - type: input
+    id: environment
+    attributes:
+      label: Версия NoVPN и система
+      description: Укажите версию приложения, дистрибутив и, если знаете, версию ядра Linux.
+      placeholder: NoVPN 2.5.1, Arch Linux, KDE Plasma
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      description: Опишите шаги по порядку. Для проблем с подключением укажите приложение, режим маршрутизации, состояние VPN и настройку DNS.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что ожидали и что произошло
+      description: Укажите, повторяется ли ошибка. При необходимости добавьте короткий обезличенный фрагмент сообщения.
+    validations:
+      required: true
