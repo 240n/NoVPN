@@ -451,7 +451,7 @@ ApplicationWindow {
         "Сетевой адаптер и исключения для доменов.",
         "Наборы правил для работы и игр, перенос и восстановление настроек.",
         "События NoVPN на этом компьютере.",
-        "Стабильные версии из закрытого репозитория 240n/NoVPN.",
+        "Перед установкой NoVPN проверяет подпись издателя.",
         "Проверка целостности, восстановление и удаление программы.",
         joyHint,
         "Маршруты Steam и поведение приложений при обновлении NoVPN."
@@ -3399,7 +3399,7 @@ ApplicationWindow {
                     }
                     Btn {
                         id: showNotes; visible: !!release.notes; checkable: true; flatStyle: true
-                        text: checked ? "Скрыть описание" : "Что изменилось"
+                        text: checked ? "Скрыть описание" : "Что изменилось в "+(release.tag || "")
                     }
                     Body { visible: showNotes.checked && !!release.notes; text: release.notes || "" }
                 }

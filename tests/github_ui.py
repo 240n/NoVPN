@@ -68,6 +68,7 @@ def exercise(w):
     click("nav-7")
     assert not item("downloadZip") and not item("githubLogin") and not item("githubAccount")
     assert "Вход не требуется" in item("updateSource").property("text")
+    assert "подпись издателя" in prop("hints")[7] and "закрыт" not in prop("hints")[7]
     backend = QQmlEngine.contextForObject(w).contextProperty("backend")
     assert not backend.periodic.isActive()
     assert not item("periodicUpdates").isEnabled()

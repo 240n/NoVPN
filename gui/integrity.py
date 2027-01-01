@@ -285,8 +285,9 @@ def check(portable=None, pin=""):
         if problem := fixed_issue(Path(name), meta):
             errors.append(dict(title=name, value=problem, detail="Файл программы", ok=False))
     needs_support = any(Path(e["title"]).name in LEGACY_SUPPORT for e in errors)
-    available = True
-    if needs_support:
+    # A local inventory can report missing legacy files without a verified ZIP.
+    available = package is not None
+    if needs_support and available:
         try:
             for name in LEGACY_SUPPORT:
                 legacy_support_file(package, name)

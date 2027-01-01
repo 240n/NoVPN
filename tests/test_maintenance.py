@@ -76,6 +76,33 @@ class InventoryTests(unittest.TestCase):
                 maintenance.repair(self.version)
             admin.assert_not_called()
 
+    def test_missing_legacy_support_and_unverified_kit_keep_read_only_inventory(self):
+        tag = "v2.5.1"
+        (self.directory / "support.installed").write_bytes(b"1\n")
+        with patch.object(integrity, "LIB", self.directory), \
+                patch.object(integrity, "installed_tag", return_value=tag), \
+                patch.object(integrity, "kit_for", side_effect=updates.SignatureError("bad proof")), \
+                patch.object(integrity, "settings_issues", return_value=[]), \
+                patch.object(maintenance, "_admin") as admin:
+            files = {path: (path.name.encode(), mode) for path, mode in integrity.layout().values()}
+            index = integrity.make_index(tag, files)
+            for name in integrity.LEGACY_SUPPORT:
+                missing = self.directory / name
+                with self.subTest(name=name), \
+                        patch.object(integrity, "regular", return_value=index) as read, \
+                        patch.object(integrity, "fixed_issue",
+                                     side_effect=lambda path, _: "Отсутствует" if path == missing else ""):
+                    status = integrity.check()
+                    read.assert_called_once_with(integrity.INDEX, 65536, owner=0)
+                    self.assertEqual([row["title"] for row in status["rows"]], [str(missing)])
+                    self.assertTrue(status["needsSupport"])
+                    self.assertFalse(status["signed"] or status["repairable"])
+                    self.assertIn("bad proof", status["warning"])
+                    self.assertIn("ZIP", status["warning"])
+                    with self.assertRaises(ValueError):
+                        maintenance.repair(tag)
+            admin.assert_not_called()
+
     def test_damaged_user_configuration_is_distinct(self):
         values = {integrity.CONFIG: b"NOVPN_IFACE=lan0\n",
                   integrity.DNS: b"no-resolv\nlisten-address=127.0.0.55\nserver=1.1.1.1@lan0\n"}
