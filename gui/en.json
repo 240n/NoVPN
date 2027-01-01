@@ -10,6 +10,7 @@
   "   ·   Напрямую ": "   ·   Direct ",
   "   ·   Нет подтверждённого ответа": "   ·   No verified response",
   "   ·   Проверка серверов напрямую по HTTPS. Время включает проверку сертификата и ответ.": "   ·   Servers checked directly over HTTPS. Times include certificate verification and the response.",
+  "   ·   Процессов в общей группе  ": "   ·   Processes in shared group  ",
   "   ·   Процессов игры  ": "   ·   Game processes  ",
   "  ·  DNS системы": "  ·  system DNS",
   "  ·  потери {}%": "  ·  {}% loss",

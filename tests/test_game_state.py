@@ -196,3 +196,99 @@ class GameState(unittest.TestCase):
         self.assertTrue(gs.describe(row, self.uid)["shared"])
         rows, _ = monitor.session_rows(self.uid, self.snapshot())
         self.assertFalse(rows["novpn-1.scope"]["appid"])
+
+    def test_steam_wrapper_and_game_use_one_card_and_one_meter(self):
+        f = self.f
+        client = "app.slice/app-steam@example.service"
+        game = "app.slice/app-app381210.slice/app-steam-app381210-50.scope"
+        f.process(client, 40, "steam", start=100)
+        f.process(client, 41, "steamwebhelper", parent=40, start=101)
+        f.process(client, 42, "bgmod", parent=40, start=102)
+        f.process(game, 50, "reaper", parent=42, start=110)
+        f.process(game, 51, "game.exe", parent=50, start=111)
+        chain = "40:100:steam,42:102:process"
+        helper = (f"{client}\t{(f.base / client).stat().st_ino}\t381210\tvpn\t?\tparent\t"
+                  f"steam-log\tshared\t23\t{chain}\n")
+        title = (f"{game}\t{(f.base / game).stat().st_ino}\t381210\tvpn\tvpn\tparent\t"
+                 f"scope\tsystem\t16\t{chain},50:110:process,51:111:wine\n")
+        key = gs.scope_key(game)
+
+        def sample(t):
+            return dict(time=t, generation="nft", iface="lan", devices=["tun0"],
+                        values={key: dict(rx=t * 2048, tx=t * 1024, wan=t * 1024)})
+
+        for records in (title + helper, helper + title):
+            with self.subTest(helper_first=records.startswith(helper)):
+                f.detail.write_text("v21\tevents\tok\n" + records)
+                self.assertEqual(len(self.snapshot()["rows"]), 2)
+                meter = monitor.LiveMeter()
+                self.addCleanup(meter.close)
+                meter.uid = self.uid
+                with patch.object(meter, "full", return_value=sample(1)):
+                    first = meter.poll()
+                self.assertEqual(len(first["launches"]), 1)
+                self.assertEqual(first["launches"][0]["device"], "")
+                result = meter.update(sample(2))
+                self.assertEqual(list(meter.rows), [key])
+                self.assertEqual(result["history"][-1], [2048, 1024])
+                card, = result["launches"]
+                self.assertEqual((card["key"], card["count"], card["device"]), (key, 16, "lan"))
+                self.assertTrue(card["graph"])
+                self.assertFalse(card["issue"])
+                self.assertIn("bgmod (42)", card["chain"])
+                self.assertIn("game.exe (51)", card["chain"])
+                self.assertEqual(set(traffic.scopes(self.uid)), {key})
+
+                # The shared group must be visible again if it is the only evidence.
+                f.detail.write_text("v21\tevents\tok\n" + helper)
+                meter.last_scan = 0
+                with patch.object(meter, "full", return_value=sample(3)):
+                    alone, = meter.poll()["launches"]
+                self.assertEqual(alone["group"], client)
+                self.assertTrue(alone["issue"])
+                self.assertFalse(alone["graph"])
+                self.assertEqual(alone["device"], "")
+
+
+class SteamCards(unittest.TestCase):
+    def setUp(self):
+        chain = [("40", "100", "steam"), ("42", "110", "process")]
+        self.helper = dict(appid="42", ino=1, path="app.slice/steam.service", status="shared",
+                           evidence="steam-log", wanted="vpn", mode="?", chain=chain)
+        self.game = dict(self.helper, ino=2, path="app.slice/app-steam-app42-50.scope",
+                         status="system", mode="vpn", evidence="scope",
+                         chain=chain + [("50", "120", "wine")])
+
+    def test_independent_launches_and_real_warnings_survive(self):
+        for change in (
+            dict(appid="99"), dict(appid=""), dict(chain=[]),
+            dict(chain=[("40", "100", "steam")]),
+            dict(chain=[("40", "100", "steam"), ("42", "900", "process")]),
+            dict(chain=[("20", "90", "steam"), ("42", "110", "process")]),
+            dict(chain=self.game["chain"]), dict(ino=2), dict(wanted="direct"),
+            dict(status="inherited", mode="direct"), dict(status="conflict"),
+            dict(status="error"), dict(status="unconfirmed"), dict(status="limited"),
+            dict(mode="direct"), dict(evidence="scope"),
+        ):
+            with self.subTest(change=change):
+                rows = [dict(self.helper, **change), self.game]
+                self.assertEqual(monitor.launch_rows(rows), rows)
+        for change in (dict(status="error"), dict(status="limited"), dict(status="shared"),
+                       dict(mode="direct"), dict(chain=[]), dict(appid="")):
+            with self.subTest(change=change):
+                rows = [self.helper, dict(self.game, **change)]
+                self.assertEqual(monitor.launch_rows(rows), rows)
+
+    def test_two_instances_of_the_same_game_keep_independent_cards(self):
+        second = dict(self.game, ino=3, path="app.slice/app-steam-app42-51.scope",
+                      chain=self.helper["chain"] + [("51", "140", "wine")])
+        rows = [self.game, self.helper, second]
+        self.assertEqual(monitor.launch_rows(rows), [self.game, second])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(self.helper["status"], "shared")
+
+    def test_direct_game_and_other_launchers(self):
+        parent = dict(self.helper, evidence="appid", wanted="direct")
+        for status in ("marked", "nft-only"):
+            child = dict(self.game, mode="direct", wanted="direct", status=status)
+            self.assertEqual(monitor.launch_rows([parent, child]), [child])

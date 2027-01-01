@@ -1987,8 +1987,11 @@ ApplicationWindow {
                             ColumnLayout {
                                 spacing: 4; Layout.fillWidth: true; Layout.preferredWidth: 1
                                 Heading { text: launchCard.game.appid ? launchCard.game.title : win.caption(launchCard.game.title) }
-                                Txt { font.pixelSize: 12; color: win.sub; Layout.fillWidth: true
-                                    text: "AppID "+(launchCard.game.appid || win.caption("не определён"))+win.caption("   ·   Процессов игры  ")+launchCard.game.count }
+                                Txt { objectName: "gameCount-"+launchCard.game.appid
+                                    readonly property bool wholeGroup: launchCard.game.shared && !launchCard.game.isolated && launchCard.game.mode==="?"
+                                    font.pixelSize: 12; color: win.sub; Layout.fillWidth: true
+                                    text: "AppID "+(launchCard.game.appid || win.caption("не определён"))+
+                                          (wholeGroup ? win.caption("   ·   Процессов в общей группе  ") : win.caption("   ·   Процессов игры  "))+launchCard.game.count }
                             }
                             Btn { objectName: "gameGraph-"+launchCard.game.appid; visible: !!launchCard.game.graph
                                 text: win.caption("График"); symbol: symbols[2]; onClicked: { scope=launchCard.game.key; launchView=false } }
@@ -2018,7 +2021,7 @@ ApplicationWindow {
                             message: win.caption(launchCard.game.status) + (launchCard.game.wanted!==launchCard.game.route ? win.caption(" Выбрано «")+win.caption(launchCard.game.wanted)+win.caption("».") : "")
                         }
                         Divider {}
-                        Body { text: win.caption("Распознавание  ·  ")+launchCard.game.evidence }
+                        Body { text: win.caption("Распознавание  ·  ")+win.caption(launchCard.game.evidence) }
                         Body { visible: !!launchCard.game.chain; text: launchCard.game.chain; color: win.ink; font.weight: Font.Medium }
                         Body { text: launchCard.game.group; font.pixelSize: 12; wrapMode: Text.WrapAnywhere }
                     }

@@ -80,6 +80,16 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(len(out["launches"]),1)
         self.assertEqual(out["launches"][0]["device"],"labWan")
 
+    def test_host_helper_matching_does_not_cross_a_session_boundary(self):
+        chain = [("40", "100", "steam"), ("42", "110", "process")]
+        helper = dict(appid="42", ino=1, path="app.slice/steam.service", status="shared",
+                      evidence="steam-log", wanted="vpn", mode="?", chain=chain)
+        game = dict(helper, ino=2, path="app.slice/app-steam-app42-50.scope", status="system",
+                    mode="vpn", evidence="scope", chain=chain + [("50", "120", "wine")])
+        for rows in ([dict(helper, path=group("client")), game],
+                     [helper, dict(game, path=group("direct") + "/app-42")]):
+            self.assertEqual(ui.launch_rows(rows), rows)
+
     def test_loss_and_recovery(self):
         self.feed()
         self.feed(PAYLOAD.replace(b"2 1 0 0",b"33 8 0 0"))
