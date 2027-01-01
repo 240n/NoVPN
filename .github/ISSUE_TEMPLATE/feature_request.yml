@@ -1,0 +1,20 @@
+name: Предложить улучшение
+description: Расскажите, какая задача пока решается неудобно.
+body:
+  - type: markdown
+    attributes:
+      value: Публикуйте только обезличенные примеры без адресов, подписок VPN и других данных подключения.
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Что вы хотите сделать
+      description: Приведите пример из своей работы с NoVPN. Что приходится делать сейчас?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Какой результат вам нужен
+      description: Опишите, по каким признакам вы поймёте, что задача решена.
+    validations:
+      required: true
