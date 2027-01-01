@@ -239,6 +239,29 @@ def runtime_layout(user_command, wait):
             link.unlink()
 
 
+def cache_path_mtu(ip, wait):
+    """Make the isolated router report a smaller MTU on a marked path."""
+    dst = "198.51.100.149"
+    ip("-n", "lab", "link", "add", "narrow", "type", "dummy")
+    try:
+        ip("-n", "lab", "link", "set", "narrow", "mtu", "1492", "up")
+        ip("-n", "lab", "route", "add", dst, "dev", "narrow")
+        ip("netns", "exec", "lab", PY, "-c", "open('/proc/sys/net/ipv4/ip_forward','w').write('1')")
+        with socket.socket(type=socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x2024)
+            sock.setsockopt(socket.IPPROTO_IP, 10, 2)  # IP_MTU_DISCOVER = IP_PMTUDISC_DO
+            sock.connect((dst, 6000))
+            assert sock.getsockname()[0] == WAN
+            sock.send(bytes(1472))  # 1500 bytes with IP and UDP headers
+            wait(lambda: sock.getsockopt(socket.IPPROTO_IP, 14) == 1492, 4)  # IP_MTU
+        route = sp.check_output(["ip", "route", "get", dst, "mark", "0x2024"], text=True)
+        assert "dev labWan " in route and "mtu 1492" in route, route
+        print("PASS kernel learned PMTU 1492 on the direct path", flush=True)
+    finally:
+        ip("netns", "exec", "lab", PY, "-c", "open('/proc/sys/net/ipv4/ip_forward','w').write('0')")
+        ip("-n", "lab", "link", "del", "narrow")
+
+
 def add_vpn(ip):
     # Main-table traffic destined to the same test server now has a second
     # path. Table 100 remains on labWan. No host routing or external packets.

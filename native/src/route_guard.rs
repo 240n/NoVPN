@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
 const MAX_INPUT: u64 = 256 * 1024;
+pub(crate) const TLS_PEERS: &str = "1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2";
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
@@ -56,6 +57,9 @@ table inet novpn {{
     set uplink {{ type ifname; }}
     set via4 {{ type ipv4_addr; flags interval; auto-merge; }}
     set via6 {{ type ipv6_addr; flags interval; auto-merge; }}
+    # A link loss can flush masquerade state before a late DoT FIN arrives.
+    # Its kernel RST then has neither a socket nor the original conntrack mark.
+    set direct_dot {{ type ipv4_addr . inet_service . ipv4_addr; flags dynamic,timeout; timeout 5m; gc-interval 30s; size 4096; }}
     chain output {{
         type route hook output priority mangle - 10; policy accept;
         meta mark 0x4a420004-0x4a420007 return
@@ -89,12 +93,14 @@ table inet novpn {{
     }}
     chain direct_mss {{
         meta mark {mark:#x} tcp flags syn tcp option maxseg size set rt mtu
+        tcp dport 853 meta mark {mark:#x} ip daddr {{ {TLS_PEERS} }} update @direct_dot {{ ip saddr . tcp sport . ip daddr }}
     }}
     chain mss_post {{
         type filter hook postrouting priority mangle; policy accept;
         oifname @uplink goto direct_mss
         meta mark {mark:#x} goto direct_guard
         ct mark {mark:#x} goto direct_guard
+        tcp dport 853 tcp flags & rst == rst ct state invalid meta mark 0 ip saddr . tcp sport . ip daddr @direct_dot counter drop
     }}
 }}
 "#
@@ -146,7 +152,24 @@ mod tests {
         assert!(s.contains("ct mark 0x2024 goto direct_guard"));
         assert!(s.contains("via4 { 2.21.0.0/16 }") && s.contains("via6 { 2001:db8::1/128 }"));
         assert!(s.contains("ip6 daddr @via6 return\n        counter drop"));
-        assert_eq!(s.matches("drop").count(), 2);
+        assert_eq!(s.matches("drop").count(), 3);
+    }
+
+    #[test]
+    fn late_dns_resets_are_limited_to_known_direct_flows_off_uplink() {
+        let s = transaction("create", "0x9999", "wan0", "").unwrap();
+        let key = "ip saddr . tcp sport . ip daddr";
+        assert!(s.contains("flags dynamic,timeout; timeout 5m; gc-interval 30s; size 4096;"));
+        assert!(s.contains(&format!(
+            "tcp dport 853 meta mark 0x9999 ip daddr {{ {TLS_PEERS} }} update @direct_dot {{ {key} }}"
+        )));
+        let post = s.split_once("chain mss_post {").unwrap().1;
+        let reset = post.find(&format!(
+            "tcp dport 853 tcp flags & rst == rst ct state invalid meta mark 0 {key} @direct_dot counter drop"
+        )).unwrap();
+        assert!(post.find("oifname @uplink goto direct_mss").unwrap() < reset);
+        let update = transaction("update", "0x9999", "wan1", "").unwrap();
+        assert!(!update.contains("direct_dot"));
     }
 
     #[test]

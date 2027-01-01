@@ -110,7 +110,9 @@ fn isolated_kernel_policy() {
     ip("-4 rule del priority 1002 fwmark 0x2024 type unreachable protocol 242");
     reconcile_rules(&mut nl, &p, Some(&nets)).unwrap();
     assert!(ip("-4 rule").contains("unreachable"));
-    ip("-4 route add 198.51.100.1 dev lab0 table 100");
+    // A configured host route with an MTU is still foreign, even if its
+    // prefix and MTU match a cached path discovered during a download.
+    ip("-4 route add 198.51.100.1 dev lab0 table 100 mtu 1492");
     assert!(Routes::snapshot(&mut nl, &p, false).is_err());
     reconcile_rules(&mut nl, &p, None).unwrap();
     Routes::snapshot(&mut nl, &p, true)

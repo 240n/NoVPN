@@ -206,6 +206,9 @@ def full(user_command, ip, wait, service, apps,split=False):
         def session(*args):
             return sp.check_output(user_command(NOVPN, "--apps", *args), timeout=10, text=True)
         assert f"direct\t{APP}\n" in session("list")
+        route_guest.cache_path_mtu(ip, wait)
+        assert f"strict\t{STRICT}\n" in session("verify")
+        print("PASS executable rules verified with cached PMTU", flush=True)
         run(PY, "editor")
         with sp.Popen(command(APP, "takeover"), stdin=sp.PIPE, stdout=sp.PIPE, text=True) as hold:
             assert select.select([hold.stdout], [], [], 8)[0] and hold.stdout.readline().strip() == "READY"

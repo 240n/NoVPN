@@ -107,14 +107,15 @@ impl Table {
             && self.chains.contains("session")
             && self.sets.contains("via4")
             && self.sets.contains("via6")
+            && self.sets.contains("direct_dot")
             && !self.uplinks.is_empty()
             && [
                 ("output", 4),
                 ("local_classify", 2),
                 ("nat_post", 1),
-                ("mss_post", 3),
+                ("mss_post", 4),
                 ("direct_guard", 6),
-                ("direct_mss", 1),
+                ("direct_mss", 2),
             ]
             .iter()
             .all(|(chain, n)| self.count(chain) >= *n)
@@ -288,12 +289,21 @@ mod tests {
             ("output", 4),
             ("local_classify", 2),
             ("nat_post", 1),
-            ("mss_post", 3),
+            ("mss_post", 4),
             ("direct_guard", 6),
-            ("direct_mss", 1),
+            ("direct_mss", 2),
         ] {
             t.counts.insert(c.into(), n);
         }
+        assert!(!t.healthy());
+        t.sets.insert("direct_dot".into());
+        assert!(t.healthy());
+        t.counts.insert("mss_post".into(), 3);
+        assert!(!t.healthy());
+        t.counts.insert("mss_post".into(), 4);
+        t.counts.insert("direct_mss".into(), 1);
+        assert!(!t.healthy());
+        t.counts.insert("direct_mss".into(), 2);
         assert!(t.healthy());
         t.counts.insert("output".into(), 3);
         assert!(!t.healthy());
