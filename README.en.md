@@ -14,13 +14,11 @@ NoVPN works with your existing VPN. It does not provide a tunnel or a VPN subscr
 
 ## Download and install
 
-**[Download NoVPN 2.6.0 for Linux x86_64 (ZIP)](https://github.com/240n/NoVPN/releases/download/v2.6.0/NoVPN-v2.6.0-linux-x86_64.zip)**
+**[Download NoVPN 2.6.1 for Linux x86_64 (ZIP)](https://github.com/240n/NoVPN/releases/download/v2.6.1/NoVPN-v2.6.1-linux-x86_64.zip)**
 
 The ZIP contains the installer, its signature, the desktop manager, the Rust check tool, checksums and the license. No GitHub account is required. The AUR link above opens a search. **The `novpn-desktop` package has not been published in AUR.**
 
-> **Language availability**
->
-> The linked 2.6.0 release has a Russian interface. This guide also covers the English interface in the 2.6.1 development branch. See [Language and project links](#language-and-project-links) for the switch.
+Choose English or Russian in [Settings → Interface language](#language-and-project-links). The window, tray menu and notifications follow your choice.
 
 1. Extract the **entire** ZIP. Open a terminal in the folder containing `NoVPN-Linux.sh`. In KDE Dolphin, right-click an empty area in the folder and choose **Open Terminal Here**.
 2. Close your games. Fully quit Steam, torrent clients and other apps with routing rules, including their tray icons. Installing or updating restarts networking and DNS services and may interrupt connections.
@@ -32,7 +30,7 @@ bash NoVPN-Linux.sh --with-desktop
 
 Check the proposed adapter and any missing packages, then confirm installation and authorize the system prompt. If an older manager is still in your tray, choose **Quit** (`Выйти`). Open **NoVPN** from the application menu.
 
-**Upgrading from 2.5.1 or earlier?** If your old manager asks for GitHub sign-in, install 2.6.0 from this ZIP over your current version. Keep your rules and settings. Subsequent [updates](#updates-and-backups) work without signing in.
+**Upgrading from 2.5.1 or earlier?** If your old manager asks for GitHub sign-in, install 2.6.1 from this ZIP over your current version. Keep your rules and settings. Subsequent [updates](#updates-and-backups) work without signing in.
 
 <details>
 <summary>Before you install</summary>
@@ -656,11 +654,11 @@ The manager checks signatures locally using OpenSSH. The publisher's Ed25519 fin
 
 Since 2.2.4, the manager includes the publisher key. If an administrator sets `/etc/novpn-release-signers`, **only that list** is trusted. An invalid signature, missing signature or permission problem blocks the action. Signing in again cannot repair a signature error. Stop and contact the publisher if verification fails.
 
-For a system with an independently verified signer list, run this in the extracted 2.6.0 folder. Match the namespace to the exact version when checking a different release.
+For a system with an independently verified signer list, run this in the extracted 2.6.1 folder. Match the namespace to the exact version when checking a different release.
 
 ```bash
 ssh-keygen -Y verify -f /etc/novpn-release-signers -I novpn \
-  -n novpn-linux-v2.6.0 -s NoVPN-Linux.sh.sig < NoVPN-Linux.sh
+  -n novpn-linux-v2.6.1 -s NoVPN-Linux.sh.sig < NoVPN-Linux.sh
 ```
 
 An administrator-supplied signer entry uses the form `novpn namespaces="novpn-linux-v*" ssh-ed25519 PUBLIC_KEY_DATA`. Use the public key from the verified `.pub` file. The ZIP uses its own `-zip` namespace and detached `.zip.sig`.
@@ -890,4 +888,4 @@ python3 packaging/bundle.py --require-signature
 python3 packaging/sign_release.py "dist/NoVPN-$(cat VERSION)-linux-x86_64.zip" --key "$SIGNING_KEY"
 ```
 
-[OpenSSH](https://man.openbsd.org/ssh-keygen.1) verifies the installer and ZIP in different versioned namespaces, such as `novpn-linux-v2.6.0` and `novpn-linux-v2.6.0-zip`. A release contains the ZIP, its detached signature, the three shell files, `SHA256SUMS` and `NoVPN-Linux.sh.sig`. Packaging and testing do not upload a release.
+[OpenSSH](https://man.openbsd.org/ssh-keygen.1) verifies the installer and ZIP in different versioned namespaces, such as `novpn-linux-v2.6.1` and `novpn-linux-v2.6.1-zip`. A release contains the ZIP, its detached signature, the three shell files, `SHA256SUMS` and `NoVPN-Linux.sh.sig`. Packaging and testing do not upload a release.
