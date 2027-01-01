@@ -134,6 +134,13 @@ def exercise(w):
         assert w.property("page") == 4 and not w.property("dirty")
         w.resize(930, 640)
         QTest.qWait(120)
+        viewport = control("networkScroll")
+        toggle = control("adapterDnsSwitch")
+        # A point inside the window can still lie under the fixed Apply bar.
+        top = toggle.mapToItem(viewport, QPointF(0, 0)).y()
+        assert 0 <= top and top + toggle.height() <= viewport.height(), (top, viewport.height())
+        assert not changes and not w.property("dirty")
+        print("PASS privacy action reveals the DNS switch above the footer")
         assert not ui.find(w.contentItem(), "dnsTlsSwitch")
         assert not ui.find(w.contentItem(), "dnsSettings")
         backend = QQmlEngine.contextForObject(w).contextProperty("backend")
