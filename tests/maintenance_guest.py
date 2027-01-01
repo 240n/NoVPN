@@ -13,6 +13,7 @@ def verify(user_command, ip, service):
     units = ["novpn-network.service", "novpn-route.service", "novpn-dns.service", "novpn-mark@1000.service",
              "novpn-steam@1000.service", "novpn-traffic@1000.socket", "novpn-torrent@1000.socket"]
     service("enable", *units)
+    assert Path("/sys/fs/bpf/novpn_local_1000").exists()
     service("--global", "enable", "novpn-anchor.service")
     ip("rule", "add", "priority", "8765", "fwmark", "0x7788", "lookup", "156")
     sp.run(["nft-real", "add", "table", "inet", "unrelated"], check=True)
@@ -56,6 +57,7 @@ def verify(user_command, ip, service):
         assert sp.run(["systemctl","is-active","--quiet",unit]).returncode != 0,unit
     assert not Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/novpn.slice/novpn-systemdns.slice/novpn-anchor.service").exists()
     assert not Path("/sys/fs/bpf/novpn-1000").exists()
+    assert not Path("/sys/fs/bpf/novpn_local_1000").exists()
     assert not Path("/run/novpn/dns.conf").exists()
     assert not Path("/run/novpn/policy.json").exists()
     assert not Path("/etc/novpn.conf").exists() and not Path("/etc/novpn-dns.conf").exists()

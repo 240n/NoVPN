@@ -112,7 +112,9 @@ def server():
                                 destination="198.51.100.40"
                                 record("tracker-tls")
                         if atyp:a+=bytes.fromhex("c00c000100010000000a0004")+socket.inet_aton(destination)
-                        if b"badreply" in q:a=bytes([a[0]^0xff])+a[1:]
+                        if b"badreply" in q:
+                            record("invalid-answer")
+                            a=bytes([a[0]^0xff])+a[1:]
                         record(ip)
                         tls.sendall(frame(a))
             except (OSError,EOFError):
@@ -147,12 +149,12 @@ def witness():
             with open("/run/witness","a") as out:
                 print(socket.inet_ntoa(head[12:16]),socket.inet_ntoa(head[16:20]),hex(head[33]),"payload",data,file=out)
 
-def query(host="example.com",target=None,tcp=False,raw=False,dev=False):
+def query(host="example.com",target=None,tcp=False,raw=False,dev=False,qtype=1):
     if target is None:
         target=PRIVATE if "nameserver "+PRIVATE+"\n" in Path("/etc/resolv.conf").read_text() else STUB
     data=os.urandom(2)+bytes.fromhex("01000001000000000000")
     for item in host.split("."):data+=bytes([len(item)])+item.encode()
-    data+=bytes.fromhex("0000010001")
+    data+=b"\x00"+struct.pack("!HH",qtype,1)
     with socket.socket(socket.AF_INET6 if ":" in target else socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as so:
         so.settimeout(.45 if dev else 4)
         if dev:so.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"labWan\0")
@@ -293,7 +295,11 @@ def client(kind):
         assert query(target=ns,raw=True)==SITE
         assert socket.gethostbyname("example.com")==SITE
         assert query("private.local",target=ns)=="rcode5"
-        assert query("badreply.example.com",target=ns)=="rcode2"
+        for tcp in (False,True):
+            for qtype in (256,64000,65280):
+                assert query("private.example.com",target=ns,tcp=tcp,qtype=qtype)=="rcode5"
+            assert query("badreply.example.com",target=ns,tcp=tcp)=="rcode2"
+            assert query(target=ns,tcp=tcp)==SITE
         for ip in ("1.1.1.1","1.0.0.1",*FILTERED) + ((STUB,) if strict else ()):
             for typ in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
                 with socket.socket(type=typ) as so:
@@ -663,8 +669,14 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             ctl("restart","novpn-dns.service")
             probe("direct",N)
             probe("strict",N,"--torrent")
+            replies=Path("/run/answers").read_text().splitlines()
+            assert replies.count("invalid-answer")==4 and "private-leak" not in replies
+            assert not set(FILTERED).intersection(replies)
+            print("PASS direct and strict UDP/TCP refused unknown QTYPE, no invalid-answer replay or filtered fallback",flush=True)
             if file_rules:
                 migrate()
+                import runpy
+                runpy.run_path("/bind_guest.py")["verify"](user, ip, run)
                 route_guest.cache_path_mtu(ip, wait)
                 assert "strict\t/usr/bin/qbittorrent" in run(*user(N, "--apps", "verify")).splitlines()
                 before = counts("lab")

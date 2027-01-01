@@ -23,12 +23,15 @@ enum Hook {
     Ingress = 0,
     Egress = 1,
     Create = 2,
+    Bind4 = 8,
+    Bind6 = 9,
     Connect4 = 10,
     Connect6 = 11,
     Send4 = 14,
     Send6 = 15,
     Recv4 = 19,
     Recv6 = 20,
+    Options = 22,
     Peer4 = 29,
     Peer6 = 30,
 }
@@ -36,7 +39,9 @@ enum Hook {
 impl Hook {
     fn program_type(self) -> u32 {
         match self {
-            Hook::Connect4
+            Hook::Bind4
+            | Hook::Bind6
+            | Hook::Connect4
             | Hook::Connect6
             | Hook::Send4
             | Hook::Send6
@@ -45,6 +50,7 @@ impl Hook {
             | Hook::Peer4
             | Hook::Peer6 => 18, // CGROUP_SOCK_ADDR
             Hook::Create => 9,                 // BPF_PROG_TYPE_CGROUP_SOCK
+            Hook::Options => 25,               // BPF_PROG_TYPE_CGROUP_SOCKOPT
             Hook::Ingress | Hook::Egress => 8, // BPF_PROG_TYPE_CGROUP_SKB
         }
     }
@@ -339,6 +345,7 @@ fn mark_then_bind(bind: &Program<6>, ipv6: bool) -> Program<9> {
 }
 
 pub(crate) struct ResolverPeers {
+    pub bind: Vec<[u8; 8]>,
     pub connect: Vec<[u8; 8]>,
     pub send: Vec<[u8; 8]>,
     pub reply: Vec<[u8; 8]>,
@@ -348,11 +355,13 @@ pub(crate) struct ResolverPeers {
 /// all programs referencing its descriptor have been loaded.
 pub(crate) struct WrapperDns {
     pub secure: bool,
+    pub options: Vec<[u8; 8]>,
     pub ingress: Vec<[u8; 8]>,
     pub egress: Vec<[u8; 8]>,
     pub ipv4: ResolverPeers,
     pub ipv6: Option<ResolverPeers>,
     pub _sockets: OwnedFd,
+    pub _local: OwnedFd,
 }
 
 /// Attach all required hooks as a set. No application may start after
@@ -377,12 +386,14 @@ pub fn restrict_device_dns(
             return Err(io::ErrorKind::InvalidInput.into());
         }
         programs.extend([
+            (Hook::Options, load(&dns.options, Hook::Options)?),
             (Hook::Egress, load(&dns.egress, Hook::Egress)?),
             (Hook::Ingress, load(&dns.ingress, Hook::Ingress)?),
         ]);
-        for (peers, connect, send, recv, peer) in [
+        for (peers, bind, connect, send, recv, peer) in [
             (
                 Some(dns.ipv4),
+                Hook::Bind4,
                 Hook::Connect4,
                 Hook::Send4,
                 Hook::Recv4,
@@ -390,6 +401,7 @@ pub fn restrict_device_dns(
             ),
             (
                 dns.ipv6,
+                Hook::Bind6,
                 Hook::Connect6,
                 Hook::Send6,
                 Hook::Recv6,
@@ -398,6 +410,7 @@ pub fn restrict_device_dns(
         ] {
             if let Some(p) = peers {
                 programs.extend([
+                    (bind, load(&p.bind, bind)?),
                     (connect, load(&p.connect, connect)?),
                     (send, load(&p.send, send)?),
                     (recv, load(&p.reply, recv)?),

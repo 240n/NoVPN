@@ -121,6 +121,7 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
         lab.image(root,bins/"novpn-steam-rs",True,extra_tools=tools)
         if app_rules:
             assert resolved and not happ and not start_adapter and not restarts
+            shutil.copyfile(ROOT/"tests/bind_guest.py",root/"bind_guest.py")
             (root/"with-app-rules").touch()
             (root/"etc/novpn-apps").mkdir(mode=0o700)
             (root/"etc/novpn-apps/1000.rules").write_text("")
@@ -204,7 +205,7 @@ def test(d,bins,restarts=0,start_secure=False,resolved=False,start_adapter=False
         out=lab.boot(root,folder,kernel,True,timeout=260 if happ else 195)
         assert not any(x in out for x in ("Exception in thread", "AssertionError", "Traceback (most recent call last)"))
         if app_rules:
-            for text in ("unwrapped DNS over TLS", "unwrapped fourth resolver", "unwrapped fail-closed"):
+            for text in ("strict TCP/UDP binds", "bind snapshot refreshed", "unwrapped DNS over TLS", "unwrapped fourth resolver", "unwrapped fail-closed"):
                 assert "PASS "+text in out, text
         if happ in ("auto","auto-cpu"):
             assert "PASS automatic DNS "+happ in out and "PASS no plain DNS on physical link" in out

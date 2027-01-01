@@ -178,6 +178,10 @@ pub fn protected(client: &Client, adapter: Option<&str>, happ: bool) -> bool {
                 && t.count("split_check") == 4 * usize::from(happ)
                 && t.count("split_target") == 6 * usize::from(happ)
                 && t.sets.contains("dns_outside") == happ
+                && t.sets.contains("dot_paths") == happ
+                && t.count("dot_paths_post") == 2 * usize::from(happ)
+                && t.count("dot_reset") == 2 * usize::from(happ)
+                && t.count("dot_record") == usize::from(happ)
                 && match adapter {
                     Some(dev) => t.count("adapter_fence") == 1 && t.uplinks == [dev],
                     None => !t.chains.contains("adapter_fence"),

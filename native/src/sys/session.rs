@@ -40,7 +40,10 @@ pub fn ready(uid: u32) -> bool {
 pub fn changed(uid: u32, bpf: bool) -> io::Result<bool> {
     match identity(uid) {
         Ok((a, b)) => Ok(read(marker(uid))? != format!("{a} {b}")
-            || (bpf && !socket_mark::status(&group(uid), a, &pin(uid)).is_ok_and(|r| r.is_some()))),
+            || (bpf
+                && (!crate::apps::wrapper_path(uid).try_exists()?
+                    || !socket_mark::status(&group(uid), a, &pin(uid))
+                        .is_ok_and(|r| r.is_some())))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -109,10 +112,12 @@ add rule inet novpn u{uid} socket cgroupv2 level 4 "{rel}" meta mark set {mark} 
         {
             socket_mark::replace(&dir, a, cfg.policy.mark, &file)?;
         }
+        crate::apps::prepare_wrapper(uid)?;
     }
     store(&marker(uid), &format!("{a} {b}\n"), 0o644)
 }
 fn detach_pin(uid: u32) -> io::Result<()> {
+    crate::apps::retire_wrapper(uid)?;
     let file = pin(uid);
     if !file.try_exists()? {
         return Ok(());
@@ -139,13 +144,18 @@ pub fn pins() -> io::Result<Vec<u32>> {
             if let Some(uid) = file?
                 .file_name()
                 .to_str()
-                .and_then(|s| s.strip_prefix("novpn-"))
+                .and_then(|s| {
+                    s.strip_prefix("novpn-")
+                        .or_else(|| s.strip_prefix(crate::apps::WRAPPER))
+                })
                 .and_then(id)
             {
                 ids.push(uid)
             }
         }
     }
+    ids.sort_unstable();
+    ids.dedup();
     Ok(ids)
 }
 pub fn cleanup() -> io::Result<()> {

@@ -2261,7 +2261,11 @@ ApplicationWindow {
                         Btn {
                             objectName: "privacySettings"; text: win.caption("Настроить DNS")
                             enabled: !busy && !tasks.connection
-                            onClicked: { page=4; networkScroll.contentItem.contentY=0 }
+                            onClicked: {
+                                page=4
+                                networkScroll.dnsRequested=true
+                                Qt.callLater(networkScroll.showDns)
+                            }
                         }
                         Btn {
                             objectName: "splitLink"; text: win.caption("Разделение DNS")
@@ -2458,6 +2462,16 @@ ApplicationWindow {
             PageScroll {
                 id: networkScroll; objectName: "networkScroll"
                 visible: page===4
+                property bool dnsRequested: false
+                onVisibleChanged: if (!visible) dnsRequested=false
+                function showDns() {
+                    // The hidden page has no section positions on first use.
+                    if (!dnsRequested || !visible || dnsSection.y <= 0) return
+                    const viewport = contentItem
+                    const top = dnsSection.mapToItem(viewport.contentItem, 0, 0).y
+                    viewport.contentY = Math.max(0, Math.min(top - 12, viewport.contentHeight - viewport.height))
+                    dnsRequested=false
+                }
                 Box {
                     RowLayout {
                         Layout.fillWidth: true; spacing: 14
@@ -2506,7 +2520,8 @@ ApplicationWindow {
                     Body { text: win.caption("Сейчас используется ")+win.caption(net.iface)+win.caption(". Новые соединения получат обновлённый путь. Старым может потребоваться перезапуск приложения.") }
                 }
                 Box {
-                    objectName: "adapterDnsSettings"
+                    id: dnsSection; objectName: "adapterDnsSettings"
+                    onYChanged: if (networkScroll.dnsRequested) Qt.callLater(networkScroll.showDns)
                     RowLayout {
                         Layout.fillWidth: true
                         Heading { text: win.caption("Защищённый DNS") }

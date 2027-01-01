@@ -37,6 +37,10 @@ impl Write for Timed {
         self.stream.set_write_timeout(Some(self.remaining()?))?;
         self.stream.write(buf)
     }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write_vectored(bufs)
+    }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }

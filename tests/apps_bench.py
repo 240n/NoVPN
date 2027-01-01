@@ -144,7 +144,7 @@ def run(user_command, apps, quick=False):
         apps("arm")
         try:
             idle(True, duration)
-            assert len(stats()) == 16 + native
+            assert len(stats()) == 18 + native
             for key in ("auto", "strict"):
                 row = trial(True, key, "paced", paced, True)
                 row["profile"] = "full"
@@ -234,7 +234,7 @@ def churn(user_command, apps, service):
             print("COUNTS AT FAILURE", delta, flush=True)
             raise RuntimeError("Incorrect mark under load")
         if start:
-            assert len(start) == 16 and "nv_witness" not in start
+            assert len(start) == 18 and "nv_witness" not in start
             for name in ("nv_fork", "nv_launch", "nv_create"):
                 assert delta[name][1] >= 512, (name, delta[name])
         show("APP_CHURN", dict(mode=profile, n=512, round=index, wall_ns=int(raw), hooks=delta))

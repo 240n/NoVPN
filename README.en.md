@@ -14,7 +14,7 @@ NoVPN works with your existing VPN. It does not provide a tunnel or a VPN subscr
 
 ## Download and install
 
-**[Download NoVPN 2.6.2 for Linux x86_64 (ZIP)](https://github.com/240n/NoVPN/releases/download/v2.6.2/NoVPN-v2.6.2-linux-x86_64.zip)**
+**[Download NoVPN 2.6.3 for Linux x86_64 (ZIP)](https://github.com/240n/NoVPN/releases/download/v2.6.3/NoVPN-v2.6.3-linux-x86_64.zip)**
 
 The ZIP contains the installer, its signature, the desktop manager, the Rust check tool, checksums and the license. No GitHub account is required. The AUR link above opens a search. **The `novpn-desktop` package has not been published in AUR.**
 
@@ -30,7 +30,7 @@ bash NoVPN-Linux.sh --with-desktop
 
 Check the proposed adapter and any missing packages, then confirm installation and authorize the system prompt. If an older manager is still in your tray, choose **Quit** (`Выйти`). Open **NoVPN** from the application menu.
 
-**Upgrading from 2.5.1 or earlier?** If your old manager asks for GitHub sign-in, install 2.6.2 from this ZIP over your current version. Keep your rules and settings. Subsequent [updates](#updates-and-backups) work without signing in.
+**Upgrading from 2.5.1 or earlier?** If your old manager asks for GitHub sign-in, install 2.6.3 from this ZIP over your current version. Keep your rules and settings. Subsequent [updates](#updates-and-backups) work without signing in.
 
 <details>
 <summary>Before you install</summary>
@@ -347,6 +347,8 @@ Supported native clients include qBittorrent, Transmission GTK/Qt, KTorrent and 
 
 Starting with 2.6.1, `novpn --torrent` supports clients that always query `127.0.0.53:53`. NoVPN routes these UDP and TCP queries directly to `1.1.1.1` or to its own encrypted resolver when encryption is on. Replies retain the original server address, including `::ffff:127.0.0.53` on dual-stack sockets. The system resolver never receives these queries.
 
+Starting with 2.6.3, **Direct only** checks TCP and UDP binds with eBPF. If a client tries every interface, the kernel rejects attempts to bind to a VPN address or any other unselected adapter. It also checks the IPv6 scope ID. Network events refresh the allowed addresses. Executable rules use the new uplink for new sockets. With `novpn --torrent`, restart the client after changing adapters. On kernels that cannot verify a link-local IPv6 scope, this legacy mode rejects binds to `fe80::/10`. After updating, quit the client completely, including its tray process, and reopen it. The check cannot change existing binds.
+
 The service checks the kernel-provided process identity, user and group. Commands and arguments stay on the user side. [Socket binding](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_CGROUP_SOCK/) and [cgroup packet filters](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_CGROUP_SKB/) keep working after the setup service exits. Losing the adapter blocks transfers via another device. Restart the client after moving between Ethernet and Wi-Fi. Loopback proxies and a local web UI may be unreachable.
 
 ```bash
@@ -656,11 +658,11 @@ The manager checks signatures locally using OpenSSH. The publisher's Ed25519 fin
 
 Since 2.2.4, the manager includes the publisher key. If an administrator sets `/etc/novpn-release-signers`, **only that list** is trusted. An invalid signature, missing signature or permission problem blocks the action. Signing in again cannot repair a signature error. Stop and contact the publisher if verification fails.
 
-For a system with an independently verified signer list, run this in the extracted 2.6.2 folder. Match the namespace to the exact version when checking a different release.
+For a system with an independently verified signer list, run this in the extracted 2.6.3 folder. Match the namespace to the exact version when checking a different release.
 
 ```bash
 ssh-keygen -Y verify -f /etc/novpn-release-signers -I novpn \
-  -n novpn-linux-v2.6.2 -s NoVPN-Linux.sh.sig < NoVPN-Linux.sh
+  -n novpn-linux-v2.6.3 -s NoVPN-Linux.sh.sig < NoVPN-Linux.sh
 ```
 
 An administrator-supplied signer entry uses the form `novpn namespaces="novpn-linux-v*" ssh-ed25519 PUBLIC_KEY_DATA`. Use the public key from the verified `.pub` file. The ZIP uses its own `-zip` namespace and detached `.zip.sig`.
@@ -890,4 +892,4 @@ python3 packaging/bundle.py --require-signature
 python3 packaging/sign_release.py "dist/NoVPN-$(cat VERSION)-linux-x86_64.zip" --key "$SIGNING_KEY"
 ```
 
-[OpenSSH](https://man.openbsd.org/ssh-keygen.1) verifies the installer and ZIP in different versioned namespaces, such as `novpn-linux-v2.6.2` and `novpn-linux-v2.6.2-zip`. A release contains the ZIP, its detached signature, the three shell files, `SHA256SUMS` and `NoVPN-Linux.sh.sig`. Packaging and testing do not upload a release.
+[OpenSSH](https://man.openbsd.org/ssh-keygen.1) verifies the installer and ZIP in different versioned namespaces, such as `novpn-linux-v2.6.3` and `novpn-linux-v2.6.3-zip`. A release contains the ZIP, its detached signature, the three shell files, `SHA256SUMS` and `NoVPN-Linux.sh.sig`. Packaging and testing do not upload a release.

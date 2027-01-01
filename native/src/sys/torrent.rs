@@ -149,11 +149,16 @@ fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
             return Err(invalid());
         }
     }
+    // The marker service owns the pin. Serialize its first snapshot with
+    // network refreshes without granting this worker writable system paths.
+    let guard = File::open(crate::network::LOCK)?;
+    guard.lock_shared()?;
     let (cfg, iface, interface) = verified_uplink()?;
     if peer_group(user, pid)? != (dir.clone(), ino) {
         return Err(invalid());
     }
-    let dns = crate::apps::wrapper_dns(interface, cfg.dns_tls)?;
+    let dns = crate::apps::wrapper_dns(user, interface, cfg.dns_tls)?;
+    drop(guard);
     socket_mark::restrict_device_dns(&dir, ino, cfg.policy.mark, interface, Some(dns))?;
     if peer_group(user, pid)? != (dir, ino) || index(&iface)? != interface || read(UPLINK)? != iface
     {

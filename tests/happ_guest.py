@@ -534,8 +534,23 @@ def faults(user,ip,ctl,wait,spawn,up,t,restart):
         no_plain()
     restart("primary")
     assert healthy()
-    assert ask("bad-answer.example")=="rcode2"
-    assert "bad-answer.example" not in seen("lab")
+    for tcp in (False,True):
+        for mark,expected in ((0,TUNNEL),(MARK,DIRECT)):
+            before={ns:seen(ns).count("bad-answer.example") for ns in ("lab","vpn")}
+            # A local refusal does not reserve a TCP slot and closes the
+            # stream after REFUSED. An admitted request keeps its slot.
+            for kind in (256,64000,65280):
+                with opened(tcp=tcp,mark=mark) as s:
+                    assert send(s,"unknown-type.example",kind)=="rcode5"
+                    if tcp:assert s.recv(1)==b""
+            with opened(tcp=tcp,mark=mark) as s:
+                assert send(s,"bad-answer.example")=="rcode2"
+                assert send(s,"example.com")==expected
+            for ns in ("lab","vpn"):
+                names=seen(ns)
+                assert "unknown-type.example" not in names
+                assert names.count("bad-answer.example")==before[ns]+int(ns==("lab" if mark else "vpn"))
+    print("PASS split UDP/TCP refused unknown QTYPE, no invalid-answer replay or route change",flush=True)
     print("PASS broken VPN, TLS hostname, identical exits, missing direct witness, alternate address, bad transaction ID",no_plain(),flush=True)
     restart("stall-vpn")
     busy=[]
@@ -603,6 +618,7 @@ def faults(user,ip,ctl,wait,spawn,up,t,restart):
     wait(healthy)
     cmd("nft-real","flush","chain","inet","novpn_dot","happ_fence")
     wait(lambda:"reject" in cmd("nft-real","list","chain","inet","novpn_dot","happ_fence"))
+    wait(lambda:"update @dot_paths" in cmd("nft-real","list","chain","inet","novpn_dot","dot_record"))
     wait(healthy)
     print("PASS missing redirects, stop/start and automatic repair of each table",no_plain(),flush=True)
     pid=lambda:cmd("systemctl","show",DNS,"--value","-p","MainPID")

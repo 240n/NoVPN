@@ -208,9 +208,9 @@ def verify(g,ip,wait,swap,restart):
                         port+=1
         assert port==25424
         print("PASS 96 DNS queries reusing 24 UDP ports, both directions",g.no_plain(),flush=True)
-    def denied(name):
+    def denied(name,limit=6):
         for tcp in (False,True):
-            g.closed(name,tcp=tcp,limit=6)
+            g.closed(name,tcp=tcp,limit=limit)
             assert g.ask("vk.ru",tcp=tcp)==g.DIRECT
             assert g.ask("marked.example",tcp=tcp,mark=g.MARK)==g.DIRECT
         assert all(name not in g.seen(ns) for ns in ("lab","vpn")),name
@@ -303,19 +303,27 @@ def verify(g,ip,wait,swap,restart):
             # never be routed while metadata is missing or malformed.
             time.sleep(.8)
             saved=REG.read_text()
+            # A dropped UDP probe can outlast the automatic repair. Hold the
+            # guest's network sync lock so TCP sees the same invalid state.
+            # The watcher and resolver stay live. Release before testing repair.
             for case in ("bad-registry", "no-registry", "unsafe-registry", "replaced-registry"):
-                if case=="replaced-registry":
-                    bad=REG.with_suffix(".corrupt")
-                    bad.write_text("invalid\n")
-                    bad.replace(REG)
-                if case=="bad-registry":REG.write_text("bad record\n")
-                if case=="no-registry":REG.unlink()
-                if case=="unsafe-registry":REG.chmod(0o666)
-                assert run(str(g.D),"--dns-tunnel-status")=="unknown"
-                denied(case+".example")
+                with REG.with_name("network.lock").open("a") as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                    if case=="replaced-registry":
+                        bad=REG.with_suffix(".corrupt")
+                        bad.write_text("invalid\n")
+                        bad.replace(REG)
+                    if case=="bad-registry":REG.write_text("bad record\n")
+                    if case=="no-registry":REG.unlink()
+                    if case=="unsafe-registry":REG.chmod(0o666)
+                    assert run(str(g.D),"--dns-tunnel-status")=="unknown"
+                    denied(case+".example",limit=1)
+                    assert run(str(g.D),"--dns-tunnel-status")=="unknown"
                 wait(lambda: REG.is_file() and REG.read_text()==saved
                      and REG.stat().st_mode & 0o777==0o644,5)
                 wait(g.healthy,6)
+                assert g.ask("after-"+case+".example",tcp=True)==g.TUNNEL
+                assert case+".example" not in g.seen("lab")+g.seen("vpn")
             print("PASS automatic registry repair after damage, deletion and mode change",flush=True)
             # Change addresses to force fresh TLS witnesses without a DNS restart.
             for fault in ("wrong-vpn","drop-vpn","same"):
@@ -328,6 +336,17 @@ def verify(g,ip,wait,swap,restart):
             assert pid==run("systemctl","show",g.DNS,"-p","MainPID","--value")
             assert p is None or p.poll() is None
             if custom:
+                # The persistent fence must remember the same tunnel sockets
+                # even if the resolver has to replace its own redirect table.
+                def tracked():
+                    view=json.loads(run("nft-real","-j","list","set","inet","novpn_dot","dot_paths"))
+                    elems=next(r["set"] for r in view["nftables"] if "set" in r)["elem"]
+                    def key(e):
+                        value=e.get("elem",e)
+                        return json.dumps(value.get("val",value),sort_keys=True)
+                    return {key(e) for e in elems}
+                prior_paths=tracked()
+                assert prior_paths
                 # The packet-mark rule can be lost separately. A DNS
                 # question from a marked socket must never reach the VPN.
                 run("nft-real","flush","chain","inet","novpn_dns","direct_intent")
@@ -342,6 +361,7 @@ def verify(g,ip,wait,swap,restart):
                 wait(repaired,10)
                 wait(g.healthy,6)
                 normal()
+                assert prior_paths.issubset(tracked())
                 print("PASS independent marked socket fence and repair",flush=True)
                 for chain,needle in (("split_udp","ct zone set"),("split_reply","ct mark set")):
                     name=f"damaged-{chain.replace('_','-')}.example"

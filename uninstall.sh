@@ -195,8 +195,8 @@ left() { printf 'LEFT %s\n' "$1"; }
 for file in "${files[@]}"; do
     rm -f -- "$file" || left "$file"
 done
-for path in /sys/fs/bpf/novpn-* /sys/fs/bpf/nvsteam/u*-cg*; do
-    if [[ ${path##*/} =~ ^(novpn-[0-9]+|u[0-9]+-cg[0-9]+)$ ]]; then rm -f -- "$path" || left "$path"; fi
+for path in /sys/fs/bpf/novpn-* /sys/fs/bpf/novpn_local_* /sys/fs/bpf/nvsteam/u*-cg*; do
+    if [[ ${path##*/} =~ ^(novpn-[0-9]+|novpn_local_[0-9]+|u[0-9]+-cg[0-9]+)$ ]]; then rm -f -- "$path" || left "$path"; fi
 done
 for path in /run/novpn/{network-event,domains.next,network.lock,domains.json,dns.conf,dns-switch.lock,resolv-direct,resolv-system,iface} \
             /run/novpn/{steam-*,mark-*,traffic-*.sock,torrent-*.sock,.steam-*.tmp}; do

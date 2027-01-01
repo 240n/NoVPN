@@ -70,9 +70,14 @@ fn peer(bytes: &[u8]) -> Option<Ipv4Addr> {
         .filter(|v| measure::public(*v))
 }
 
-pub(crate) fn reflected(tls: &mut dot::Secure, id: u16, deadline: Instant) -> Option<Ipv4Addr> {
-    let answer = dot::exchange(tls, &witness(id).ok()?, deadline).ok()?;
-    peer(&answer)
+pub(crate) fn reflected(
+    tls: &mut dot::Secure,
+    id: u16,
+    deadline: Instant,
+) -> Result<Option<Ipv4Addr>, dot::ExchangeError> {
+    let question = witness(id).map_err(|_| dot::ExchangeError::InvalidPacket)?;
+    let answer = dot::exchange(tls, &question, deadline)?;
+    Ok(peer(&answer))
 }
 
 fn snapshot() -> Option<(String, u32)> {
@@ -161,10 +166,12 @@ fn attempt(
     let id = u16::from_be_bytes(bytes);
     let name = host(mode);
     let query = dns::query(name, id)?;
-    let body = dot::exchange(&mut tls, &query, deadline).map_err(Failure::dns_io)?;
+    let body = dot::exchange(&mut tls, &query, deadline).map_err(dot::ExchangeError::diagnostic)?;
     dns::parse(name, id, &body)?;
     let ms = start.elapsed().as_millis();
-    let result = reflected(&mut tls, id.wrapping_add(1), deadline);
+    let result = reflected(&mut tls, id.wrapping_add(1), deadline)
+        .ok()
+        .flatten();
     if !bound(net, &dev, &SockRef::from(&tls.sock.stream), server)
         || snapshot().as_ref() != Some(baseline)
     {
