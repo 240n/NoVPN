@@ -46,7 +46,7 @@ import network as routing
 import updates
 import update_exit
 from library import BUILTINS, Library, difference, load_backup, network_values, pack
-from monitor import BrowserAlerts, LiveMeter, browser_sample
+from monitor import BrowserAlerts, LiveMeter, browser_sample, launch_rows
 from rules import (
     CATEGORIES,
     NOVPN,
@@ -310,7 +310,7 @@ def game_alerts(entries, old, starting=None, recent=None):
                 messages.append(
                     "Часть запусков Steam не проверена. Откройте «Активность» → «Запуски Steam»."
                 )
-        for row in snapshot["rows"]:
+        for row in launch_rows(snapshot["rows"]):
             # The host observer cannot infer the route inside a split session.
             if route_meter.SESSION.fullmatch(row.get("path", "")) and row.get("status") in ("shared","system","inherited"):
                 continue

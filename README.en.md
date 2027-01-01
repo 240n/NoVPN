@@ -284,6 +284,8 @@ After installation, start **NoVPN** from the menu or run `novpn-manager` as a no
 
 **Steam launches** shows the last observed outgoing interface for up to 30 seconds. A rule, the observed interface and your external IP tell you different things. Without matching packets the interface may be unknown. Open TCP sockets can supply an estimate if counters are unavailable. On 2.0 services, measurements could precede redirection.
 
+In 2.6.2, a launcher helper such as GOverlay’s `bgmod` stays in the game’s process chain. When NoVPN matches the AppID, process chain and start times, it shows one card for that launch. The chart uses the game group’s counters. Two independent launches of the same game still have separate cards.
+
 External tests ask for confirmation. The ping comparison sends six ICMP requests each with `novpn` and `viavpn`. Filtering can cause loss. Latency to the control IP may differ from game latency. The IPv4 comparison makes two HTTPS requests to `ifconfig.me/ip`, which sees both addresses. A local `ip route get` lookup sends no packets to the destination.
 
 ### Categories and profiles

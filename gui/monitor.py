@@ -124,6 +124,41 @@ class BrowserAlerts:
                 yield f"{row['name']} · {row['engine']}. {warning}"
 
 
+def launch_rows(rows):
+    """Keep the game card when a shared Steam launcher is already in its chain.
+
+    Only the presentation and its notifications use this view. The complete
+    observer snapshot remains the source for routing, diagnostics and meters.
+    """
+    helpers = {}
+    for index, row in enumerate(rows):
+        chain = row.get("chain")
+        if (row["status"] == "shared" and row["mode"] == "?" and row["appid"]
+                and row.get("evidence") in ("steam-log", "appid")
+                and chain and chain[0][2] == "steam" and chain[-1][2] != "steam"
+                and not route_meter.SESSION.fullmatch(row["path"])):
+            pid, start, _ = chain[-1]
+            helpers[row["appid"], row["wanted"], pid, start] = index
+    if not helpers:
+        return rows
+
+    hidden = set()
+    for row in rows:
+        if (row["status"] not in ("system", "marked", "nft-only")
+                or row["mode"] != row["wanted"] or not row.get("chain")
+                or route_meter.SESSION.fullmatch(row["path"])):
+            continue
+        # A Steam PID or AppID alone can match several concurrent launches.
+        # Require the entire launcher chain, including kernel start times,
+        # to be a strict prefix of the game in a different live group.
+        chain = row["chain"]
+        for depth, (pid, start, _) in enumerate(chain[:-1], 1):
+            i = helpers.get((row["appid"], row["mode"], pid, start))
+            if i is not None and rows[i]["ino"] != row["ino"] and rows[i]["chain"] == chain[:depth]:
+                hidden.add(i)
+    return [row for i, row in enumerate(rows) if i not in hidden]
+
+
 def session_rows(uid, snapshot=None):
     """Report assigned modes separately from actual output counters."""
     state = dict(re.findall(r"(?m)^(\S+) (direct|vpn)$", read(traffic.RUNTIME / f"steam-{uid}")))
@@ -433,7 +468,8 @@ class LiveMeter:
             self.rows, self.owners = session_rows(self.uid, snapshot)
             self.observer = (snapshot or {}).get("source", "missing")
             self.limited = (snapshot or {}).get("limited", False)
-            self.launches = [game_state.describe(row, self.uid) for row in (snapshot or {}).get("rows", [])]
+            launches = launch_rows((snapshot or {}).get("rows", []))
+            self.launches = [game_state.describe(row, self.uid) for row in launches]
             self.launches = [route_meter.aggregate_game(game) for game in self.launches]
             self.split = route_meter.groups(self.uid, self.launches)
             self.last_scan = time.monotonic()

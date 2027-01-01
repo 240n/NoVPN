@@ -187,6 +187,7 @@ def exercise(w):
     print("Traffic graph, suspension on minimize and group selection passed")
     click("steamLaunches")
     wait(lambda: w.property("launchView"))
+    assert control("gameCount-42").property("text").endswith("Процессов игры  4")
     assert control("device-42").property("text") == "lan"
     click("gameGraph-42")
     wait(lambda: w.property("scope") == "novpn-42.scope" and not w.property("launchView"))

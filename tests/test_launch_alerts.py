@@ -81,6 +81,18 @@ class LaunchNotifications(unittest.TestCase):
         self.assertFalse(self.sample(320))
         self.assertFalse(self.recent)
 
+    def test_no_wrapper_warning_for_confirmed_game_but_real_problems_still_notify(self):
+        chain = [("40", "100", "steam"), ("42", "110", "process")]
+        helper = dict(row(status="shared"), chain=chain, path="app.slice/steam.service",
+                      evidence="steam-log")
+        game = dict(row(ino=12, status="marked", mode="direct"), evidence="scope",
+                    path="app.slice/app-steam-app42-50.scope", chain=chain + [("50", "112", "wine")])
+        self.assertFalse(self.sample(1, helper, game))
+        self.assertEqual(len(self.sample(2, helper)), 1)
+        self.assertFalse(self.sample(3, game, helper))
+        self.assertEqual(len(self.sample(4, dict(helper, status="conflict"), game)), 1)
+        self.assertEqual(len(self.sample(5, helper, dict(game, status="error", mode="?"))), 2)
+
 
 class RestartSafety(unittest.TestCase):
     def test_resume_only_for_matching_tag_and_bounded_page(self):
