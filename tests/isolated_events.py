@@ -95,7 +95,7 @@ def check_reset_capacity():
         return next(row["set"].get("elem", []) for row in doc["nftables"] if "set" in row)
 
     with ExitStack() as sockets:
-        def connect(host, mark=8228, denied=False):
+        def connect(host, mark=8228, denied=False, after_expiry=False):
             af = socket.AF_INET6 if ":" in host else socket.AF_INET
             server = sockets.enter_context(socket.socket(af))
             server.settimeout(1)
@@ -103,11 +103,18 @@ def check_reset_capacity():
             server.listen()
             client = sockets.enter_context(socket.socket(af))
             client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
-            client.settimeout(.4)
+            # Expired entries disappear from listings before the kernel
+            # reclaims their slots. Allow one SYN retry only for recovery.
+            client.settimeout(2.5 if after_expiry else .4)
             try:
                 client.connect(server.getsockname())
             except (TimeoutError, PermissionError):
-                assert denied
+                # A timed-out connect can still retransmit and claim the
+                # single free slot before the recovery probe gets it.
+                client.close()
+                server.close()
+                if not denied:
+                    raise
                 return
             assert not denied, "untracked direct TCP connection admitted"
             peer = sockets.enter_context(server.accept()[0])
@@ -129,7 +136,10 @@ def check_reset_capacity():
             assert time.monotonic() < deadline, "TCP tracking entries did not expire"
             time.sleep(.1)
         for host in hosts:
-            connect(host)
+            client, peer = connect(host, after_expiry=True)
+            client.sendall(b"y")
+            assert peer.recv(1) == b"y"
+            assert len(entries("direct_tcp6" if ":" in host else "direct_tcp4")) == 1
     print("PASS IPv4/IPv6 tracking capacity, active and unmarked traffic, expiry", flush=True)
 
 

@@ -72,13 +72,19 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotEqual(sp.run(bundle + ["--require-signature"], capture_output=True).returncode, 0)
             sp.run(bundle, check=True, capture_output=True)
             name = f"NoVPN-{VERSION}-linux-x86_64"
+            license_text = (ROOT / "LICENSE").read_bytes()
+            for script_name in ("NoVPN-Desktop.sh", "NoVPN-Rust-Check.sh"):
+                with zipfile.ZipFile(dest / script_name) as program:
+                    self.assertEqual(program.read("LICENSE"), license_text)
             with zipfile.ZipFile(dest / (name + ".zip")) as archive:
                 self.assertEqual(sorted(archive.namelist()), sorted(f"{name}/{file}" for file in
-                    ("NoVPN-Linux.sh", "NoVPN-Desktop.sh", "NoVPN-Rust-Check.sh", "SHA256SUMS")))
+                    ("NoVPN-Linux.sh", "NoVPN-Desktop.sh", "NoVPN-Rust-Check.sh", "SHA256SUMS", "LICENSE")))
+                self.assertEqual(archive.read(f"{name}/LICENSE"), license_text)
                 self.assertEqual(data, archive.read(f"{name}/NoVPN-Linux.sh"))
             encoded = data.split(b"<<'NOVPN_PAYLOAD'\n")[1].split(b"\nNOVPN_PAYLOAD\n")[0]
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode="r:gz") as tar:
-                self.assertEqual(len(tar.getmembers()), 67)
+                self.assertEqual(len(tar.getmembers()), 68)
+                self.assertEqual(tar.extractfile("LICENSE").read(), license_text)
                 self.assertIn("gui/release_http.py", tar.getnames())
                 index = tar.extractfile("integrity.json").read()
                 fixed = {path: (tar.extractfile(src).read(), mode)
@@ -87,6 +93,7 @@ class ReleaseTests(unittest.TestCase):
                 assembled=install.payload("demo0")
                 self.assertEqual(index,assembled[install.integrity.INDEX][0])
                 with zipfile.ZipFile(io.BytesIO(tar.extractfile("native/novpn-manager").read())) as desktop:
+                    self.assertEqual(desktop.read("LICENSE"), license_text)
                     self.assertEqual(desktop.read("release_http.py"), tar.extractfile("gui/release_http.py").read())
                     manifest=json.loads(desktop.read("joy-manifest.json"))
                     self.assertEqual(set(manifest),{"joy-boy","joy-shell","joy-dns"})
