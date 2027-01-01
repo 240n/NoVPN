@@ -300,7 +300,8 @@ class UpdateTests(unittest.TestCase):
             launch.assert_not_called()
             self.remote.add(self.signature.name, self.signature.read_bytes())
             u.install_release("v1.0.0", expected, self.fail)
-            launch.assert_called_once_with(self.payload, self.tag, self.fail, signature=self.signature.read_bytes())
+            launch.assert_called_once_with(self.payload, self.tag, self.fail, signature=self.signature.read_bytes(),
+                                           before_replace=None, language=None)
             launch.reset_mock()
             u.INSTALLED.write_text(self.tag)
             current = u.check(self.tag)
@@ -381,6 +382,7 @@ class UpdateTests(unittest.TestCase):
 
         def installer(args, **kwargs):
             backup.assert_called_once_with()
+            self.assertEqual(kwargs["env"]["NOVPN_UI_LANGUAGE"], "en")
             file = Path(args[1])
             self.assertEqual(args[0], "/usr/bin/bash")
             self.assertNotEqual(file, self.asset)
@@ -390,7 +392,7 @@ class UpdateTests(unittest.TestCase):
             return SimpleNamespace(returncode=0)
 
         with self.mock_installer(installer):
-            self.assertEqual(u.install_local(self.asset, self.digest, self.tag, backup), self.tag)
+            self.assertEqual(u.install_local(self.asset, self.digest, self.tag, backup, language="en"), self.tag)
 
     def test_cancelled_install_is_not_success(self):
         with (

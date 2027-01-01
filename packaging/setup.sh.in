@@ -7,6 +7,15 @@ version='@@VERSION@@'
 digest='@@SHA256@@'
 title="NoVPN $version"
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
+# Choose text only. Do not change LC_ALL or translate the machine-readable
+# output used to verify the adapter, installed version or authorization.
+case ${NOVPN_UI_LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}} in
+    ru|ru_*|ru.*|C|C.*|POSIX) language=ru ;;
+    *) language=en ;;
+esac
+localize() {
+    if [[ $language == en ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi
+}
 gui=
 if (( EUID != 0 )) && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
     if command -v kdialog >/dev/null; then gui=kdialog
@@ -15,24 +24,28 @@ if (( EUID != 0 )) && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
 fi
 
 notice() {
-    printf '%s\n' "$2" >&2
+    local message
+    message=$(localize "$2" "${3:-$2}")
+    printf '%s\n' "$message" >&2
     case $gui in
-        kdialog) kdialog --title "$title" "--$1" "$2" || true ;;
+        kdialog) kdialog --title "$title" "--$1" "$message" || true ;;
         zenity)
             local kind=info
             [[ $1 != error ]] || kind=error
-            zenity "--$kind" --no-markup --title="$title" --text="$2" || true ;;
+            zenity "--$kind" --no-markup --title="$title" --text="$message" || true ;;
     esac
 }
-fail() { notice error "$1"; exit 1; }
+fail() { notice error "$@"; exit 1; }
 ask() {
+    local message
+    message=$(localize "$1" "${2:-$1}")
     case $gui in
-        kdialog) kdialog --title "$title" --yesno "$1" ;;
-        zenity) zenity --question --no-markup --title="$title" --text="$1" ;;
+        kdialog) kdialog --title "$title" --yesno "$message" ;;
+        zenity) zenity --question --no-markup --title="$title" --text="$message" ;;
         *)
             local reply
             [[ -t 0 ]] || return 1
-            read -r -p "$1 [y/N] " reply || return 1
+            read -r -p "$message [y/N] " reply || return 1
             [[ $reply =~ ^([Yy]|[Yy][Ee][Ss]|да|Да|д|Д)$ ]] ;;
     esac
 }
@@ -51,11 +64,24 @@ confirmed=
 while (($#)); do
     case $1 in
         -h|--help)
+            if [[ $language == en ]]; then
+                printf '%s\n' "$title" 'bash NoVPN-Linux.sh [--check] [--iface NAME]' \
+                    '  --check         Check prerequisites without installing' \
+                    '  --reinstall     Restore files of the same version' \
+                    '  --iface NAME    Select a physical network interface' \
+                    '  --with-desktop  Check Qt 6, PySide6 and OpenSSH dependencies' \
+                    '  --with-github   Check HTTPS and OpenSSH for updates' \
+                    '  --uninstall     Remove NoVPN services and keep settings' \
+                    '  --purge         With --uninstall, also remove system settings and backups' \
+                    '  --rollback      Restore the signed 2.3.1 files' \
+                    '  --version       Show installer version'
+                exit 0
+            fi
             printf '%s\n' "$title" 'bash NoVPN-Linux.sh [--check] [--iface ИМЯ]' \
                 '  --check       Проверка без установки' \
                 '  --reinstall   Восстановить файлы той же версии' \
                 '  --iface ИМЯ   Выбор физического сетевого интерфейса' \
-            '  --with-desktop  Проверить зависимости Qt 6, PySide6 и OpenSSH' \
+                '  --with-desktop  Проверить зависимости Qt 6, PySide6 и OpenSSH' \
                 '  --with-github   Проверить HTTPS и OpenSSH для обновлений' \
                 '  --uninstall   Удалить службы NoVPN и сохранить настройки' \
                 '  --purge       С --uninstall также удалить системные настройки и копии' \
@@ -66,38 +92,38 @@ while (($#)); do
         --reinstall) repair=(--reinstall) ;;
         --require-idle) idle=(--require-idle) ;;
         --repair-same)
-            [[ $EUID == 0 ]] || fail 'Внутренний параметр восстановления.'
+            [[ $EUID == 0 ]] || fail 'Внутренний параметр восстановления.' 'Internal restore option.'
             restore=1 ;;
         --with-desktop) desktop=1; optional+=(--with-desktop) ;;
         --with-github) github=1; optional+=(--with-github) ;;
         --purge) retention=--purge ;;
         --check|--uninstall|--rollback)
-            [[ $mode == install ]] || fail 'Выберите один режим.'
+            [[ $mode == install ]] || fail 'Выберите один режим.' 'Choose one mode.'
             mode=${1#--} ;;
         --iface)
-            [[ ${2:-} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ]] || fail 'Проверьте имя интерфейса.'
+            [[ ${2:-} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ]] || fail 'Проверьте имя интерфейса.' 'Check the interface name.'
             iface=(--iface "$2"); shift ;;
         --confirmed-state)
-            [[ $EUID == 0 && $# -ge 2 ]] || fail 'Внутренний параметр установщика.'
+            [[ $EUID == 0 && $# -ge 2 ]] || fail 'Внутренний параметр установщика.' 'Internal installer option.'
             confirmed=$2; shift ;;
         --approved-packages)
-            [[ $EUID == 0 && $# -ge 2 ]] || fail 'Внутренний параметр установщика.'
+            [[ $EUID == 0 && $# -ge 2 ]] || fail 'Внутренний параметр установщика.' 'Internal installer option.'
             approved=$2; shift ;;
-        *) fail "Неизвестный параметр. Справка: bash NoVPN-Linux.sh --help" ;;
+        *) fail "Неизвестный параметр. Справка: bash NoVPN-Linux.sh --help" 'Unknown option. Run bash NoVPN-Linux.sh --help.' ;;
     esac
     shift
 done
-[[ $retention == --keep || $mode == uninstall ]] || fail 'Используйте --purge только вместе с --uninstall.'
-[[ $mode != uninstall || ( ${#iface[@]} == 0 && ${#optional[@]} == 0 ) ]] || fail 'При удалении дополнительные параметры не нужны.'
-[[ $mode == install || ${#repair[@]} == 0 ]] || fail 'Параметр --reinstall применяется только при установке.'
-[[ $mode == install || ${#idle[@]} == 0 ]] || fail 'Проверка приложений нужна только при обновлении.'
+[[ $retention == --keep || $mode == uninstall ]] || fail 'Используйте --purge только вместе с --uninstall.' 'Use --purge only with --uninstall.'
+[[ $mode != uninstall || ( ${#iface[@]} == 0 && ${#optional[@]} == 0 ) ]] || fail 'При удалении дополнительные параметры не нужны.' 'Extra options are not needed for removal.'
+[[ $mode == install || ${#repair[@]} == 0 ]] || fail 'Параметр --reinstall применяется только при установке.' 'Use --reinstall only during installation.'
+[[ $mode == install || ${#idle[@]} == 0 ]] || fail 'Проверка приложений нужна только при обновлении.' 'Only an update can check running applications.'
 if (( restore )); then
     [[ $mode == install && $confirmed == installed && ${#repair[@]} == 1 && ${#iface[@]} == 0 ]] ||
-        fail 'Несовместимые параметры восстановления.'
+        fail 'Несовместимые параметры восстановления.' 'Incompatible restore options.'
     repair+=(--repair-same)
 fi
 for tool in tar gzip base64 sha256sum mktemp; do
-    command -v "$tool" >/dev/null || fail "Не найдена утилита $tool."
+    command -v "$tool" >/dev/null || fail "Не найдена утилита $tool." "Required tool $tool is missing."
 done
 
 # Use a private directory for each run. The privileged process always unpacks
@@ -108,23 +134,23 @@ base64 --decode >"$tmp/package.tar.gz" <<'NOVPN_PAYLOAD'
 @@PAYLOAD@@
 NOVPN_PAYLOAD
 printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status - ||
-    fail 'Архив внутри установщика повреждён. Скачайте файл заново.'
-tar -xzf "$tmp/package.tar.gz" -C "$tmp" || fail 'Не удалось распаковать NoVPN.'
+    fail 'Архив внутри установщика повреждён. Скачайте файл заново.' 'The installer archive is damaged. Download the file again.'
+tar -xzf "$tmp/package.tar.gz" -C "$tmp" || fail 'Не удалось распаковать NoVPN.' 'Could not extract NoVPN.'
 
 if [[ $mode == rollback ]]; then
-    [[ $# == 0 && ${#iface[@]} == 0 && ${#optional[@]} == 0 ]] || fail 'При откате другие параметры не нужны.'
+    [[ $# == 0 && ${#iface[@]} == 0 && ${#optional[@]} == 0 ]] || fail 'При откате другие параметры не нужны.' 'Rollback takes no other options.'
     if (( EUID != 0 )); then
-        ask 'Восстановить подписанную 2.3.1 из резервной копии? Текущие настройки сохранятся. Завершите Steam перед продолжением.' || exit 1
+        ask 'Восстановить подписанную 2.3.1 из резервной копии? Текущие настройки сохранятся. Завершите Steam перед продолжением.' 'Restore signed version 2.3.1 from backup? Current settings will be kept. Exit Steam first.' || exit 1
         if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v pkexec >/dev/null; then
             exec pkexec --disable-internal-agent /usr/bin/bash "$self" --rollback --confirmed-state installed
         fi
         exec sudo /usr/bin/bash "$self" --rollback --confirmed-state installed
     fi
     if [[ $confirmed != installed ]]; then
-        ask 'Восстановить подписанную 2.3.1 из резервной копии?' || exit 1
+        ask 'Восстановить подписанную 2.3.1 из резервной копии?' 'Restore signed version 2.3.1 from backup?' || exit 1
     fi
     export NOVPN_UID=${PKEXEC_UID:-${SUDO_UID:-${NOVPN_UID:-}}}
-    [[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Проверьте UID пользователя.'
+    [[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Проверьте UID пользователя.' 'Check the user ID.'
     bash "$tmp/install.sh" --rollback --confirmed-state installed
     exit 0
 fi
@@ -133,20 +159,20 @@ fi
 if [[ $mode == install ]]; then
     state=$(bash "$tmp/install.sh" --state)
     if [[ -n $confirmed && $confirmed != "$state" ]]; then
-        fail 'Состояние NoVPN изменилось. Запустите установщик заново.'
+        fail 'Состояние NoVPN изменилось. Запустите установщик заново.' 'NoVPN installation status changed. Run the installer again.'
     fi
-    result='NoVPN установлен.'
+    result="$(localize 'NoVPN установлен.' 'NoVPN installed.')"
     same=0
     if [[ $state == installed ]]; then
-        result='NoVPN обновлён.'
+        result="$(localize 'NoVPN обновлён.' 'NoVPN updated.')"
         stamp=/usr/local/lib/novpn/VERSION
         if [[ -f $stamp && ! -L $stamp && -r $stamp && $(<"$stamp") == "$version" ]]; then
             same=1
             if (( ! ${#repair[@]} && ! ${#iface[@]} )); then
-                notice msgbox "$title уже установлен. Обновление не требуется."
+                notice msgbox "$title уже установлен. Обновление не требуется." "$title is already installed. No update required."
                 exit 0
             fi
-            result='Файлы NoVPN восстановлены.'
+            result="$(localize 'Файлы NoVPN восстановлены.' 'NoVPN files restored.')"
         fi
     fi
 fi
@@ -157,15 +183,15 @@ confirm_install() {
     case $state in
         installed)
             if (( same )); then
-                question="Переустановить $title? Будет создана резервная копия."
+                question="$(localize "Переустановить $title? Будет создана резервная копия." "Reinstall $title? A backup will be created.")"
             else
-                question="Обновить NoVPN до $version? Перед заменой файлов будет создана резервная копия."
+                question="$(localize "Обновить NoVPN до $version? Перед заменой файлов будет создана резервная копия." "Update NoVPN to $version? A backup will be created before replacing files.")"
             fi ;;
-        config) question='Сохранился файл настроек NoVPN. Установить NoVPN с этими настройками?' ;;
-        fresh) question='Установить NoVPN?' ;;
-        *) fail 'Не удалось проверить наличие NoVPN.' ;;
+        config) question="$(localize 'Сохранился файл настроек NoVPN. Установить NoVPN с этими настройками?' 'Existing NoVPN settings found. Install NoVPN with these settings?')" ;;
+        fresh) question="$(localize 'Установить NoVPN?' 'Install NoVPN?')" ;;
+        *) fail 'Не удалось проверить наличие NoVPN.' 'Could not check for an existing NoVPN installation.' ;;
     esac
-    ask "$question $1 Закройте Steam перед продолжением." || exit 1
+    ask "$question $1 Закройте Steam перед продолжением." "$question $1 Exit Steam before continuing." || exit 1
     confirmed=$state
 }
 
@@ -174,7 +200,7 @@ unset NOVPN_SIGNED_KIT
 if [[ $mode != uninstall && ( -e "$self.sig" || -L "$self.sig" ) ]]; then
     export NOVPN_SIGNED_KIT="$self"
 fi
-if (( restore )) && [[ -z ${NOVPN_SIGNED_KIT:-} ]]; then fail 'Нет подписи комплекта восстановления.'; fi
+if (( restore )) && [[ -z ${NOVPN_SIGNED_KIT:-} ]]; then fail 'Нет подписи комплекта восстановления.' 'Restore package signature missing.'; fi
 if [[ $mode != uninstall ]]; then
     for pair in python3:python ip:iproute2 ss:iproute2 nft:nftables dnsmasq:dnsmasq \
                 nmcli:networkmanager systemctl:systemd systemd-run:systemd runuser:util-linux; do
@@ -190,11 +216,11 @@ if [[ $mode != uninstall ]]; then
             fi
         done
     fi
-    if ! python3 -I -c 'from PySide6 import QtQuick, QtQuickControls2, QtWidgets' >/dev/null 2>&1; then
+    if ! python3 -I -c 'from PySide6 import QtQuick, QtQuickControls2, QtWidgets; from PySide6.QtSvg import QSvgRenderer' >/dev/null 2>&1; then
         if (( desktop )); then
-            missing+=(pyside6 qt6-declarative)
+            missing+=(pyside6 qt6-declarative qt6-svg)
         else
-            echo 'Для графического окна нужны PySide6 и Qt 6. Параметр установщика --with-desktop.' >&2
+            echo "$(localize 'Для графического окна нужны PySide6 и Qt 6. Параметр установщика --with-desktop.' 'The desktop app requires PySide6 and Qt 6 with SVG support. Run the installer with --with-desktop.')" >&2
         fi
     fi
     if (( github || desktop )); then
@@ -205,11 +231,11 @@ if [[ $mode != uninstall ]]; then
     fi
 fi
 if (( ${#missing[@]} )); then
-    command -v pacman >/dev/null || fail "Установите зависимости и повторите запуск. Нужны пакеты для ${missing[*]}."
-    [[ $mode != check ]] || fail "Не хватает пакетов: ${missing[*]}"
-    confirm_install 'После установки зависимостей адаптер будет определён автоматически.'
+    command -v pacman >/dev/null || fail "Установите зависимости и повторите запуск. Нужны пакеты для ${missing[*]}." "Install the required packages and try again. Missing packages: ${missing[*]}."
+    [[ $mode != check ]] || fail "Не хватает пакетов: ${missing[*]}" "Missing packages: ${missing[*]}"
+    confirm_install "$(localize 'После установки зависимостей адаптер будет определён автоматически.' 'The adapter will be selected automatically after installing the dependencies.')"
     if [[ $approved != "${missing[*]}" ]]; then
-        ask "Установить недостающие пакеты через pacman? ${missing[*]}" || exit 1
+        ask "Установить недостающие пакеты через pacman? ${missing[*]}" "Install missing packages with pacman? ${missing[*]}" || exit 1
         approved=${missing[*]}
     fi
 fi
@@ -222,10 +248,10 @@ fi
 if (( EUID != 0 )); then
     args=("${iface[@]}" "${optional[@]}" "${repair[@]}" "${idle[@]}")
     if [[ $mode == uninstall ]]; then
-        ask 'Удалить службы и программы NoVPN? Перед удалением верните исходные ярлыки с помощью novpn-desktop remove.' || exit 1
+        ask 'Удалить службы и программы NoVPN? Перед удалением верните исходные ярлыки с помощью novpn-desktop remove.' 'Remove NoVPN services and programs? Restore original shortcuts with novpn-desktop remove first.' || exit 1
         args+=(--uninstall)
         if [[ $retention == --purge ]]; then
-            ask 'Также безвозвратно удалить /etc/novpn.conf, /etc/novpn-dns.conf и системные копии из /var/backups/novpn? Личные данные удаляются отдельно через менеджер.' || exit 1
+            ask 'Также безвозвратно удалить /etc/novpn.conf, /etc/novpn-dns.conf и системные копии из /var/backups/novpn? Личные данные удаляются отдельно через менеджер.' 'Permanently delete /etc/novpn.conf, /etc/novpn-dns.conf and system backups under /var/backups/novpn as well? Use the manager separately to remove personal data.' || exit 1
             args+=(--purge)
         fi
     else
@@ -233,9 +259,9 @@ if (( EUID != 0 )); then
             if ! report=$(bash "$tmp/install.sh" --check "${iface[@]}" 2>&1); then fail "$report"; fi
             printf '%s\n' "$report"
             adapter=$(printf '%s\n' "$report" | sed -n 's/^Интерфейс NoVPN: //p')
-            [[ -n $adapter ]] || fail 'Не удалось определить адаптер.'
+            [[ -n $adapter ]] || fail 'Не удалось определить адаптер.' 'Could not identify the network adapter.'
             # Only a user-supplied --iface pins the adapter. Recheck automatic selection after elevation.
-            confirm_install "Выбран интерфейс $adapter."
+            confirm_install "$(localize "Выбран интерфейс $adapter." "Selected interface: $adapter.")"
         else
             args+=(--approved-packages "$approved")
         fi
@@ -243,39 +269,40 @@ if (( EUID != 0 )); then
     fi
     if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v pkexec >/dev/null; then
         if ! report=$(pkexec --disable-internal-agent /usr/bin/bash "$self" "${args[@]}" 2>&1); then
-            fail "Операция отменена или завершилась ошибкой. $(tail -c 1800 <<<"$report")"
+            detail=$(tail -c 1800 <<<"$report")
+            fail "Операция отменена или завершилась ошибкой. $detail" "Operation canceled or failed. $detail"
         fi
         printf '%s\n' "$report"
     elif [[ -t 0 ]] && command -v sudo >/dev/null; then
         sudo /usr/bin/bash "$self" "${args[@]}" || exit 1
     else
-        fail 'Нужно системное подтверждение прав. Запустите установщик в терминале с sudo.'
+        fail 'Нужно системное подтверждение прав. Запустите установщик в терминале с sudo.' 'Administrator authorization required. Run the installer from a terminal with sudo available.'
     fi
     if [[ $mode == uninstall ]]; then
         if [[ $retention == --purge ]]; then
-            notice msgbox 'Удаление системных компонентов завершено. Проверьте сообщения о сохранившихся файлах.'
+            notice msgbox 'Удаление системных компонентов завершено. Проверьте сообщения о сохранившихся файлах.' 'System components removed. Check the output for files left in place.'
         else
-            notice msgbox 'Системные компоненты NoVPN удалены. Настройки и резервные копии сохранены.'
+            notice msgbox 'Системные компоненты NoVPN удалены. Настройки и резервные копии сохранены.' 'NoVPN system components removed. Settings and backups kept.'
         fi
     else
-        notice msgbox "$result После смены маршрута полностью перезапустите выбранные приложения."
+        notice msgbox "$result После смены маршрута полностью перезапустите выбранные приложения." "$result Fully restart the selected apps after a route change."
         # Never inspect HOME as root. The installed window also handles this
         # offer when no interactive front end is available after installation.
         if [[ $mode == install && -f /usr/local/lib/novpn/rules.py ]]; then
             /usr/bin/python3 -IB /usr/local/lib/novpn/rules.py --after-install "$version" ||
-                printf '%s\n' 'Проверить ярлыки можно в менеджере NoVPN.' >&2
+                printf '%s\n' "$(localize 'Проверить ярлыки можно в менеджере NoVPN.' 'You can review shortcuts in the NoVPN manager.')" >&2
         fi
     fi
     exit 0
 fi
 
 if [[ $mode == uninstall ]]; then
-    [[ -f /etc/systemd/system/novpn-route.service ]] || fail 'Системная служба NoVPN не найдена.'
+    [[ -f /etc/systemd/system/novpn-route.service ]] || fail 'Системная служба NoVPN не найдена.' 'NoVPN system service not found.'
     bash "$tmp/uninstall.sh" "$retention"
     exit 0
 fi
 export NOVPN_UID=${PKEXEC_UID:-${SUDO_UID:-${NOVPN_UID:-}}}
-[[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Запустите установщик от обычного пользователя.'
+[[ $NOVPN_UID =~ ^[1-9][0-9]*$ ]] || fail 'Запустите установщик от обычного пользователя.' 'Start the installer as a regular user.'
 if [[ -z $confirmed && $state != fresh ]]; then
     confirm_install ''
 fi

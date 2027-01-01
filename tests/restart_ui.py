@@ -35,6 +35,11 @@ def exercise(bundle, case, resume):
     current = base / "VERSION"
     available = not (resume and case == "tray-lost")
     desired = {"window": 7, "minimized": 9, "tray": 10, "tray-lost": 1}.get(case, 7)
+    expected_language = "en" if case in ("window", "tray", "cancel", "dirty", "broken") else "ru"
+    prefs = base / "state" / "novpn" / "preferences.json"
+    if not resume:
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        prefs.write_text('{"language":"' + expected_language + '"}')
     mode = "tray" if case == "tray-lost" else case
     ok = False
     icons = []
@@ -50,7 +55,8 @@ def exercise(bundle, case, resume):
         def hide(self):
             icons.append("hide")
 
-    def install(*_):
+    def install(*_, language):
+        assert language == expected_language
         assert not resume
         calls.append("install")
         if case == "cancel":
@@ -88,6 +94,7 @@ def exercise(bundle, case, resume):
         try:
             window = engine.rootObjects()[0]
             mgr = engine.rootContext().contextProperty("backend")
+            assert window.property("english") == (expected_language == "en")
             assert sock.is_socket() and int(lock.read_text().splitlines()[0]) == os.getpid()
             if resume:
                 assert flag.read_text() == str(os.getpid())

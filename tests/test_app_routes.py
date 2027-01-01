@@ -282,7 +282,7 @@ class DesktopRoutes(unittest.TestCase):
 
     def test_installer_prompt_no_repeat_and_no_root(self):
         self.enterContext(patch.object(rules, "installed_editor", return_value=True))
-        self.enterContext(patch.dict(os.environ, DISPLAY=":test"))
+        self.enterContext(patch.dict(os.environ, DISPLAY=":test", NOVPN_UI_LANGUAGE="ru"))
         wrapped = self.legacy()
         tag = rules.INSTALLED_VERSION.read_text().strip()
         run = sp.run
@@ -305,14 +305,18 @@ class DesktopRoutes(unittest.TestCase):
             rules.after_install(tag)
             self.assertEqual(len(questions), 1)
             self.assertIn("Steam", questions[0])
+            self.assertIn("Восстановить исходные ярлыки?", questions[0])
             rules.after_install(tag)
             self.assertEqual(len(questions), 1)
             self.assertFalse(self.live or self.batches)
             self.assertEqual(self.user.read_bytes(), wrapped)
             choice = 0
             rules.INSTALLED_VERSION.write_text("v2.5.0-rc.2\n")
-            rules.after_install("v2.5.0-rc.2")
+            with patch.dict(os.environ, NOVPN_UI_LANGUAGE="en"):
+                rules.after_install("v2.5.0-rc.2")
             self.assertEqual(len(questions), 2)
+            self.assertIn("Restore original shortcuts?", questions[1])
+            self.assertIn("Steam", questions[1])
             self.assertEqual(self.live, {"/usr/bin/true": "routed"})
             self.assertFalse(self.user.exists())
 

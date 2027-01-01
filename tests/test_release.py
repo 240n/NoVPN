@@ -83,7 +83,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(data, archive.read(f"{name}/NoVPN-Linux.sh"))
             encoded = data.split(b"<<'NOVPN_PAYLOAD'\n")[1].split(b"\nNOVPN_PAYLOAD\n")[0]
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode="r:gz") as tar:
-                self.assertEqual(len(tar.getmembers()), 68)
+                self.assertEqual(len(tar.getmembers()), 70)
                 self.assertEqual(tar.extractfile("LICENSE").read(), license_text)
                 self.assertIn("gui/release_http.py", tar.getnames())
                 index = tar.extractfile("integrity.json").read()
@@ -94,6 +94,12 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(index,assembled[install.integrity.INDEX][0])
                 with zipfile.ZipFile(io.BytesIO(tar.extractfile("native/novpn-manager").read())) as desktop:
                     self.assertEqual(desktop.read("LICENSE"), license_text)
+                    with zipfile.ZipFile(dest / "NoVPN-Desktop.sh") as portable:
+                        for resource in ("i18n.py", "en.json"):
+                            original = (ROOT / "gui" / resource).read_bytes()
+                            self.assertEqual(tar.extractfile("gui/" + resource).read(), original)
+                            self.assertEqual(desktop.read(resource), original)
+                            self.assertEqual(portable.read(resource), original)
                     self.assertEqual(desktop.read("release_http.py"), tar.extractfile("gui/release_http.py").read())
                     manifest=json.loads(desktop.read("joy-manifest.json"))
                     self.assertEqual(set(manifest),{"joy-boy","joy-shell","joy-dns"})
@@ -154,11 +160,10 @@ class ReleaseTests(unittest.TestCase):
                         (VERSION + "\n").encode() if entry.name == "VERSION" else (ROOT / entry.name).read_bytes(),
                     )
             script.write_bytes(data.replace(encoded, b"A" + encoded[1:], 1))
-            res = sp.run(
-                ["bash", script, "--check"],
-                text=True,
-                capture_output=True,
-                env={**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""},
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("повреждён", res.stderr)
+            for language, damage, help_text in (("ru", "повреждён", "Проверка без установки"),
+                                                ("en", "damaged", "without installing")):
+                env = {**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": "", "NOVPN_UI_LANGUAGE": language}
+                res = sp.run(["bash", script, "--check"], text=True, capture_output=True, env=env)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(damage, res.stderr)
+                self.assertIn(help_text, sp.check_output(["bash", script, "--help"], text=True, env=env))

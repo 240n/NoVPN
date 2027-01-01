@@ -380,6 +380,7 @@ def desktop_entry(path, include_hidden=False):
             categoryTitle=CATEGORIES[group],
             strict=group == "torrents" and supported_torrent(raw, fields),
             title=fields.get("Name[ru]") or fields.get("Name") or path.stem,
+            englishTitle=fields.get("Name[en]") or fields.get("Name") or fields.get("Name[ru]") or path.stem,
             icon=fields.get("Icon", ""),
             mode=entry_mode(raw.encode("utf-8")) if direct else 0,
         )
@@ -1090,7 +1091,12 @@ def after_install(version):
     if not os.getuid() or not installed_editor() or read(INSTALLED_VERSION).strip() != version:
         return
     title = "NoVPN " + version
-    yes, no = "Восстановить", "Оставить как есть"
+    # The post-install helper also runs on systems without Qt or the desktop
+    # catalog. Match the installer's locale without importing the manager.
+    locale = next((os.environ[k] for k in ("NOVPN_UI_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
+                   if os.getenv(k)), "C")
+    english = locale.lower().split("_")[0].split(".")[0] not in ("ru", "c", "posix")
+    yes, no = ("Restore", "Keep as is") if english else ("Восстановить", "Оставить как есть")
     gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     if gui and os.access("/usr/bin/kdialog", os.X_OK):
         question = ["/usr/bin/kdialog", "--title", title, "--yes-label", yes,
@@ -1117,6 +1123,15 @@ def after_install(version):
             f"Ярлыков и записей автозапуска — {review['files']}.\n{skipped}\n"
             "NoVPN перенесёт правила на исполняемые файлы и вернёт исходные команды запуска. "
             "Выбранные маршруты сохранятся. Можно сделать это позже в «Приложения → По файлу».")
+    if english:
+        summary = ", ".join(names[:6]) + (" and others" if len(names) > 6 else "")
+        skipped = (f"Incompatible or edited entries to keep unchanged: {review['skipped']}.\n"
+                   if review.get("skipped") else "")
+        text = ("Restore original shortcuts?\n\n"
+                f"Applications ({len(names)}) — {summary}.\n"
+                f"Shortcuts and startup entries: {review['files']}.\n{skipped}\n"
+                "NoVPN will move rules to executables and restore the original launch commands. "
+                "Your routes will stay the same. You can also do this later in Applications → By executable.")
     if question:
         answer = sp.run([*question, text], check=False).returncode
         if answer not in (0, 1):
@@ -1124,18 +1139,21 @@ def after_install(version):
         approved = answer == 0
     else:
         try:
-            approved = input(text + "\nВосстановить? [д/Н] ").strip().lower() in ("да", "д", "y", "yes")
+            prompt = "\nRestore? [y/N] " if english else "\nВосстановить? [д/Н] "
+            approved = input(text + prompt).strip().lower() in ("да", "д", "y", "yes")
         except EOFError:
             return
     try:
         result = c.answer_shortcuts(review, approved)
     except (OSError, ValueError) as exc:
-        message = f"Проверьте правила в менеджере. {exc}"
+        message = f"Check rules in the manager. {exc}" if english else f"Проверьте правила в менеджере. {exc}"
     else:
         if not approved:
             return
         message = (f"Перенесено приложений — {result['migrated']}. "
                    "Новые правила действуют после перезапуска приложений.")
+        if english:
+            message = f"Apps migrated: {result['migrated']}. Restart the apps to use the new rules."
     if notice:
         sp.run([*notice, message], check=False)
     else:

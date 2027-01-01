@@ -25,7 +25,12 @@ except ModuleNotFoundError as e:
     if 'PySide6' not in e.name:
         raise
     import shutil, subprocess
-    msg='Для NoVPN нужны Qt 6 и PySide6. В Arch Linux установите pyside6 и qt6-declarative.'
+    import os
+    code = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.getenv(k)), "C")
+    if code.lower().split("_")[0].split(".")[0] in ("ru", "c", "posix"):
+        msg = "Для NoVPN нужны Qt 6 и PySide6. В Arch Linux установите pyside6, qt6-declarative и qt6-svg."
+    else:
+        msg = "NoVPN requires Qt 6 and PySide6. On Arch Linux, install pyside6, qt6-declarative and qt6-svg."
     if shutil.which('kdialog'):
         subprocess.run(['kdialog','--error',msg])
     sys.exit(msg)
@@ -35,6 +40,8 @@ FILES = [
     "gui/" + name
     for name in (
         "manager.py",
+        "i18n.py",
+        "en.json",
         "joy.py",
         "route_meter.py",
         "diagnostics.py",

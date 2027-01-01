@@ -52,7 +52,7 @@ def check(mode, target, second):
             tray = QApplication.instance().findChild(Tray)
             menu = tray.contextMenu()
             (quit_action,) = [a for a in menu.actions() if a.objectName() == "trayExit"]
-            assert quit_action.text() == "Выйти"
+            assert quit_action.text() == ("Quit" if window.property("english") else "Выйти")
             assert window.isVisible() and tray_events == ["show"]
             assert sock.is_socket() and int(lock.read_text().splitlines()[0]) == os.getpid()
             confirm = window.findChild(QObject, "discardChanges")

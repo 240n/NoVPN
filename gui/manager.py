@@ -15,7 +15,9 @@ from pathlib import Path
 from PySide6.QtCore import (
     QFileSystemWatcher,
     QLockFile,
+    QLocale,
     QObject,
+    Property,
     QStandardPaths,
     QThread,
     QThreadPool,
@@ -29,7 +31,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
 from PySide6.QtQuickControls2 import QQuickStyle
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QStyle, QSystemTrayIcon
 
 if not zipfile.is_zipfile(sys.argv[0]):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -38,11 +40,12 @@ import game_state
 import route_meter
 import joy
 import integrity
+from i18n import DesktopTranslator
 import maintenance
 import network as routing
 import updates
 import update_exit
-from library import Library, difference, load_backup, network_values, pack
+from library import BUILTINS, Library, difference, load_backup, network_values, pack
 from monitor import BrowserAlerts, LiveMeter, browser_sample
 from rules import (
     CATEGORIES,
@@ -85,6 +88,8 @@ class Icons(QQuickImageProvider):
                 icon = QIcon(str(path))
         if icon.isNull():
             icon = QIcon.fromTheme("application-x-executable")
+        if icon.isNull():
+            icon = QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
         return icon.pixmap(72, 72)
 
 
@@ -443,6 +448,7 @@ class Manager(QObject):
     delivered = Signal(str, "QVariantMap")
     completed = Signal(str, object)
     notify = Signal(str)
+    languageChanged = Signal()
     hideWindow = Signal()
     closeRequested = Signal()
     exitApproved = Signal()
@@ -455,6 +461,9 @@ class Manager(QObject):
         self.icons = icons
         self.rules = Rules(resource("steam-bridge"))
         self.library = Library(self.rules.state)
+        self.translator = DesktopTranslator(
+            resource("en.json"), self.library.preferences().get("language"), QLocale.system().name()
+        )
         self.meter = LiveMeter()
         self.session_meter = False
         self.last_meter = None
@@ -555,6 +564,29 @@ class Manager(QObject):
     def emit(self, kind, **values):
         self.delivered.emit(kind, values)
 
+    @Property(bool, notify=languageChanged)
+    def english(self):
+        return self.translator.english
+
+    @Slot(str, result=str)
+    def caption(self, text):
+        return self.translator.caption(text)
+
+    def english_profile_title(self, key, names):
+        # A profile saved in the Russian UI may already be named "Work" or
+        # "Gaming". Disambiguate the built-in label, never the stored key.
+        if key not in BUILTINS:
+            return key
+        title = self.translator.words[key]
+        if title not in names:
+            return title
+        label = title + " (built-in)"
+        count = 2
+        while label in names:
+            label = f"{title} (built-in {count})"
+            count += 1
+        return label
+
     def message(self, text, error=False):
         self.emit("message", message=text, error=error)
 
@@ -638,6 +670,10 @@ class Manager(QObject):
     def refresh_library(self):
         try:
             profiles, backups = self.library.listing(self.rules.entries)
+            names = {p["title"] for p in profiles}
+            for row in profiles:
+                if row["builtin"]:
+                    row["englishTitle"] = self.english_profile_title(row["title"], names)
             self.emit("library", profiles=profiles, backups=backups)
         except (ValueError, OSError) as exc:
             self.emit("library", profiles=[], backups=self.library.available_backups())
@@ -780,18 +816,18 @@ class Manager(QObject):
                 self.emit("draft", **result["draft"])
         if kind == "tray":
             self.notify.emit(
-                result["state"]
+                self.caption(result["state"])
                 + "\nNoVPN — "
-                + (result["direct"] or "нет данных")
-                + "\nСистема — "
-                + (result["regular"] or "нет данных")
+                + (result["direct"] or self.caption("нет данных"))
+                + self.caption("\nСистема — ")
+                + (result["regular"] or self.caption("нет данных"))
             )
             self.emit("network", **result)
             return
         if (kind in ("periodic", "release") and result.get("newer") and result["tag"] != self.notified
                 and (result.get("available") or result.get("archive"))):
             self.notified = result["tag"]
-            self.notify.emit("Доступно обновление NoVPN " + self.notified)
+            self.notify.emit(self.caption("Доступно обновление NoVPN ") + self.notified)
         if kind == "meter":
             if not self.session_meter and self.browsers.traffic(result):
                 self.show_browsers()
@@ -843,7 +879,7 @@ class Manager(QObject):
         )
         for msg in messages:
             self.library.event(msg)
-            self.notify.emit(msg)
+            self.notify.emit(self.caption(msg))
             self.message(msg, True)
 
     def sync_update_timer(self):
@@ -903,7 +939,7 @@ class Manager(QObject):
         if not self.portable and self.browsers.rows and self.library.preferences().get("browserAlerts", True):
             for msg in self.browsers.messages():
                 self.library.event(msg)
-                self.notify.emit(msg)
+                self.notify.emit(self.caption(msg))
 
     def update_busy(self):
         return not self.jobs.isdisjoint(
@@ -966,7 +1002,7 @@ class Manager(QObject):
                 raise ValueError("Копия не найдена.")
         else:
             name, _ = QFileDialog.getOpenFileName(
-                None, "Открыть копию NoVPN", str(Path.home()), "NoVPN (*.json)"
+                None, self.caption("Открыть копию NoVPN"), str(Path.home()), "NoVPN (*.json)"
             )
             if not name:
                 return
@@ -1020,7 +1056,7 @@ class Manager(QObject):
                 self.emit(kind, error="Проверьте список ярлыков заново.")
             return
         if kind == "pickFile":
-            path, _ = QFileDialog.getOpenFileName(None, "Выберите исполняемый файл", str(Path.home()))
+            path, _ = QFileDialog.getOpenFileName(None, self.caption("Выберите исполняемый файл"), str(Path.home()))
             if path:
                 self.emit("pickedFile", path=path)
             return
@@ -1056,9 +1092,16 @@ class Manager(QObject):
                 review, self.review = self.review, None
                 if not review or review["token"] != args.get("token"):
                     raise ValueError("Сначала проверьте список удаления.")
+                # Validate the word in the active UI language. The maintenance
+                # worker independently requires its original confirmation token.
+                confirmation = args.get("confirmation")
+                if review["purge"]:
+                    if confirmation != self.caption("УДАЛИТЬ"):
+                        raise ValueError("Удаление не подтверждено.")
+                    confirmation = "УДАЛИТЬ"
                 script = resource("uninstall.sh")
                 self.work("maintenance", lambda: maintenance.remove(
-                    self.rules, script, review, args.get("confirmation")))
+                    self.rules, script, review, confirmation))
         elif kind == "scan":
             if not self.jobs.intersection({"install", "apply", "configure"}):
                 self.scan()
@@ -1105,6 +1148,9 @@ class Manager(QObject):
                     raise ValueError("Дождитесь окончания обновления.")
                 self.update_review = None
             self.library.preferences_set(args["key"], args["value"])
+            if args["key"] == "language":
+                self.translator.set_language(args["value"])
+                self.languageChanged.emit()
             if args["key"] == "updates":
                 self.sync_update_timer()
             self.emit("prefs", prefs=self.library.preferences())
@@ -1138,10 +1184,13 @@ class Manager(QObject):
 
             self.work(kind, configure_system)
         elif kind == "profile":
-            profile = self.library.presets(self.rules.entries)[args["name"]]
+            presets = self.library.presets(self.rules.entries)
+            name = args["name"]
+            profile = presets[name]
             changes, skipped = difference(self.rules.entries, profile)
             self.imported = None
-            self.emit("stage", name=args["name"], changes=changes, skipped=skipped, restore=False)
+            label = self.english_profile_title(name, presets) if self.english else name
+            self.emit("stage", name=label, changes=changes, skipped=skipped, restore=False)
         elif kind == "save":
             self.library.save(args["name"], self.rules.entries, args["changes"])
             self.refresh_library()
@@ -1153,7 +1202,7 @@ class Manager(QObject):
         elif kind == "export":
             path, _ = QFileDialog.getSaveFileName(
                 None,
-                "Сохранить копию NoVPN",
+                self.caption("Сохранить копию NoVPN"),
                 str(Path.home() / "Documents" / "NoVPN.json"),
                 "NoVPN (*.json)",
             )
@@ -1213,6 +1262,8 @@ class Manager(QObject):
             elif "review" in args:
                 raise ValueError(update_exit.STALE)
 
+            language = "en" if self.english else "ru"
+
             def update():
                 def backup():
                     self.library.backup(self.rules.entries)
@@ -1225,7 +1276,9 @@ class Manager(QObject):
                     reviewed.close()
                     self.delivered.emit("appsClosed",{})
 
-                options={"before_replace":close} if auto else {}
+                options = {"language": language}
+                if auto:
+                    options["before_replace"] = close
                 if local:
                     tag = updates.install_local(INSTALLER, PIN, VERSION, backup,**options)
                 else:
@@ -1254,14 +1307,16 @@ class Manager(QObject):
 
 def main(start_joy=False):
     if os.geteuid() == 0:
-        sys.exit("Откройте NoVPN от обычного пользователя без sudo.")
+        sys.exit(DesktopTranslator(resource("en.json"), "system", QLocale.system().name()).caption(
+            "Откройте NoVPN от обычного пользователя без sudo."))
     app = QApplication(sys.argv)
     try:
         instance = DesktopInstance(app, portable=start_joy)
         if not instance.acquire():
             return 0
     except OSError as exc:
-        print(f"NoVPN: {exc}", file=sys.stderr)
+        caption = DesktopTranslator(resource("en.json"), "system", QLocale.system().name()).caption
+        print(f"NoVPN: {caption(str(exc))}", file=sys.stderr)
         return 1
     # Closing a QQuickWindow does not always quit a QApplication with a
     # QMenu in the tray. Both the title bar and the tray use one exit path.
@@ -1300,6 +1355,7 @@ def desktop(app, instance, start_joy=False):
     context.setContextProperty("startHidden", bool(resume and resume[1] != "window"))
     engine.loadData(resource("Main.qml"), QUrl("qrc:/Main.qml"))
     if not engine.rootObjects():
+        manager.shutdown()
         return 1
     window = engine.rootObjects()[0]
     if start_joy:
@@ -1333,9 +1389,34 @@ def desktop(app, instance, start_joy=False):
 
     if has_tray:
         menu = QMenu()
-        menu.addAction("Открыть NoVPN", show)
-        menu.addAction("Проверить маршруты", lambda: manager.work("tray", diag.diagnostics))
-        profile_menu = menu.addMenu("Выбрать профиль")
+        actions = []
+
+        def action(label, callback=None):
+            item = menu.addAction(manager.caption(label))
+            if callback is not None:
+                item.triggered.connect(callback)
+            actions.append((item, label))
+            return item
+
+        action("Открыть NoVPN", show)
+        action("Проверить маршруты", lambda: manager.work("tray", diag.diagnostics))
+        profile_menu = menu.addMenu(manager.caption("Выбрать профиль"))
+        network_state = ""
+
+        def update_tooltip(kind, data):
+            nonlocal network_state
+            if kind == "network":
+                network_state = data["state"]
+                tray.setToolTip("NoVPN · " + manager.caption(network_state))
+
+        def translate_tray():
+            for item, label in actions:
+                item.setText(manager.caption(label))
+            profile_menu.setTitle(manager.caption("Выбрать профиль"))
+            if network_state:
+                tray.setToolTip("NoVPN · " + manager.caption(network_state))
+
+        manager.languageChanged.connect(translate_tray)
 
         def preview_profile(name):
             open_page(5)
@@ -1350,12 +1431,14 @@ def desktop(app, instance, start_joy=False):
         def profile_items():
             profile_menu.clear()
             try:
-                for key in manager.library.presets(manager.rules.entries):
+                presets = manager.library.presets(manager.rules.entries)
+                for key in presets:
+                    name = manager.english_profile_title(key, presets) if manager.english else key
                     profile_menu.addAction(
-                        key.replace("&", "&&"), lambda checked=False, n=key: preview_profile(n)
+                        name.replace("&", "&&"), lambda checked=False, n=key: preview_profile(n)
                     )
             except (OSError, ValueError):
-                profile_menu.addAction("Восстановить из копии", lambda: open_page(5))
+                profile_menu.addAction(manager.caption("Восстановить из копии"), lambda: open_page(5))
 
         profile_menu.aboutToShow.connect(profile_items)
         menu.addSeparator()
@@ -1364,14 +1447,14 @@ def desktop(app, instance, start_joy=False):
             ("Игры Steam", 1),
             ("Активность", 2),
             ("Диагностика", 3),
-            ("Сеть", 4),
+            ("Настройки", 4),
             ("Дополнительно", 10),
             ("Обновления", 7),
         ]:
-            menu.addAction(label, lambda checked=False, n=page: open_page(n))
+            action(label, lambda checked=False, n=page: open_page(n))
         menu.addSeparator()
 
-        quit_action = menu.addAction("Выйти")
+        quit_action = action("Выйти")
         quit_action.setObjectName("trayExit")
         quit_action.triggered.connect(lambda _checked=False: manager.closeRequested.emit())
         tray.setContextMenu(menu)
@@ -1381,9 +1464,7 @@ def desktop(app, instance, start_joy=False):
         )
         manager.hideWindow.connect(window.hide)
         manager.notify.connect(lambda text: tray.showMessage("NoVPN", text))
-        manager.delivered.connect(
-            lambda k, d: tray.setToolTip("NoVPN · " + d["state"]) if k == "network" else None
-        )
+        manager.delivered.connect(update_tooltip)
         tray.show()
     def restart(tag, proof):
         nonlocal leaving
