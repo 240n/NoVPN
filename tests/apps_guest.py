@@ -127,7 +127,7 @@ def activate_guards(user_command, service):
         service("start", "novpn-apps@1000.socket")
         for action, mode in (("strict", "strict"), ("remove", "via")):
             sp.check_output(user_command("/usr/local/bin/novpn", "--apps", action, STRICT), timeout=10)
-            assert all((PINS / n).exists() for n in ("nv_use", "nv_dial", "nv_egress", "nv_unix_stream"))
+            assert all((PINS / n).exists() for n in ("nv_use", "nv_dial", "nv_egress", "nv_unix_stream", "local", "nv_bind4", "nv_bind6"))
             cmd = user_command(STRICT, "-I", LIB / "apps_client.py", "labels", mode)
             sp.run(cmd, check=True, timeout=8)
         print("PASS light profile has three hooks, first strict rule adds protection before activation", flush=True)
@@ -252,7 +252,7 @@ def verify(user_command, ip, wait, service):
             apps("disarm")
             apps("arm")
             live = {p.name for p in PINS.glob("nv_*")}
-            assert len(live) == 16 and "nv_witness" not in live
+            assert len(live) == 18 and "nv_witness" not in live
             print("PASS network tests without timing witness", flush=True)
             apps_network.full(user_command, ip, wait, service, apps)
         print("PASS unwrapped socket smoke", flush=True)

@@ -1,5 +1,9 @@
 [Unit]
 Description=Restrict new NoVPN torrent scopes for UID %i to the current physical uplink
+# This socket worker normally exits after 400 ms idle. A sequence of
+# successful preflights must not trip the default five-start crash limit.
+StartLimitIntervalSec=10s
+StartLimitBurst=32
 Requires=novpn-torrent@%i.socket novpn-mark@%i.service
 After=novpn-torrent@%i.socket novpn-mark@%i.service
 BindsTo=user@%i.service

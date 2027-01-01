@@ -7,8 +7,9 @@ use super::{
     linux::{Hook, Program},
     split, STRICT,
 };
-use std::io;
+use std::{io, os::fd::OwnedFd};
 
+pub(super) mod bind;
 pub(super) mod wrapper;
 
 const PORT53: i32 = 53u16.to_be() as i32;
@@ -94,6 +95,28 @@ fn prefix(c: &mut Code, base: i16, mut data: &[u8], next: &'static str) {
     c.jump("blocked");
     c.label(next);
 }
+fn option_guard(sockets: Option<&OwnedFd>) -> Code {
+    let mut c = Code::default();
+    c.r(6, 1);
+    c.load(W, 1, 6, 24);
+    c.ne(1, 1, "allow"); // SOL_SOCKET
+    c.load(W, 1, 6, 28);
+    c.eq(1, 25, "check"); // SO_BINDTODEVICE
+    c.eq(1, 62, "check"); // SO_BINDTOIFINDEX
+    c.ne(1, 36, "allow"); // SO_MARK
+    c.label("check");
+    if let Some(map) = sockets {
+        c.load(DW, 2, 6, 0);
+        c.eq(2, 0, "allow");
+        sk(&mut c, map, 2, false);
+        c.eq(0, 0, "allow");
+    }
+    c.ret(0);
+    c.label("allow");
+    c.ret(1);
+    c
+}
+
 enum PeerFilter {
     Steam,
     Strict,
@@ -257,23 +280,7 @@ impl Hooks<'_> {
         Program::load(name, Hook::Cgroup(self.group, 18, attach), c)
     }
     fn options(&self) -> io::Result<Program> {
-        let mut c = Code::default();
-        c.r(6, 1);
-        c.load(W, 1, 6, 24);
-        c.ne(1, 1, "allow"); // SOL_SOCKET
-        c.load(W, 1, 6, 28);
-        c.eq(1, 25, "check");
-        c.eq(1, 62, "check");
-        c.ne(1, 36, "allow");
-        c.label("check");
-        c.load(DW, 2, 6, 0);
-        c.eq(2, 0, "allow");
-        sk(&mut c, self.sockets, 2, false);
-        c.ne(0, 0, "deny");
-        c.label("allow");
-        c.ret(1);
-        c.label("deny");
-        c.ret(0);
+        let c = option_guard(Some(self.sockets));
         Program::load("nv_options", Hook::Cgroup(self.group, 25, 22), c)
     }
     /// A process may inherit an already connected DNS socket from its
@@ -395,8 +402,10 @@ impl Hooks<'_> {
             c,
         )
     }
-    pub(super) fn protections(&self) -> io::Result<Vec<Program>> {
+    pub(super) fn protections(&self, local: &OwnedFd) -> io::Result<Vec<Program>> {
         Ok(vec![
+            self.guard_bind(local, false)?,
+            self.guard_bind(local, true)?,
             self.dns("nv_connect4", 10, false, false)?,
             self.dns("nv_send4", 14, false, false)?,
             self.dns("nv_recv4", 19, false, true)?,

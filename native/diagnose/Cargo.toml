@@ -1,6 +1,6 @@
 [package]
 name = "novpn-diagnose"
-version = "2.6.2"
+version = "2.6.3"
 edition = "2021"
 publish = false
 description = "One-shot connection diagnostics for NoVPN Desktop on Linux"
@@ -12,7 +12,7 @@ httparse = "1"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 socket2 = { version = "0.6", features = ["all"] }
 serde_json = "1"
-simple-dns = "0.11"
+simple-dns = "=1.0.0"
 libc = "0.2"
 
 [profile.release]

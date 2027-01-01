@@ -189,10 +189,10 @@ impl Session {
     }
 }
 
-fn witness(stream: &mut Secure, end: Instant) -> io::Result<Ipv4Addr> {
+fn witness(stream: &mut Secure, end: Instant) -> Result<Ipv4Addr, ExchangeError> {
     let mut bytes = [0u8; 2];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    crate::split::reflected(stream, u16::from_be_bytes(bytes), end).ok_or_else(bad)
+    Ok(crate::split::reflected(stream, u16::from_be_bytes(bytes), end)?.ok_or_else(bad)?)
 }
 fn distinct(a: Ipv4Addr, b: Ipv4Addr) -> io::Result<()> {
     if a == b {
@@ -269,24 +269,24 @@ fn tunnel(
     ip: Ipv4Addr,
     end: Instant,
     phase: &mut Phase,
-) -> io::Result<Session> {
+) -> Result<Session, ExchangeError> {
     tun_ready(device)?;
     let name = device.name.text();
     if cfg.iface == name {
-        return Err(bad());
+        return Err(bad().into());
     }
     let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     s.bind_device(Some(name.as_bytes()))?;
     s.set_linger(Some(Duration::ZERO))?;
     if s.mark()? != 0 || s.device()?.as_deref() != Some(name.as_bytes()) {
-        return Err(bad());
+        return Err(bad().into());
     }
     *phase = Phase::TunnelTls;
     let mut stream = Session::open(links, stamp, s, ip, end)?;
     *phase = Phase::Bind;
     let handle = socket2::SockRef::from(&stream.tls.sock.stream);
     if handle.mark()? != 0 || handle.device()?.as_deref() != Some(name.as_bytes()) {
-        return Err(bad());
+        return Err(bad().into());
     }
     // No user DNS name until Cloudflare sees two distinct senders. The
     // comparison is in memory only, once for each NEW tunnel connection.
@@ -407,7 +407,13 @@ impl Worker {
                     }
                     return Ok(answer);
                 }
-                Err(e) => {
+                Err(ExchangeError::InvalidPacket) => {
+                    // The untrusted stream is dropped by attempt(). Do not
+                    // lend it, retry the question or penalize other names.
+                    *fault = (phase, io::ErrorKind::InvalidData);
+                    break;
+                }
+                Err(ExchangeError::Transport(e)) => {
                     *fault = phase.fault(&e, until);
                     // A silent or invalid cached exchange is not evidence
                     // of an idle close. Keep its replacement private.
@@ -439,7 +445,7 @@ impl Worker {
         path: Ticket,
         until: Instant,
         phase: &mut Phase,
-    ) -> io::Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, ExchangeError> {
         path.check(&self.links)?;
         let ip = SERVERS[self.next];
         let saved = self.open.take().filter(|(old, _)| *old == path);
@@ -612,11 +618,11 @@ impl Dispatch {
             deadline: end,
         };
         for _ in 0..8 {
-            let q = receive(&mut timed, MAX)?;
+            let q = receive(&mut timed, MAX).map_err(ExchangeError::into_io)?;
             let (send, recv) = mpsc::sync_channel(1);
             let admission = self.submit(q, Destination::Tcp(send), explicit, end);
             let answer = recv.recv_timeout(remaining(end)?).map_err(|_| bad())?;
-            frame(&mut timed, &answer)?;
+            client_reply(&mut timed, &answer)?;
             if admission.is_none() {
                 break;
             }

@@ -74,7 +74,7 @@ fn direct_lookup(
         .and_then(|mut f| f.read_exact(&mut id))
         .map_err(Failure::dns_io)?;
     let q = dns::query(name, u16::from_be_bytes(id))?;
-    let a = dot::exchange(&mut tls, &q, until).map_err(Failure::dns_io)?;
+    let a = dot::exchange(&mut tls, &q, until).map_err(dot::ExchangeError::diagnostic)?;
     Ok((q, a))
 }
 /// Negative answers and filtered private/unspecified addresses (including
@@ -109,7 +109,11 @@ fn resolve(net: &Network, name: &str, deadline: Instant) -> Vec<Ipv4Addr> {
             Mode::Direct => direct_lookup(net, ip, name, until),
             _ => break,
         };
-        let Ok((q, a)) = reply else { continue };
+        let (q, a) = match reply {
+            Ok(pair) => pair,
+            Err(Failure::Protocol) if net.mode == Mode::Direct => break,
+            Err(_) => continue,
+        };
         if let Some((mut ips, _)) = wire::content_addresses(&q, &a) {
             ips.truncate(PER_NAME);
             return ips;

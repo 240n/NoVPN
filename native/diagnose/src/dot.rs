@@ -11,7 +11,7 @@ use simple_dns::{Packet, PacketFlag, OPCODE};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -132,12 +132,57 @@ fn frame(stream: &mut impl Write, body: &[u8]) -> io::Result<()> {
     stream.write_all(&bytes)?;
     stream.flush()
 }
-fn receive(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+
+// Local TCP replies can reach 65535 bytes. Send the prefix and the original
+// buffer together without allocating a second copy, including on short writes.
+fn client_reply(stream: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    let len = u16::try_from(body.len()).map_err(|_| bad())?.to_be_bytes();
+    let mut parts = &mut [IoSlice::new(&len), IoSlice::new(body)][..];
+    while !parts.is_empty() {
+        match stream.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    stream.flush()
+}
+
+// A rejected DNS message is specific to this transaction. Never replay it at
+// another resolver or change the shared upstream preference. TLS and socket
+// errors (including InvalidData from rustls) remain transport failures.
+#[derive(Debug)]
+pub(crate) enum ExchangeError {
+    Transport(io::Error),
+    InvalidPacket,
+}
+impl From<io::Error> for ExchangeError {
+    fn from(error: io::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+impl ExchangeError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Transport(error) => error,
+            Self::InvalidPacket => bad(),
+        }
+    }
+
+    pub(crate) fn diagnostic(self) -> crate::Failure {
+        match self {
+            Self::Transport(error) => crate::Failure::dns_io(error),
+            Self::InvalidPacket => crate::Failure::Protocol,
+        }
+    }
+}
+fn receive(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>, ExchangeError> {
     let mut pair = [0; 2];
     stream.read_exact(&mut pair)?;
     let len = usize::from(u16::from_be_bytes(pair));
     if !(12..=limit).contains(&len) {
-        return Err(bad());
+        return Err(ExchangeError::InvalidPacket);
     }
     let mut body = vec![0; len];
     stream.read_exact(&mut body)?;
@@ -150,6 +195,19 @@ fn receive(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 fn request_limit(raw: &[u8]) -> Option<usize> {
     question(raw).map(|p| p.0)
 }
+
+// Preserve the exact IN question set accepted by NoVPN 2.6.2. simple-dns
+// 1.0 also recognizes 26 more codes and parses private/unknown QTYPEs.
+// Admitting additional questions needs a policy decision, independent of
+// parser upgrades. This restriction does not apply to response records.
+fn permitted_qtype(code: u16) -> bool {
+    matches!(
+        code,
+        1..=18 | 20..=23 | 28 | 29 | 33 | 35..=37 | 43 | 45..=49
+            | 63..=65 | 108 | 109 | 255 | 257
+    )
+}
+
 fn question(raw: &[u8]) -> Option<(usize, String)> {
     if !(17..=MAX).contains(&raw.len())
         || raw[2] & 0xfe != 0
@@ -179,7 +237,7 @@ fn question(raw: &[u8]) -> Option<(usize, String)> {
         i += n;
     }
     let qt = u16::from_be_bytes(raw.get(i..i + 2)?.try_into().ok()?);
-    if matches!(qt, 0 | 41 | 249..=254 | 65535) || raw.get(i + 2..i + 4)? != [0, 1] {
+    if !permitted_qtype(qt) || raw.get(i + 2..i + 4)? != [0, 1] {
         return None;
     }
     i += 4;
@@ -211,11 +269,11 @@ fn question(raw: &[u8]) -> Option<(usize, String)> {
     let [q] = p.questions.as_slice() else {
         return None;
     };
-    let name = q
-        .qname
-        .to_string()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let mut name = q.qname.to_string();
+    if name.ends_with('.') {
+        name.pop();
+    }
+    name.make_ascii_lowercase();
     (name.len() <= 253
         && name.contains('.')
         && ![
@@ -238,7 +296,69 @@ fn question(raw: &[u8]) -> Option<(usize, String)> {
         }))
     .then_some((limit, name))
 }
+// A dense address set can otherwise allocate thousands of identical owner
+// names. Only fold fixed-width IN A/AAAA records pointing directly at the
+// single, uncompressed question. Every possible TTL and address is legal.
+// Keep one representative for simple-dns and never edit the client's bytes.
+// If an offset could refer to a removed byte, parse the original instead.
+fn compact_addresses(raw: &[u8]) -> Option<Vec<u8>> {
+    let header = raw.get(..12)?;
+    let count = usize::from(u16::from_be_bytes([header[6], header[7]]));
+    if count < 32 || header[4..6] != [0, 1] || header[8..11] != [0, 0, 0] {
+        return None;
+    }
+    let mut pos = 12;
+    loop {
+        let size = usize::from(*raw.get(pos)?);
+        pos += 1;
+        if size == 0 {
+            break;
+        }
+        if size > 63 || pos + size >= 267 {
+            return None;
+        }
+        pos += size;
+    }
+    let kind = raw.get(pos..pos + 4)?;
+    let width = match kind {
+        [0, 1, 0, 1] => 4,
+        [0, 28, 0, 1] => 16,
+        _ => return None,
+    };
+    pos += 4;
+    let stride = 12 + width;
+    let end = pos + count * stride;
+    let records = raw.get(pos..end)?;
+    let extra = &raw[end..];
+    // At most one small OPT or TXT. Neither RDATA carries compressed names.
+    // Anything else (including CNAME and DNSSEC) keeps all original offsets.
+    match (header[11], extra) {
+        (0, []) => {}
+        (1, [0, 0, 41, ..] | [0xc0, 12, 0, 16, ..]) if extra.len() <= MAX => {}
+        _ => return None,
+    }
+    for rr in records.chunks_exact(stride) {
+        if rr[..2] != [0xc0, 12] || &rr[2..6] != kind || rr[10..12] != [0, width as u8] {
+            return None;
+        }
+    }
+    let mut view = Vec::with_capacity(pos + stride + extra.len());
+    view.extend_from_slice(&raw[..pos + stride]);
+    view[6..8].copy_from_slice(&1u16.to_be_bytes());
+    view.extend_from_slice(extra);
+    Some(view)
+}
+
 fn matches_answer(query: &[u8], answer: &[u8]) -> bool {
+    // Reject unrelated transactions before allocating for their records.
+    if query.len() < 12 || answer.len() < 12 || query[..2] != answer[..2] {
+        return false;
+    }
+    let compact = compact_addresses(answer);
+    parsed_match(query, compact.as_deref().unwrap_or(answer))
+}
+
+fn parsed_match(query: &[u8], answer: &[u8]) -> bool {
     let (Ok(q), Ok(a)) = (Packet::parse(query), Packet::parse(answer)) else {
         return false;
     };
@@ -277,12 +397,16 @@ fn reply(raw: &[u8], code: u8, truncated: bool) -> Vec<u8> {
     }
     out
 }
-pub(crate) fn exchange(tls: &mut Secure, request: &[u8], end: Instant) -> io::Result<Vec<u8>> {
+pub(crate) fn exchange(
+    tls: &mut Secure,
+    request: &[u8],
+    end: Instant,
+) -> Result<Vec<u8>, ExchangeError> {
     tls.sock.deadline = end;
     frame(tls, request)?;
     let body = receive(tls, 65535)?;
     if !matches_answer(request, &body) {
-        return Err(bad());
+        return Err(ExchangeError::InvalidPacket);
     }
     Ok(body)
 }
@@ -355,11 +479,14 @@ impl Relay {
                     self.pool.save(server, tls);
                     return body;
                 }
-                Err(e) if after_reuse_error(server, e.kind()) != server => {
+                Err(ExchangeError::InvalidPacket) => return reply(query, 2, false),
+                Err(ExchangeError::Transport(e))
+                    if after_reuse_error(server, e.kind()) != server =>
+                {
                     self.pool.health.observe((), server, at, false);
                     defer = Some(server);
                 }
-                Err(_) => {}
+                Err(ExchangeError::Transport(_)) => {}
             }
         }
         let order = self.pool.health.order((), Instant::now(), defer);
@@ -370,10 +497,14 @@ impl Relay {
                 break;
             }
             if let Ok(mut tls) = self.fresh(server, until) {
-                if let Ok(body) = exchange(&mut tls, query, until) {
-                    self.pool.health.observe((), server, at, true);
-                    self.pool.save(server, tls);
-                    return body;
+                match exchange(&mut tls, query, until) {
+                    Ok(body) => {
+                        self.pool.health.observe((), server, at, true);
+                        self.pool.save(server, tls);
+                        return body;
+                    }
+                    Err(ExchangeError::InvalidPacket) => return reply(query, 2, false),
+                    Err(ExchangeError::Transport(_)) => {}
                 }
             }
             self.pool.health.observe((), server, at, false);
@@ -406,13 +537,13 @@ fn handle(job: Job, end: Instant, relay: &mut Relay) -> io::Result<()> {
                 deadline: end,
             };
             for _ in 0..8 {
-                let query = receive(&mut timed, MAX)?;
+                let query = receive(&mut timed, MAX).map_err(ExchangeError::into_io)?;
                 let body = if request_limit(&query).is_some() {
                     relay.answer(&query, end)
                 } else {
                     reply(&query, 5, false)
                 };
-                frame(&mut timed, &body)?;
+                client_reply(&mut timed, &body)?;
             }
         }
     }
@@ -577,6 +708,164 @@ mod tests {
         data
     }
 
+    fn query_for(ty: u16) -> Vec<u8> {
+        let mut data = question("App.Example.TEST");
+        let pos = data.len() - 4;
+        data[pos..pos + 2].copy_from_slice(&ty.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn admission_rejects_unknown_and_private_types_before_forwarding() {
+        for ty in [
+            0, 19, 39, 41, 50, 249, 250, 251, 252, 253, 254, 256, 32769, 64000, 65279, 65280,
+            65400, 65534, 65535,
+        ] {
+            assert_eq!(request_limit(&query_for(ty)), None, "{ty}");
+        }
+        for ty in [1, 5, 15, 16, 28, 33, 43, 46, 47, 48, 64, 65, 255, 257] {
+            assert_eq!(
+                super::question(&query_for(ty)),
+                Some((512, "app.example.test".to_owned())),
+                "{ty}"
+            );
+        }
+        let mut q = query_for(64000);
+        q[11] = 1;
+        q.extend([0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]);
+        assert!(Packet::parse(&q).is_ok());
+        assert_eq!(request_limit(&q), None);
+    }
+
+    #[test]
+    fn question_policy_matches_the_complete_262_set() {
+        let expected = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 28, 29,
+            33, 35, 36, 37, 43, 45, 46, 47, 48, 49, 63, 64, 65, 108, 109, 255, 257,
+        ];
+        let mut q = query_for(1);
+        let pos = q.len() - 4;
+        let accepted: Vec<_> = (0..=u16::MAX)
+            .filter(|ty| {
+                q[pos..pos + 2].copy_from_slice(&ty.to_be_bytes());
+                request_limit(&q).is_some()
+            })
+            .collect();
+        assert_eq!(accepted, expected);
+    }
+
+    #[test]
+    fn case_is_insensitive_but_class_and_type_are_exact() {
+        let q = query_for(65);
+        let mut answer = reply(&q, 0, false);
+        let end = answer.len() - 4;
+        answer[12..end].make_ascii_lowercase();
+        assert!(matches_answer(&q, &answer));
+        answer[end + 2] |= 0x80;
+        assert!(!matches_answer(&q, &answer));
+        answer[end + 2] = 0;
+        // A private additional RR is not a request for a private type.
+        answer[11] = 1;
+        answer.extend([0xc0, 12, 0xff, 0x00, 0, 1, 0, 0, 0, 42, 0, 2, 1, 2]);
+        assert!(matches_answer(&q, &answer));
+    }
+
+    fn address_set(ty: u16, count: u16) -> (Vec<u8>, Vec<u8>) {
+        let q = query_for(ty);
+        let mut a = reply(&q, 0, false);
+        a[6..8].copy_from_slice(&count.to_be_bytes());
+        let width = if ty == 1 { 4 } else { 16 };
+        for i in 0..count {
+            a.extend([0xc0, 12, 0, ty as u8, 0, 1, 0, 0, 0, 30, 0, width]);
+            a.extend(std::iter::repeat_n(i as u8, usize::from(width)));
+        }
+        (q, a)
+    }
+
+    #[test]
+    fn dense_sets_keep_full_wire_data_and_validate_the_last_record() {
+        for ty in [1, 28] {
+            let (q, mut a) = address_set(ty, 128);
+            let original = a.clone();
+            let compact = compact_addresses(&a).unwrap();
+            assert!(compact.len() < 100);
+            assert!(matches_answer(&q, &a));
+            assert_eq!(a, original);
+            assert!(!matches_answer(&q, &a[..a.len() - 1]));
+            a[11] = 1;
+            a.extend([0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 4, 0, 12, 0, 0]);
+            assert!(compact_addresses(&a).is_some());
+            assert!(matches_answer(&q, &a));
+            *a.last_mut().unwrap() = 1;
+            assert!(!matches_answer(&q, &a));
+            let mut txt = original;
+            txt[11] = 1;
+            txt.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 30, 0, 2, 1, b'x']);
+            assert!(matches_answer(&q, &txt));
+            txt.pop();
+            assert!(!matches_answer(&q, &txt));
+        }
+    }
+
+    #[test]
+    fn mixed_or_indirect_records_use_the_original_packet() {
+        let (q, a) = address_set(1, 64);
+        for offset in [0, 1, 2, 3, 4, 5, 10, 11] {
+            let mut changed = a.clone();
+            changed[q.len() + 40 * 16 + offset] ^= 1;
+            assert!(compact_addresses(&changed).is_none());
+            assert_eq!(
+                matches_answer(&q, &changed),
+                Packet::parse(&changed).is_ok()
+            );
+        }
+        let mut mixed = a.clone();
+        mixed[11] = 1;
+        mixed.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 2, 0xc0, 12]);
+        assert!(compact_addresses(&mixed).is_none());
+        assert!(matches_answer(&q, &mixed));
+        for n in 0..a.len() {
+            assert!(compact_addresses(&a[..n]).is_none());
+        }
+    }
+
+    #[test]
+    fn compact_validation_agrees_with_full_parsing() {
+        for ty in [1, 28] {
+            let (q, mut a) = address_set(ty, 32);
+            assert!(compact_addresses(&a).is_some());
+            a[11] = 1;
+            a.extend([0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 4, 0, 12, 0, 0]);
+            for n in 0..=a.len() {
+                assert_eq!(matches_answer(&q, &a[..n]), parsed_match(&q, &a[..n]));
+            }
+            for i in 0..a.len() {
+                for bit in [1, 128] {
+                    a[i] ^= bit;
+                    assert_eq!(
+                        matches_answer(&q, &a),
+                        parsed_match(&q, &a),
+                        "{ty} byte {i}"
+                    );
+                    a[i] ^= bit;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_rejection_is_distinct_from_socket_and_tls_errors() {
+        let invalid = receive(&mut &[0u8, 11][..], 65535).unwrap_err();
+        assert!(matches!(invalid, ExchangeError::InvalidPacket));
+        assert_eq!(invalid.diagnostic(), crate::Failure::Protocol);
+        let truncated = receive(&mut &[0u8, 12, 1][..], 65535).unwrap_err();
+        assert!(
+            matches!(truncated, ExchangeError::Transport(ref e) if e.kind()==io::ErrorKind::UnexpectedEof)
+        );
+        let tls = ExchangeError::from(io::Error::from(io::ErrorKind::InvalidData));
+        assert!(matches!(tls, ExchangeError::Transport(_)));
+    }
+
     #[test]
     fn bounded_public_questions_only() {
         let q = question("www.example.com");
@@ -675,5 +964,37 @@ mod tests {
         assert!(receive(&mut &[0u8, 0][..], MAX).is_err());
         assert!(frame(&mut Vec::new(), &vec![0; 65536]).is_err());
         assert!(remaining(Instant::now() - Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn local_tcp_replies_survive_short_and_interrupted_writes() {
+        struct Short(Vec<u8>, bool);
+        impl Write for Short {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.push(buf[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = Short(Vec::new(), true);
+        let q = question("example.org");
+        client_reply(&mut w, &q).unwrap();
+        let mut expected = Vec::new();
+        frame(&mut expected, &q).unwrap();
+        assert_eq!(w.0, expected);
+        let mut full = Vec::new();
+        let large = vec![44; 65535];
+        client_reply(&mut full, &large).unwrap();
+        assert_eq!(receive(&mut &full[..], 65535).unwrap(), large);
+        assert!(client_reply(&mut Vec::new(), &vec![0; 65536]).is_err());
+        assert_eq!(
+            client_reply(&mut &mut [0u8; 1][..], &q).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
     }
 }

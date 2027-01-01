@@ -243,10 +243,27 @@ def main():
             assert info(parent) == (0, b"")
         runpy.run_path("/guest.py")["desktop_client"]()
     elif kind == "adapter":
+        pending = None
         for tag in ("labWan", "labWifi", "labWan"):
             assert input() == tag
+            active, other = ("192.0.2.2", "10.55.55.2")
+            if tag == "labWifi":
+                active, other = other, active
+            if pending is not None:
+                # The fd remembers the previous NIC. It cannot silently
+                # become a new listener on either address after handover.
+                for addr in (active, other):
+                    try:
+                        pending.bind((addr, 0))
+                    except PermissionError:
+                        pass
+                    else:
+                        raise AssertionError(("stale socket accepted", tag, addr))
+                pending.close()
+            pending = socket.socket(type=socket.SOCK_DGRAM)
             with socket.socket(type=socket.SOCK_DGRAM) as so:
                 assert info(so) == (M, tag.encode()), (info(so), tag)
+                so.bind((active, 0))
                 so.settimeout(3)
                 so.connect((D, 6000))
                 so.send(b"adapter")
@@ -254,6 +271,7 @@ def main():
             for ty in (1, 2):
                 dns("127.0.0.53", ty, D)
             print("OK", tag, flush=True)
+        pending.close()
     elif kind == "editor":
         sys.path.insert(0, str(SELF.parent))
         import rules

@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, fs, io};
 pub(super) struct Kernel {
     symbols: BTreeMap<String, u32>,
     offsets: BTreeMap<String, i16>,
+    pub sockaddr_in6: Option<u32>,
 }
 
 fn word(bytes: &[u8], at: usize) -> io::Result<usize> {
@@ -71,9 +72,14 @@ impl Kernel {
             }
             let key = name(item, 0)?;
             if kind == 4 {
+                if key == "sockaddr_in6" {
+                    kernel.sockaddr_in6 = Some(id);
+                }
                 if !matches!(
                     key,
                     "task_struct"
+                        | "bpf_sock_addr_kern"
+                        | "sockaddr_in6"
                         | "css_set"
                         | "cgroup"
                         | "kernfs_node"
@@ -90,7 +96,13 @@ impl Kernel {
                     continue;
                 }
                 wanted.push((key, item, 0usize, 0u8));
-            } else if kind == 12 && (key.starts_with("bpf_lsm_") || key == "bpf_path_d_path") {
+            } else if kind == 12
+                && (key.starts_with("bpf_lsm_")
+                    || matches!(
+                        key,
+                        "bpf_path_d_path" | "bpf_cast_to_kern_ctx" | "bpf_rdonly_cast"
+                    ))
+            {
                 kernel.symbols.insert(key.to_owned(), id);
             }
         }

@@ -21,7 +21,7 @@ use std::{
 };
 const DNS_RUNTIME: &str = "/run/novpn/dns.conf";
 const DNS_SERVICE: &str = "novpn-dns.service";
-const LOCK: &str = "/run/novpn/network.lock";
+pub(crate) const LOCK: &str = "/run/novpn/network.lock";
 const CREATED: &str = "/run/novpn/nft.created";
 fn bind_dns(template: &str, dev: &str) -> io::Result<String> {
     if !config::physical(dev) {
@@ -197,7 +197,9 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
         }
         // Block plain requests independently of the redirect before any
         // change of routes, process or listener. A dead stub must stay closed.
-        if cfg.dns_tls && (starting || dns_changed || !filter::protected(&client, adapter, happ)) {
+        let rebuild_fence =
+            cfg.dns_tls && (starting || dns_changed || !filter::protected(&client, adapter, happ));
+        if rebuild_fence {
             client.send(&crate::dns::lockdown(&cfg.mark_text, adapter, happ))?;
         }
         if cfg.dns_tls {
@@ -221,12 +223,20 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
             atomic(UPLINK, &format!("{dev}\n"), 0o644)?;
             println!("Интерфейс NoVPN: {old} → {dev}")
         }
-        crate::apps::network(true)?;
+        // A damaged strict profile must not prevent DNS repair for everyone.
+        let app_routes = crate::apps::network(true);
         if dns_changed {
             atomic(DNS_RUNTIME, &dns, 0o644)?
         }
         if !starting {
-            repair_dns(&client, changed || dns_changed, cfg.dns_tls, adapter, happ)?;
+            // A new split fence needs the current resolver's dynamic UID.
+            repair_dns(
+                &client,
+                changed || dns_changed || (happ && rebuild_fence),
+                cfg.dns_tls,
+                adapter,
+                happ,
+            )?;
             if cfg.dns_tls
                 && (!filter::dns_ready(&client, true, adapter, happ)
                     || !filter::protected(&client, adapter, happ))
@@ -251,7 +261,8 @@ fn apply(cfg: &Config, action: &str) -> io::Result<()> {
         if !happ {
             unlink(crate::dns_tunnels::PATH)?;
         }
-        domains::save(&records)
+        domains::save(&records)?;
+        app_routes
     })();
     if result.is_err() && starting && saved.is_none() {
         if let Err(e) = cleanup(&client, &cfg.policy) {

@@ -202,6 +202,15 @@ def desktop_client():
         replied = Path("/tmp/desktop-announced")
         wait(lambda: replied.is_file() or process.poll() is not None, 25)
         assert replied.is_file() and Path("/tmp/desktop-asked").is_file(), process.returncode
+        if Path("/with-app-rules").is_file():
+            # A successful tracker reply alone says nothing about the
+            # listening sockets that libtorrent opened on other interfaces.
+            rows = sp.check_output(["ss", "-Hnlutp"], text=True, timeout=5).splitlines()
+            local = [(p[0], p[4]) for line in rows if f"pid={process.pid}," in line
+                     if len(p := line.split()) >= 5]
+            assert {proto for proto, _ in local} == {"tcp", "udp"}, local
+            assert all("%labWan:" in addr for _, addr in local), local
+            print("PASS qBittorrent TCP and UDP listeners only on labWan", flush=True)
         print(
             "PASS qBittorrent native client resolved a private lab tracker and announced over labWan",
             flush=True,

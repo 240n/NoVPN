@@ -1,6 +1,6 @@
 //! DNS address translation for a single verified --torrent scope.
 //! No DNS payload parsing, PID lookup, background work or shared stub.
-use super::{bind_once, resolver_packet, DNS1, LOCAL_DNS, LOOPBACK, PORT53};
+use super::{bind, bind_once, resolver_packet, DNS1, LOCAL_DNS, LOOPBACK, PORT53};
 use crate::{
     apps::{asm::*, hooks::sk, linux},
     socket_mark::{ResolverPeers, WrapperDns},
@@ -12,17 +12,20 @@ const STUB: u32 = u32::from_ne_bytes([127, 0, 0, 53]);
 // Legacy --torrent runs in its own cgroup. Programs need no process
 // classification here. Translate the hard-coded resolved stub only, before
 // route lookup, without ever letting a packet reach the system resolver.
-pub(crate) fn wrapper_dns(index: u32, secure: bool) -> io::Result<WrapperDns> {
+pub(crate) fn wrapper_dns(uid: u32, index: u32, secure: bool) -> io::Result<WrapperDns> {
     let sockets = linux::storage(&linux::types()?, true)?;
+    let local = bind::wrapper_index(uid, index)?;
     let ipv6 = crate::policy::families().any(|f| f == crate::rtnl::V6);
     Ok(WrapperDns {
         secure,
+        options: super::option_guard(None).finish()?,
         ingress: wrapper_packets(index, secure, false)?,
         egress: wrapper_packets(index, secure, true)?,
-        ipv4: wrapper_peers(&sockets, index, secure, false)?,
+        ipv4: wrapper_peers(&sockets, &local, index, secure, false)?,
         ipv6: ipv6
-            .then(|| wrapper_peers(&sockets, index, secure, true))
+            .then(|| wrapper_peers(&sockets, &local, index, secure, true))
             .transpose()?,
+        _local: local,
         _sockets: sockets,
     })
 }
@@ -44,6 +47,7 @@ fn ipv4_offset(c: &mut Code, v6: bool, native: &'static str) -> i16 {
 
 fn wrapper_peers(
     sockets: &OwnedFd,
+    local: &OwnedFd,
     index: u32,
     secure: bool,
     v6: bool,
@@ -66,6 +70,7 @@ fn wrapper_peers(
     reply.label("allow");
     reply.ret(1);
     Ok(ResolverPeers {
+        bind: bind::wrapper(local, index, v6)?,
         connect: wrapper_request(sockets, index, secure, v6, false)?,
         send: wrapper_request(sockets, index, secure, v6, true)?,
         reply: reply.finish()?,

@@ -15,6 +15,7 @@ mod runtime;
 mod split;
 mod steam_tools;
 mod strict;
+pub(crate) use strict::bind::{prepare_wrapper, retire_wrapper, wrapper_path, WRAPPER};
 pub(crate) use strict::wrapper::wrapper_dns;
 mod updates;
 
@@ -45,6 +46,9 @@ const MAX_RULES: usize = 512;
 // to verify live profiles on an ordinary installation.
 const BASIC: &[&str] = &["nv_launch", "nv_fork", "nv_create"];
 const STRICT_PINS: &[&str] = &[
+    "local",
+    "nv_bind4",
+    "nv_bind6",
     "nv_connect4",
     "nv_send4",
     "nv_recv4",
@@ -171,17 +175,22 @@ fn current(dir: &Path, index: &OwnedFd) -> io::Result<Option<(&'static str, Owne
     }
     Err(io::Error::other("Активная карта правил не найдена."))
 }
+fn strict_attached(dir: &Path) -> io::Result<bool> {
+    let active = dir.join(STRICT_PINS[0]).try_exists()?;
+    for pin in &STRICT_PINS[1..] {
+        if dir.join(pin).try_exists()? != active {
+            return Err(io::Error::other(
+                "Не все фильтры активны. Строгий режим не включён.",
+            ));
+        }
+    }
+    Ok(active)
+}
 /// Only arm packet and resolver hooks when a strict rule is requested.
 /// Keep them until logout: removing a rule must not weaken a running client.
 fn ensure_guards(dir: &Path, uid: u32, index: &OwnedFd) -> io::Result<()> {
-    let count = STRICT_PINS.iter().filter(|n| dir.join(n).exists()).count();
-    if count == STRICT_PINS.len() {
+    if strict_attached(dir)? {
         return Ok(());
-    }
-    if count != 0 {
-        return Err(io::Error::other(
-            "Не все фильтры активны. Строгий режим не включён.",
-        ));
     }
     let kernel = btf::Kernel::running()?;
     let group = group(uid);
@@ -196,9 +205,11 @@ fn ensure_guards(dir: &Path, uid: u32, index: &OwnedFd) -> io::Result<()> {
     let device = linux::get(&dir.join("device"))?;
     // During boot a strict profile is still enforced without a verified
     // uplink. An all-zero ifindex explicitly refuses strict socket creation.
-    if linux::lookup::<8>(&device, &0u32.to_ne_bytes())? != live_route()? {
+    let active = live_route()?;
+    if linux::lookup::<8>(&device, &0u32.to_ne_bytes())? != active {
         return Err(invalid());
     }
+    let local = strict::bind::index(uplink(active))?;
     let steam = linux::get(&dir.join("steam"))?;
     let protections = hooks::Hooks {
         tunnel: &linux::get(&dir.join("tunnel"))?,
@@ -213,8 +224,9 @@ fn ensure_guards(dir: &Path, uid: u32, index: &OwnedFd) -> io::Result<()> {
         sockets: &sockets,
         measure: false,
     }
-    .protections()?;
-    let mut created = Vec::new();
+    .protections(&local)?;
+    let mut created = vec![dir.join("local")];
+    linux::pin(&local, &created[0])?;
     for program in protections {
         let path = dir.join(program.name);
         if let Err(e) = program.link().and_then(|fd| linux::pin(&fd, &path)) {
@@ -393,6 +405,9 @@ fn live_route() -> io::Result<[u8; 8]> {
     };
     Ok(route(dev, cfg.policy.mark, cfg.dns_tls))
 }
+fn uplink(route: [u8; 8]) -> u32 {
+    u64::from_le_bytes(route) as u32 & i32::MAX as u32
+}
 /// Called by existing network events only. No timer, polling or new daemon.
 /// On loss, refuse new connections rather than reusing a stale ifindex.
 pub(crate) fn network(online: bool) -> io::Result<()> {
@@ -400,8 +415,33 @@ pub(crate) fn network(online: bool) -> io::Result<()> {
         return Ok(());
     }
     let mut latest = None;
+    let mut current_route = || {
+        *latest.get_or_insert_with(|| {
+            if online {
+                if let Ok(live) = live_route() {
+                    return live;
+                }
+            }
+            route(0, 0, false)
+        })
+    };
+    let mut locals = strict::bind::Refresh::default();
+    let mut problem = Ok(());
     for item in fs::read_dir("/sys/fs/bpf")? {
         let item = item?;
+        if let Some(uid) = item
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix(WRAPPER))
+            .and_then(id)
+        {
+            let refresh = strict::bind::active_wrapper(uid).and_then(|map| match map {
+                Some(local) => locals.replace(&local, uplink(current_route())),
+                None => Ok(()),
+            });
+            problem = problem.and(refresh);
+            continue;
+        }
         let Some(uid) = item
             .file_name()
             .to_str()
@@ -418,17 +458,25 @@ pub(crate) fn network(online: bool) -> io::Result<()> {
             continue;
         }
         preferred::prune(uid, online);
-        let update = latest.get_or_insert_with(|| {
-            if online {
-                if let Ok(live) = live_route() {
-                    return live;
-                }
-            }
-            route(0, 0, false)
-        });
+        let mut update = current_route();
         let fd = linux::get(&item.path().join("device"))?;
-        if linux::lookup::<8>(&fd, &0u32.to_ne_bytes())? != *update {
-            linux::replace_route(&fd, *update)?;
+        // A missing hook or address map must not leave the old uplink
+        // available to strict sockets. Continue refreshing the other users.
+        if online {
+            let refresh = strict_attached(&item.path()).and_then(|active| {
+                if active {
+                    let local = linux::get(&item.path().join("local"))?;
+                    locals.replace(&local, uplink(update))?;
+                }
+                Ok(())
+            });
+            if refresh.is_err() {
+                update[..4].fill(0);
+                problem = problem.and(refresh);
+            }
+        }
+        if linux::lookup::<8>(&fd, &0u32.to_ne_bytes())? != update {
+            linux::replace_route(&fd, update)?;
         }
         let dir = item.path();
         if online && split::active(&dir)? && !dataplane::initialized(&dir)? {
@@ -439,7 +487,7 @@ pub(crate) fn network(online: bool) -> io::Result<()> {
             dataplane::changed(uid, &dir, online)?;
         }
     }
-    Ok(())
+    problem
 }
 fn lab() -> io::Result<bool> {
     Ok(Path::new("/novpn-lab").is_file()
@@ -524,6 +572,7 @@ pub fn run(args: &[&str]) -> io::Result<()> {
                 detach(&dir)?;
                 return arm(uid, &dir, false);
             }
+            strict_attached(&dir)?;
             split::publish(uid, &dir, &split::stored(uid)?, true).map(|_| ())
         }
         ["resume", _] => arm(uid, &dir, false),
@@ -548,10 +597,12 @@ mod tests {
     fn encrypted_route_is_atomic_and_never_opens_a_missing_link() {
         for invalid in [0, 1, 0x8000_0000, u32::MAX] {
             assert_eq!(route(invalid, 42, true), route(0, 42, false));
+            assert_eq!(uplink(route(invalid, 42, true)), 0);
         }
         for dev in [2, 37, 0x7fff_ffff] {
             for tls in [false, true] {
                 let word = u64::from_le_bytes(route(dev, 0xf000_2024, tls));
+                assert_eq!(uplink(word.to_le_bytes()), dev);
                 assert_eq!(word >> 32, 0xf000_2024);
                 assert_eq!(word as u32 & i32::MAX as u32, dev);
                 assert_eq!((word as i32).is_negative(), tls);

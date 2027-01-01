@@ -297,7 +297,23 @@ pub fn lockdown(mark: &str, adapter: Option<&str>, happ: bool) -> String {
         // order. Validate the final destination after DNAT, including local
         // redirection by a third-party client. Never let a new TUN take DNS.
         let iface = adapter.expect("split requires adapter");
+        // A late kernel reset can lack both the resolver socket and its
+        // conntrack ID. Keep the exact, previously admitted tunnel tuple in
+        // this independent table across replacement of the redirect rules.
+        // The resolver supplies its dynamic UID only after binding the stubs.
         extra.push_str(&format!(r#"    set dns_outside {{ type iface_index; }}
+    set dot_paths {{ type ipv4_addr . inet_service . ipv4_addr; flags dynamic,timeout; timeout 5m; gc-interval 30s; size 4096; }}
+    chain dot_record {{
+    }}
+    chain dot_reset {{
+        meta skuid 0-4294967294 return
+        ip saddr . tcp sport . ip daddr @dot_paths counter drop
+    }}
+    chain dot_paths_post {{
+        type filter hook postrouting priority mangle + 5; policy accept;
+        tcp dport 853 meta iif 0 meta mark 0 meta oifkind {{ "tun", "amneziawg" }} jump dot_record
+        tcp dport 853 meta iif 0 meta mark 0 tcp flags & rst == rst oifname @uplink jump dot_reset
+    }}
     chain split_check {{
         type filter hook output priority filter - 11; policy accept;
         meta oif @dns_outside return
@@ -493,6 +509,14 @@ table ip novpn_dns {{
 }
 pub const SWITCH: &str = "/run/novpn/dns-switch.lock";
 
+fn bind_tracker(uid: u32) -> String {
+    let peers = crate::route_guard::TLS_PEERS;
+    format!(
+        "flush chain inet novpn_dot dot_record\n\
+         add rule inet novpn_dot dot_record meta skuid {uid} ip daddr {{ {peers} }} update @dot_paths {{ ip saddr . tcp sport . ip daddr }} return\n"
+    )
+}
+
 /// On a planned adapter handover the old table stays in force until the
 /// complete replacement is committed. A closed local listener may temporarily
 /// reject a lookup, but the request must not reach the shared DNS stub.
@@ -565,13 +589,15 @@ pub fn run() -> io::Result<()> {
                 || (owned_pair("src 127.0.0.59 and sport = :536")?
                     && owned_pair("src [::1] and sport = :536")?))
         {
-            let mut rules = script(&cfg.mark_text, &device, owner()?, cfg.dns_tls, happ);
+            let uid = owner()?;
+            let mut rules = script(&cfg.mark_text, &device, uid, cfg.dns_tls, happ);
             if adapter {
                 rules.push_str(&adapter_rules(&device, happ, &cfg.mark_text));
             } else {
                 rules.push_str("destroy table inet novpn_dns\n");
             }
             if happ {
+                rules.push_str(&bind_tracker(uid));
                 // If discovery failed, install no additional trusted indices.
                 // The worker still requires a valid registry for ordinary DNS.
                 let entries = dns_tunnels::load().unwrap_or_default();
@@ -624,6 +650,22 @@ mod tests {
             script("0x2024", "en0", 42, false, false),
         ] {
             assert!(!inactive.contains("dot_pin") && !inactive.contains("dot_tunnels"));
+        }
+    }
+    #[test]
+    fn tunnel_resets_only_match_recorded_ownerless_packets_on_the_wan() {
+        let split = lockdown("0x2024", Some("en0"), true);
+        assert!(split.contains("tcp dport 853 meta iif 0 meta mark 0 meta oifkind { \"tun\", \"amneziawg\" } jump dot_record"));
+        assert!(split.contains("tcp dport 853 meta iif 0 meta mark 0 tcp flags & rst == rst oifname @uplink jump dot_reset"));
+        assert!(split.contains("meta skuid 0-4294967294 return\n        ip saddr . tcp sport . ip daddr @dot_paths counter drop"));
+        assert!(split.contains("timeout 5m; gc-interval 30s; size 4096"));
+        let record = bind_tracker(42);
+        assert!(record.starts_with("flush chain inet novpn_dot dot_record\n"));
+        assert!(record.contains("meta skuid 42 ip daddr { 1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2 } update @dot_paths { ip saddr . tcp sport . ip daddr }"));
+        assert!(!record.contains("flush set"));
+        for dev in [Some("en0"), None] {
+            let rules = lockdown("0x2024", dev, false);
+            assert!(!rules.contains("dot_record") && !rules.contains("dot_paths"));
         }
     }
     #[test]
