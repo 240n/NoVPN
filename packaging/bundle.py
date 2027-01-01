@@ -24,6 +24,10 @@ def bundle(build, require_signature=False):
     if f"version='{version}'".encode() not in files[updates.ASSET][:4096]:
         raise ValueError("Rebuild the installer for the current VERSION")
     files["SHA256SUMS"] = checks.encode()
+    license_path = ROOT / "LICENSE"
+    if license_path.is_symlink() or not license_path.is_file():
+        raise ValueError("Missing release license")
+    files["LICENSE"] = license_path.read_bytes()
     signature = build / (updates.ASSET + ".sig")
     if require_signature or signature.exists() or signature.is_symlink():
         updates.verify_signature(files[updates.ASSET], signature, version)

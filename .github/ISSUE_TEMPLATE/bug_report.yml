@@ -10,7 +10,7 @@ body:
     attributes:
       label: Версия NoVPN и система
       description: Укажите версию приложения, дистрибутив и, если знаете, версию ядра Linux.
-      placeholder: NoVPN 2.5.1, Arch Linux, KDE Plasma
+      placeholder: NoVPN 2.6.0, Arch Linux, KDE Plasma
     validations:
       required: true
   - type: textarea

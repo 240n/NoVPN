@@ -44,6 +44,7 @@ def build_check(version, dest):
     with zipfile.ZipFile(buffer, "w") as bundle:
         for name, data in {
             "__main__.py": (ROOT / "packaging/observer_check.py").read_bytes(),
+            "LICENSE": (ROOT / "LICENSE").read_bytes(),
             "VERSION": version + "\n",
             "novpn-steam-rs": binary,
             "observer.sha256": hashlib.sha256(binary).hexdigest(),

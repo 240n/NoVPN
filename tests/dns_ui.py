@@ -39,7 +39,8 @@ def check_commands():
           patch.object(manager.routing, "json_cmd", side_effect=OSError),
           patch.object(manager.updates, "installed") as installed):
         for tag, expected in (("", False), ("v2.3.2", False), ("v2.4.0", False),
-                              ("v2.4.1-rc.1", True), ("v2.4.1", True), ("v2.5.0", True), ("v2.5.1", True)):
+                              ("v2.4.1-rc.1", True), ("v2.4.1", True), ("v2.5.0", True), ("v2.5.1", True),
+                              ("v2.6.0", True)):
             installed.return_value = tag
             assert manager.network_settings()["securityDnsFallback"] is expected
     print("PASS portable manager uses the installed resolver version")

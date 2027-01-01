@@ -50,7 +50,7 @@ FILES = [
         "logo.svg",
     )
 ]
-FILES += ["uninstall.sh", "bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
+FILES += ["LICENSE", "uninstall.sh", "bin/steam-bridge", "lib/network.py", "lib/traffic.py", "lib/game_state.py"]
 
 
 def package(version, installer_digest="", diagnostic=None, extra=None):
