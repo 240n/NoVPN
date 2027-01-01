@@ -625,6 +625,7 @@
   "Не определена": "Unknown",
   "Не определён": "Unknown",
   "Не подтверждена привязка защищённого DNS.": "Encrypted DNS binding unverified.",
+  "Не подтверждён адрес DNS-сервера.": "Could not verify the DNS server address.",
   "Не подтверждено": "Unverified",
   "Не подтверждён интерфейс VPN.": "VPN interface unverified.",
   "Не удалось безопасно прочитать правила Happ. Укажите прямые домены вручную.": "Could not safely read Happ rules. Enter direct domains manually.",

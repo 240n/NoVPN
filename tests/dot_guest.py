@@ -244,11 +244,28 @@ def client(kind):
         assert os.getenv("NOVPN_CHROMIUM_APP_ID") is None
     elif kind=="strict-backup":
         assert "nameserver "+TLS+"\n" in Path("/etc/resolv.conf").read_text()
-        assert query(target=TLS)==SITE and query(target=TLS,tcp=True)==SITE
+        for address in (TLS, STUB):
+            assert query(target=address)==SITE and query(target=address,tcp=True)==SITE
+    elif kind=="strict-v6":
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as so:
+            so.connect(("2001:db8:1::1",6000))
+            assert so.getsockopt(socket.SOL_SOCKET,socket.SO_MARK)==0x2024
+            assert so.getsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,32).rstrip(b"\0")==b"labWan"
+            for name in ("::ffff:127.0.0.53", "2001:db8:1::7f00:35"):
+                try: so.sendto(b"blocked",(name,53))
+                except PermissionError:pass
+                else:raise AssertionError(name)
+        # A native IPv6 address sharing the last 32 bits of the stub must
+        # never be translated or gain access to the private TLS listener.
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as so:
+            try: so.connect(("2001:db8:1::7f00:35",53))
+            except PermissionError:pass
+            else:raise AssertionError("native IPv6 accepted as IPv4 stub")
     elif kind=="strict-failure":
-        try: answer=query(target=TLS)
-        except OSError:return
-        assert answer=="rcode2",answer
+        for address,tcp in ((TLS,False),(STUB,False),(STUB,True)):
+            try: answer=query(target=address,tcp=tcp)
+            except OSError:continue
+            assert answer=="rcode2",answer
     elif kind=="child":
         assert query()==SITE
         assert Path("/run/novpn/resolv-system").stat().st_uid==Path(CORE).stat().st_uid!=os.getuid()
@@ -293,6 +310,8 @@ def client(kind):
                             assert typ==socket.SOCK_DGRAM and response==b"\x00\x00\x80\x85"+bytes(8),(ip,typ,response)
                     except OSError:pass
         if strict:
+            import runpy
+            runpy.run_path("/guest.py")["legacy_stub"](TLS,SITE,b"lo")
             with socket.socket(type=socket.SOCK_DGRAM) as so:
                 # The local exception is a single destination, not general
                 # loopback access or permission to switch socket devices.
@@ -401,6 +420,8 @@ assert {r for r in rules.route_call("list").splitlines()} == {
         probe("via",V)
         probe("udp",N)
         probe("strict",N,"--torrent")
+        probe("strict-v6",N,"--torrent")
+        print("PASS native IPv6 data uses the uplink, no private DNS exception by suffix",flush=True)
         print("PASS adapter-wide unmarked IPv4 and IPv6, UDP and TCP, direct, strict and ViaVPN",flush=True)
         quiet("adapter active")
         # No mark or NoVPN rule is needed when the OS itself sends the
@@ -626,6 +647,7 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             # Production roots have never seen this throwaway CA. A positive
             # result would mean the shipped resolver did not validate trust.
             probe("tls-rejected",N)
+            probe("strict-failure",N,"--torrent")
             quiet("production rejected synthetic CA")
             assert not Path("/run/answers").exists()
             print("PASS no DNS fallback with untrusted certificate in production",flush=True)
@@ -712,7 +734,7 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             old = Path("/run/answers").read_text().splitlines()
             probe("strict-backup",N,"--torrent")
             probe("via",V)
-            assert Path("/run/answers").read_text().splitlines()[len(old):] == [FILTERED[1]]*2
+            assert Path("/run/answers").read_text().splitlines()[len(old):] == [FILTERED[1]]*4
             if file_rules:
                 old = Path("/run/answers").read_text().splitlines()
                 unwrapped("file-strict")

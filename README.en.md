@@ -345,6 +345,8 @@ Supported native clients include qBittorrent, Transmission GTK/Qt, KTorrent and 
 
 [Cloudflare](https://developers.cloudflare.com/1.1.1.1/ip-addresses/) receives direct DNS queries. The default is plain UDP or TCP on port 53 to `1.1.1.1` and `1.0.0.1`. Enable [encrypted DNS](#encrypted-dns) for DNS over TLS with filtered fallback. The [torrent launcher](native/src/sys/torrent.rs) uses bubblewrap to give the process tree its own resolver view of `resolv.conf` and `nsswitch.conf`. It uses local files and direct DNS, restricts access to the system resolver and ignores system DNS domain exceptions. System files stay intact.
 
+Starting with 2.6.1, `novpn --torrent` supports clients that always query `127.0.0.53:53`. NoVPN routes these UDP and TCP queries directly to `1.1.1.1` or to its own encrypted resolver when encryption is on. Replies retain the original server address, including `::ffff:127.0.0.53` on dual-stack sockets. The system resolver never receives these queries.
+
 The service checks the kernel-provided process identity, user and group. Commands and arguments stay on the user side. [Socket binding](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_CGROUP_SOCK/) and [cgroup packet filters](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_CGROUP_SKB/) keep working after the setup service exits. Losing the adapter blocks transfers via another device. Restart the client after moving between Ethernet and Wi-Fi. Loopback proxies and a local web UI may be unreachable.
 
 ```bash
