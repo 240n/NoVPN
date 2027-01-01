@@ -1,6 +1,6 @@
 [package]
 name = "novpn-diagnose"
-version = "2.6.0"
+version = "2.6.1"
 edition = "2021"
 publish = false
 description = "One-shot connection diagnostics for NoVPN Desktop on Linux"

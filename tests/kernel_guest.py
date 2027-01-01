@@ -242,6 +242,80 @@ def test_meter():
     print("PASS traffic socket named counters record only labWan TX and RX in torrent scope", flush=True)
 
 
+def legacy_stub(upstream, answer, device):
+    """Run inside --torrent. The real system stub must never see a request."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        if family == socket.AF_INET6 and not Path("/proc/sys/net/ipv6").exists():
+            continue
+        legacy_dns_sockets(family, upstream, answer, device)
+
+
+def legacy_dns_sockets(family, upstream, answer, device):
+    def endpoint(ip, port=53):
+        return (ip, port) if family == socket.AF_INET else ("::ffff:" + ip, port, 0, 0)
+
+    stub = endpoint("127.0.0.53")
+    real = endpoint(upstream)
+    query = bytes.fromhex("851e01000001000000000000") + b"\x07example\x03com\x00\x00\x01\x00\x01"
+
+    def verify(data, tcp=False):
+        body = data[2:] if tcp else data
+        assert body[:2] == query[:2] and body[2] & 0x80 and not body[3] & 15, body
+        assert body.endswith(socket.inet_aton(answer)), body
+
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(family, kind) as s:
+            tcp = kind == socket.SOCK_STREAM
+            packet = struct.pack("!H", len(query)) + query if tcp else query
+            verify(send(s, stub, packet), tcp)
+            assert s.getpeername() == stub
+            assert s.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == 0x2024
+            assert s.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 32).rstrip(b"\0") == device
+    with socket.socket(family, socket.SOCK_DGRAM) as a, socket.socket(family, socket.SOCK_DGRAM) as b:
+        for s in (a, b):
+            s.settimeout(4)
+        # Alternate destinations on one socket and keep a second socket
+        # pointed at the real address. No alias may leak between them.
+        for dest in (stub, real, stub):
+            a.sendto(query, dest)
+            b.sendto(query, real)
+            for s, expected in ((b, real), (a, dest)):
+                data, peer = s.recvfrom(4096)
+                assert peer == expected, (peer, expected)
+                verify(data)
+        for s, peer, other in ((a, stub, real), (b, real, stub)):
+            s.connect(peer)
+            try:
+                s.sendto(query, other)
+            except PermissionError:
+                pass
+            else:
+                # The IPv4 sender inside a dual-stack socket sees the same
+                # wire address for an implicit send and an explicit upstream.
+                assert family == socket.AF_INET6 and peer == stub and other == real
+                data, seen = s.recvfrom(4096)
+                assert seen == peer, seen
+                verify(data)
+            assert s.getpeername() == peer
+            s.send(query)
+            data, seen = s.recvfrom(4096)
+            assert seen == peer, seen
+            verify(data)
+    for peer in (endpoint("127.0.0.54"), endpoint("127.0.0.1"), endpoint("127.0.0.53", 5353)):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with socket.socket(family, kind) as s:
+                s.settimeout(0.5)
+                try:
+                    if kind == socket.SOCK_DGRAM:
+                        s.sendto(query, peer)
+                    else:
+                        s.connect(peer)
+                except PermissionError:
+                    continue
+                raise AssertionError(("unexpected loopback destination", peer, kind))
+    print("PASS --torrent stub TCP, UDP, recvfrom, peer identity and socket reuse", family.name, flush=True)
+
+
 def client():
     assert os.getuid() == 1000
     assert Path("/etc/resolv.conf").read_text() == RESOLV
@@ -250,6 +324,7 @@ def client():
     if Path("/has-systemd").exists():
         test_meter()
     assert socket.gethostbyname("seed.example.test") == "198.51.100.40"
+    legacy_stub("1.1.1.1", "198.51.100.40", b"labWan")
     for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         with socket.socket(socket.AF_INET, typ) as s:
             assert send(s, ("198.51.100.40", 6000), b"demo-packet") == b"demo-packet"
@@ -297,7 +372,11 @@ def client():
         # or torrent data to the VPN, even if a physical NIC is still up.
         for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             dns_data = struct.pack("!H", len(query)) + query if typ == socket.SOCK_STREAM else query
-            for addr, data in [(("198.51.100.40", 6000), b"testing"), (("1.1.1.1", 53), dns_data)]:
+            for addr, data in [
+                (("198.51.100.40", 6000), b"testing"),
+                (("1.1.1.1", 53), dns_data),
+                (("127.0.0.53", 53), dns_data),
+            ]:
                 with socket.socket(socket.AF_INET, typ) as so:
                     assert (
                         so.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 32).rstrip(b"\x00")
@@ -320,6 +399,8 @@ def client():
     for s, target in [
         (persistent, None),
         (socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ("1.1.1.1", 53)),
+        (socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ("127.0.0.53", 53)),
+        (socket.socket(socket.AF_INET, socket.SOCK_STREAM), ("127.0.0.53", 53)),
         (socket.socket(socket.AF_INET, socket.SOCK_STREAM), ("198.51.100.40", 6000)),
         (socket.socket(socket.AF_INET6, socket.SOCK_DGRAM), ("2001:db8::1", 6000)),
     ]:
@@ -584,6 +665,21 @@ def guard(listener):
 
 
 def start_counting():
+    # A bound socket can put a loopback destination on the physical wire,
+    # even when neither local stub received it. Count before peer routing.
+    sp.run(
+        ["ip", "netns", "exec", "lab", "nft-real", "-f", "-"],
+        input="""
+table ip witness {
+ chain incoming {
+  type filter hook prerouting priority raw; policy accept;
+  iifname != "lo" ip daddr 127.0.0.0/8 counter
+ }
+}
+""",
+        text=True,
+        check=True,
+    )
     # A dummy interface can emit IPv6 neighbour discovery on its own.
     # Account for every IP packet by owner and protocol, including DNS.
     sp.run(
@@ -609,6 +705,10 @@ table inet proof {
 
 
 def verify_counts(before, when):
+    observed = sp.check_output(
+        ["ip", "netns", "exec", "lab", "nft-real", "list", "table", "ip", "witness"], text=True
+    )
+    assert "counter packets 0 bytes 0" in observed, observed
     table = json.loads(sp.check_output(["nft-real", "-j", "list", "table", "inet", "proof"]))
     counts = {
         rule["comment"]: entry["counter"]["packets"]
@@ -1054,6 +1154,13 @@ table ip redirect_lab {
         wait(lambda: Path("/tmp/disconnect").exists() or proc.poll() is not None, 80)
         assert proc.poll() is None, proc.returncode
         assert inactive()
+        wait(lambda: sp.check_output(
+            ["systemctl", "show", "-p", "ActiveState", "--value", "novpn-traffic@1000.service"]
+        ).strip() == b"inactive")
+        assert "inet novpn_meter_1000" not in sp.check_output(["nft-real", "list", "tables"], text=True)
+        log = Path("/run/meter.log").read_text()
+        assert "Error:" not in log and "delete table inet novpn_meter_1000" not in log, log
+        print("PASS meter removed without missing-table warnings", flush=True)
         verify_counts(before, "with service inactive")
         import recovery_guest as recovery
 

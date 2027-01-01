@@ -198,9 +198,10 @@ struct Meter {
 }
 impl Meter {
     fn close(&mut self) {
+        // An idle viewer or a concurrent cleanup may leave no table to remove.
         let _ = self
             .client
-            .send(&format!("delete table inet {}\n", self.table));
+            .send(&format!("destroy table inet {}\n", self.table));
         self.layout = None;
     }
     fn sample(&mut self) -> io::Result<String> {

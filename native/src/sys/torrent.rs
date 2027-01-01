@@ -153,7 +153,8 @@ fn restrict(user: u32, conn: &UnixStream) -> io::Result<String> {
     if peer_group(user, pid)? != (dir.clone(), ino) {
         return Err(invalid());
     }
-    socket_mark::restrict_device_dns(&dir, ino, cfg.policy.mark, interface, cfg.dns_tls)?;
+    let dns = crate::apps::wrapper_dns(interface, cfg.dns_tls)?;
+    socket_mark::restrict_device_dns(&dir, ino, cfg.policy.mark, interface, Some(dns))?;
     if peer_group(user, pid)? != (dir, ino) || index(&iface)? != interface || read(UPLINK)? != iface
     {
         return Err(io::Error::other("Группа или адаптер изменились."));
@@ -178,6 +179,54 @@ fn serve(user: u32) -> io::Result<()> {
     }
     Ok(())
 }
+fn check_binding(fd: &impl AsRawFd, dev: &str, mark: u32) -> io::Result<()> {
+    let mut device = [0u8; 32];
+    let mut actual = [0u8; 4];
+    for (option, data) in [(25, device.as_mut_slice()), (36, actual.as_mut_slice())] {
+        let mut len = data.len() as u32;
+        // SAFETY: SO_BINDTODEVICE / SO_MARK with real buffer lengths.
+        if unsafe {
+            support::getsockopt(
+                fd.as_raw_fd(),
+                1,
+                option,
+                data.as_mut_ptr().cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if (len == 0 && !(option == 25 && dev.is_empty()))
+            || len > data.len() as u32
+            || (option == 36 && len != 4)
+        {
+            return Err(invalid());
+        }
+    }
+    if device.split(|&v| v == 0).next() != Some(dev.as_bytes())
+        || u32::from_ne_bytes(actual) != mark
+    {
+        return Err(io::Error::other(
+            "Ядро не подтвердило привязку TCP и UDP к адаптеру.",
+        ));
+    }
+    Ok(())
+}
+
+// UDP connect selects a route without sending a datagram. The wrapper must
+// expose the original resolver address and retain the mark after translation.
+fn check_peer(ip: [u8; 4], port: u16, dev: &str, mark: u32) -> io::Result<()> {
+    let peer = std::net::SocketAddr::from((ip, port));
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.connect(peer)?;
+    check_binding(&socket, dev, mark)?;
+    if socket.peer_addr()? != peer {
+        return Err(io::Error::other("Не подтверждён адрес DNS-сервера."));
+    }
+    Ok(())
+}
+
 fn check_sockets(dev: &str, idx: &str, value: &str) -> io::Result<()> {
     let secure = Config::load()?.dns_tls;
     let number = id(idx).ok_or_else(invalid)?;
@@ -191,70 +240,21 @@ fn check_sockets(dev: &str, idx: &str, value: &str) -> io::Result<()> {
     };
     let mark = mark.filter(|v| *v != 0).ok_or_else(invalid)?;
     for family in crate::policy::families() {
-        let deferred = secure && family == crate::rtnl::V4;
-        for kind in [1, 2] {
-            // A UDP connect only selects a route; no datagram is submitted.
-            if deferred && kind == 2 {
-                for (peer, want) in [("127.0.0.56:53", "lo"), ("1.1.1.1:853", dev)] {
-                    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-                    socket.connect(peer)?;
-                    let mut b = [0u8; 32];
-                    let mut len = b.len() as u32;
-                    // SAFETY: kernel writes at most len bytes.
-                    if unsafe {
-                        support::getsockopt(
-                            socket.as_raw_fd(),
-                            1,
-                            25,
-                            b.as_mut_ptr().cast(),
-                            &mut len,
-                        )
-                    } != 0
-                        || b.split(|&v| v == 0).next() != Some(want.as_bytes())
-                    {
-                        return Err(io::Error::other(
-                            "Не подтверждена привязка защищённого DNS.",
-                        ));
-                    }
-                }
+        if family == crate::rtnl::V4 {
+            check_peer([127, 0, 0, 53], 53, if secure { "lo" } else { dev }, mark)?;
+            if secure {
+                check_peer([127, 0, 0, 56], 53, "lo", mark)?;
+                check_peer([1, 1, 1, 1], 853, dev, mark)?;
             }
+        }
+        for kind in [1, 2] {
             // SAFETY: Empty TCP or UDP probe, no traffic.
             let raw = unsafe { socket(family.into(), kind | 0x80000, 0) };
             if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let mut device = [0u8; 32];
-            let mut actual = [0u8; 4];
-            for (option, data) in [(25, device.as_mut_slice()), (36, actual.as_mut_slice())] {
-                let mut len = data.len() as u32;
-                // SAFETY: SO_BINDTODEVICE / SO_MARK with real buffer lengths.
-                if unsafe {
-                    support::getsockopt(
-                        fd.as_raw_fd(),
-                        1,
-                        option,
-                        data.as_mut_ptr().cast(),
-                        &mut len,
-                    )
-                } != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if (len == 0 && !(option == 25 && deferred))
-                    || len > data.len() as u32
-                    || (option == 36 && len != 4)
-                {
-                    return Err(invalid());
-                }
-            }
-            if device.split(|&v| v == 0).next() != Some(if deferred { b"" } else { dev.as_bytes() })
-                || u32::from_ne_bytes(actual) != mark
-            {
-                return Err(io::Error::other(
-                    "Ядро не подтвердило привязку TCP и UDP к адаптеру.",
-                ));
-            }
+            check_binding(&fd, if secure { "" } else { dev }, mark)?;
         }
     }
     Ok(())

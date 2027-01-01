@@ -13,6 +13,8 @@ tmp = tempfile.TemporaryDirectory()
 home = Path(tmp.name)
 (home / "runtime").mkdir(mode=0o700)
 os.environ.update(
+    # Existing label fixtures exercise the Russian UI on every build machine.
+    LC_ALL="C.UTF-8",
     QT_QPA_PLATFORM="offscreen",
     QT_QUICK_BACKEND="software",
     HOME=str(home),

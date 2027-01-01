@@ -9,11 +9,32 @@ use super::{
 };
 use std::io;
 
+pub(super) mod wrapper;
+
 const PORT53: i32 = 53u16.to_be() as i32;
 const DNS1: u32 = u32::from_ne_bytes([1, 1, 1, 1]);
 const DNS2: u32 = u32::from_ne_bytes([1, 0, 0, 1]);
 const LOCAL_DNS: u32 = u32::from_ne_bytes([127, 0, 0, 56]);
 const LOOPBACK: i32 = 1;
+
+// R6 = bpf_sock_addr, R9 = selected interface. Never transplant a live
+// socket from the uplink to loopback or vice versa.
+fn bind_once(c: &mut Code) {
+    c.load(DW, 2, 6, 64);
+    c.eq(2, 0, "deny");
+    c.load(W, 1, 2, 0);
+    c.eqr(1, 9, "bound");
+    c.ne(1, 0, "deny");
+    c.store(W, FP, -4, 9);
+    c.r(1, 6);
+    c.imm(2, 1); // SOL_SOCKET
+    c.imm(3, 62); // SO_BINDTOIFINDEX
+    c.ptr(4, -4);
+    c.imm(5, 4);
+    c.call(49); // bpf_setsockopt
+    c.ne(0, 0, "deny");
+    c.label("bound");
+}
 
 /// Check the final header in both directions. Never grant general loopback
 /// access, accept fragments, or trust the address before a NAT translation.
@@ -217,22 +238,7 @@ impl Hooks<'_> {
             c.label("private_dns");
             c.imm(9, LOOPBACK);
             c.label("bind");
-            c.load(DW, 2, 6, 64);
-            c.eq(2, 0, "deny");
-            c.load(W, 1, 2, 0);
-            c.eqr(1, 9, "bound");
-            // A mode change may require reopening the socket. Never unbind
-            // a live descriptor or reuse a physical UDP socket on loopback.
-            c.ne(1, 0, "deny");
-            c.store(W, FP, -4, 9);
-            c.r(1, 6);
-            c.imm(2, 1); // SOL_SOCKET
-            c.imm(3, 62); // SO_BINDTOIFINDEX
-            c.ptr(4, -4);
-            c.imm(5, 4);
-            c.call(49); // bpf_setsockopt
-            c.ne(0, 0, "deny");
-            c.label("bound");
+            bind_once(&mut c);
             c.store(W, 7, 4, 8);
             c.eq(8, 0, "allow");
             c.imm32(2, LOCAL_DNS);

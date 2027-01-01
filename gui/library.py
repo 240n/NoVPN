@@ -11,6 +11,8 @@ from rules import snapshot as file_snapshot
 
 FORMAT = "NoVPN Desktop 2"
 BUILTINS = {"Игровой", "Рабочий"}
+FLAGS = ("updates", "notifications", "browserAlerts", "closeOnUpdate")
+LANGUAGES = ("system", "ru", "en")
 LIMIT = 2 * 1024 * 1024
 
 
@@ -137,15 +139,18 @@ class Library:
             return {
                 k: v
                 for k, v in values.items()
-                if k in ("updates", "notifications", "browserAlerts", "closeOnUpdate") and type(v) is bool
+                if (k in FLAGS and type(v) is bool)
+                or (k == "language" and v in LANGUAGES)
             }
         except (ValueError, RecursionError):
             return {}
 
-    def preferences_set(self, key, flag):
-        if key not in ("updates", "notifications", "browserAlerts", "closeOnUpdate"):
+    def preferences_set(self, key, value):
+        if key in FLAGS:
+            value = bool(value)
+        elif key != "language" or value not in LANGUAGES:
             raise ValueError("Неизвестный параметр.")
-        write(self.prefs, pack({**self.preferences(), key: bool(flag)}))
+        write(self.prefs, pack({**self.preferences(), key: value}))
 
     def custom(self):
         if not self.profiles.exists():

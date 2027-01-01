@@ -15,6 +15,7 @@ mod runtime;
 mod split;
 mod steam_tools;
 mod strict;
+pub(crate) use strict::wrapper::wrapper_dns;
 mod updates;
 
 use crate::{assignments::id, config, invalid, support, torrent};
