@@ -121,6 +121,25 @@ def regular(path, limit, *, owner=None):
         return data
 
 
+# Only an older, same-version recovery kit needs its original private gh files.
+# Never look up or run gh. The current installer retires its own copies on upgrade.
+LEGACY_SUPPORT = {
+    "gh": (41455472, "e47ae82bafcf83567321b1793421c82c2ec1fb7b8ef339aba3774cbe5492c2b3"),
+    "GitHub-CLI-LICENSE.txt": (1068, "6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f"),
+}
+
+
+def legacy_support_file(package, name):
+    directory = package.parent / "support"
+    size, digest = LEGACY_SUPPORT[name]
+    if directory.is_symlink():
+        raise ValueError("Недопустимая папка support.")
+    data = regular(directory / name, size)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Неверная контрольная сумма файла старого комплекта.")
+    return data
+
+
 def installed_tag():
     try:
         version = regular(STAMP, 64, owner=0).decode().strip()
@@ -255,21 +274,22 @@ def check(portable=None, pin=""):
         # A portable manager can also repair the local offline recovery kit.
         include(CACHE, installer)
         include(SIGNATURE, signature)
-    support = (LIB / "support.installed").exists() or any((LIB / k).is_file() for k in updates.SUPPORT)
+    support = (updates.version(tag) <= updates.version("v2.5.1") and
+               ((LIB / "support.installed").exists() or any((LIB / k).is_file() for k in LEGACY_SUPPORT)))
     if support:
         include(LIB / "support.installed", b"1\n")
-        for name, (size, digest) in updates.SUPPORT.items():
+        for name, (size, digest) in LEGACY_SUPPORT.items():
             expected[str(LIB / name)] = [digest, 0o755 if name == "gh" else 0o644, size]
     errors = []
     for name, meta in sorted(expected.items()):
         if problem := fixed_issue(Path(name), meta):
             errors.append(dict(title=name, value=problem, detail="Файл программы", ok=False))
-    needs_support = any(Path(e["title"]).name in updates.SUPPORT for e in errors)
+    needs_support = any(Path(e["title"]).name in LEGACY_SUPPORT for e in errors)
     available = True
     if needs_support:
         try:
-            for name in updates.SUPPORT:
-                updates.support_file(package.parent / "support", name) if package else None
+            for name in LEGACY_SUPPORT:
+                legacy_support_file(package, name)
         except (OSError, ValueError):
             available = False
             warning = "Для восстановления GitHub CLI откройте распакованный ZIP той же версии с папкой support."

@@ -67,9 +67,19 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(
                 sp.check_output(["bash", script, "--version"], text=True).strip(), "NoVPN " + VERSION
             )
+            # The public kit must work with no package cache, account or separate gh binary.
+            bundle = ["python3", str(ROOT / "packaging/bundle.py"), "--build", str(dest)]
+            self.assertNotEqual(sp.run(bundle + ["--require-signature"], capture_output=True).returncode, 0)
+            sp.run(bundle, check=True, capture_output=True)
+            name = f"NoVPN-{VERSION}-linux-x86_64"
+            with zipfile.ZipFile(dest / (name + ".zip")) as archive:
+                self.assertEqual(sorted(archive.namelist()), sorted(f"{name}/{file}" for file in
+                    ("NoVPN-Linux.sh", "NoVPN-Desktop.sh", "NoVPN-Rust-Check.sh", "SHA256SUMS")))
+                self.assertEqual(data, archive.read(f"{name}/NoVPN-Linux.sh"))
             encoded = data.split(b"<<'NOVPN_PAYLOAD'\n")[1].split(b"\nNOVPN_PAYLOAD\n")[0]
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode="r:gz") as tar:
-                self.assertEqual(len(tar.getmembers()), 66)
+                self.assertEqual(len(tar.getmembers()), 67)
+                self.assertIn("gui/release_http.py", tar.getnames())
                 index = tar.extractfile("integrity.json").read()
                 fixed = {path: (tar.extractfile(src).read(), mode)
                          for src, (path, mode) in install.integrity.layout().items()}
@@ -77,6 +87,7 @@ class ReleaseTests(unittest.TestCase):
                 assembled=install.payload("demo0")
                 self.assertEqual(index,assembled[install.integrity.INDEX][0])
                 with zipfile.ZipFile(io.BytesIO(tar.extractfile("native/novpn-manager").read())) as desktop:
+                    self.assertEqual(desktop.read("release_http.py"), tar.extractfile("gui/release_http.py").read())
                     manifest=json.loads(desktop.read("joy-manifest.json"))
                     self.assertEqual(set(manifest),{"joy-boy","joy-shell","joy-dns"})
                     for name,digest in manifest.items():

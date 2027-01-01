@@ -86,11 +86,10 @@ grep -qx 'NOVPN_HAPP_DNS=0' /etc/novpn.conf
 grep -Fxq 'NOVPN_HAPP_DIRECT_DNS=""' /etc/novpn.conf
 /usr/local/lib/novpn/novpn-core --supports-happ-dns | grep -Fx happ-dot-v1
 test -x /usr/local/bin/novpn-manager
-if test -f /support/gh; then
-    cmp /support/gh /usr/local/lib/novpn/gh
-    cmp /support/GitHub-CLI-LICENSE.txt /usr/local/lib/novpn/GitHub-CLI-LICENSE.txt
-    /usr/local/lib/novpn/gh --version | grep -F 'gh version 2.108.0'
-fi
+for name in gh GitHub-CLI-LICENSE.txt support.installed; do
+    test ! -e "/usr/local/lib/novpn/$name"
+done
+echo "PASS new installation requires no GitHub CLI"
 test -x /usr/local/lib/novpn/novpn-core
 test -f /usr/local/lib/novpn/integrity.json
 /usr/local/lib/novpn/novpn-diagnose --version | grep -Fx "NoVPN Diagnostics $(cat /usr/local/lib/novpn/VERSION)"
@@ -369,7 +368,7 @@ Categories=Game;
 ENTRY
 /usr/local/bin/novpn-desktop add steam
 sha256sum /home/demo/.local/share/applications/steam.desktop /home/demo/.local/share/novpn/steam/570 /etc/novpn-dns.conf /etc/novpn-release-signers >/tmp/settings
-if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
+if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.[01] ]]; then
     # Keep both the existing NoVPN command and a plain desktop action intact.
     mkdir -p /home/demo/.config/autostart
     grep -Fq '/usr/local/bin/novpn ' /home/demo/.local/share/applications/steam.desktop
@@ -377,7 +376,7 @@ if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
     printf '\n[Desktop Action Store]\nName=Store\nExec=steam steam://store\n' >>/home/demo/.config/autostart/steam.desktop
     sha256sum /home/demo/.config/autostart/steam.desktop /usr/local/share/applications/steam.desktop >>/tmp/settings
 fi
-if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
+if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.[01] ]]; then
     # The existing split preference must survive a failed upgrade as well
     # as a successful one. No check runs just because an update was applied.
     install -d -m 700 /home/demo/.config/novpn-joy
@@ -393,11 +392,11 @@ cp /etc/novpn.conf /tmp/migrated.conf
 if [[ $1 == v1.0.0 ]]; then
     # Existing values must not change. Only missing defaults are appended.
     printf 'NOVPN_AUTO_IFACE=1\nNOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\nNOVPN_VIA_VPN_DOMAINS=""\n' >>/tmp/migrated.conf
-elif [[ $1 != v2.3.2 && $1 != v2.4.[01] && $1 != v2.5.0 ]]; then
+elif [[ $1 != v2.3.2 && $1 != v2.4.[01] && $1 != v2.5.[01] ]]; then
     printf 'NOVPN_DNS_TLS=0\nNOVPN_ADAPTER_DNS_TLS=0\nNOVPN_HAPP_DNS=0\nNOVPN_HAPP_DIRECT_DNS=""\n' >>/tmp/migrated.conf
 fi
 sha256sum /etc/novpn.conf /usr/local/bin/{novpn,viavpn} /usr/local/lib/novpn/novpn-steam-watch >/tmp/old
-if [[ $1 == v2.5.0 ]]; then
+if [[ $1 == v2.5.[01] ]]; then
     # Rollback must restore the three original units as a group.
     sha256sum /etc/systemd/system/novpn-{traffic,torrent,apps}@.socket >>/tmp/old
 fi
@@ -406,15 +405,26 @@ if [[ $1 == v1.0.0 ]]; then
 else
     sha256sum /usr/local/lib/novpn/{VERSION,novpn-core,novpn-first,novpn-steam-rs,novpn-net-watch} /usr/local/bin/novpn-manager >>/tmp/old
 fi
-if [[ ($1 == v2.2.1 || $1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0) && -f /support/gh ]]; then
+# The old ZIP could have installed its own copy of gh. Both a failed update
+# and successful retirement must leave the user's independent GitHub data intact.
+mkdir -p "$HOME/.config/gh"
+printf 'fixture\n' > "$HOME/.config/gh/hosts.yml"
+sha256sum "$HOME/.config/gh/hosts.yml" >>/tmp/settings
+if [[ -f /usr/local/lib/novpn/gh ]]; then
     sha256sum /usr/local/lib/novpn/{gh,GitHub-CLI-LICENSE.txt} >>/tmp/old
+    if [[ -f /usr/local/lib/novpn/support.installed ]]; then
+        sha256sum /usr/local/lib/novpn/support.installed >>/tmp/old
+    fi
+elif [[ "$1" == v2.5.1 && -f /support/gh ]]; then
+    echo 'Previous CLI fixture not installed' >&2
+    exit 1
 fi
 touch /run/fail
 if bash /installer --confirmed-state installed >/tmp/failed 2>&1; then exit 1; fi
 grep -q 'Возвращаю предыдущие' /tmp/failed
 sha256sum -c /tmp/settings
 sha256sum -c /tmp/old
-if [[ ($1 != v2.2.1 && $1 != v2.2.2 && $1 != v2.2.3 && $1 != v2.2.4 && $1 != v2.3.0 && $1 != v2.3.1 && $1 != v2.3.2 && $1 != v2.4.[01] && $1 != v2.5.0) || ! -f /support/gh ]]; then
+if ! grep -q '/usr/local/lib/novpn/gh$' /tmp/old; then
     test ! -e /usr/local/lib/novpn/gh
 fi
 test -e /run/novpn-dns.service
@@ -423,20 +433,18 @@ if [[ $1 == v1.0.0 ]]; then
     test ! -e /usr/local/lib/novpn/novpn-core
     test ! -e /usr/local/bin/novpn-manager
 fi
-if [[ ($1 == v2.2.2 || $1 == v2.2.3 || $1 == v2.2.4 || $1 == v2.3.0 || $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0) && -f /support/gh ]]; then
-    # The update button passes just the verified installer, without the ZIP's support directory.
-    mkdir /tmp/from-manager
-    cp /installer /tmp/from-manager/NoVPN-Linux.sh
-    bash /tmp/from-manager/NoVPN-Linux.sh --confirmed-state installed
-    cmp /support/gh /usr/local/lib/novpn/gh
-    cmp /support/GitHub-CLI-LICENSE.txt /usr/local/lib/novpn/GitHub-CLI-LICENSE.txt
-    echo "PASS $1 update without support files retained private GitHub CLI"
-else
-    bash /installer --confirmed-state installed
+mkdir /tmp/from-manager
+cp /installer /tmp/from-manager/NoVPN-Linux.sh
+bash /tmp/from-manager/NoVPN-Linux.sh --confirmed-state installed
+for name in gh GitHub-CLI-LICENSE.txt support.installed; do
+    test ! -e "/usr/local/lib/novpn/$name"
+done
+if grep -q '/usr/local/lib/novpn/gh$' /tmp/old; then
+    echo "PASS $1 restored private CLI on failure and retired it after successful upgrade"
 fi
 sha256sum -c /tmp/settings
 cmp /tmp/migrated.conf /etc/novpn.conf
-if [[ $1 == v2.5.0 ]]; then
+if [[ $1 == v2.5.[01] ]]; then
     for socket in /etc/systemd/system/novpn-{traffic,torrent,apps}@.socket; do
         grep -Fxq 'DefaultDependencies=no' "$socket"
         grep -Fxq 'Conflicts=shutdown.target' "$socket"
@@ -454,10 +462,10 @@ test ! -e /usr/local/lib/novpn/novpn-bpf
 test -e /run/novpn-network.service
 test -e /run/novpn-dns.service
 test -e /run/novpn-steam@1000.service
-if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
+if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.[01] ]]; then
     grep -Fxq 'NOVPN_DNS_TLS=0' /etc/novpn.conf
     grep -Fxq 'ExecStart=/usr/local/lib/novpn/novpn-core dns serve' /etc/systemd/system/novpn-dns.service
-    if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
+    if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.[01] ]]; then
         grep -Fxq 'NOVPN_ADAPTER_DNS_TLS=1' /etc/novpn.conf
         grep -Fxq 'NOVPN_HAPP_DNS=0' /etc/novpn.conf
         echo "PASS automatic encrypted DNS preserved through ${1#v} rollback and upgrade, DNS service active"
@@ -494,7 +502,7 @@ if [[ $1 == v2.3.1 || $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
     sha256sum -c /tmp/settings
     echo "PASS Steam menu, original shortcut, autostart and desktop action unchanged after rollback and upgrade"
 fi
-if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.0 ]]; then
+if [[ $1 == v2.3.2 || $1 == v2.4.[01] || $1 == v2.5.[01] ]]; then
     test ! -e /run/novpn/steam-preferred-1000
     /usr/local/lib/novpn/novpn-diagnose --help | grep -q 'direct steam-downloads'
     echo "PASS existing split preference retained without a manual check"
@@ -511,6 +519,7 @@ def main():
     parser.add_argument("--stable-232", type=Path, help="v2.3.2 release installer")
     parser.add_argument("--stable-240", type=Path, help="v2.4.0 release installer")
     parser.add_argument("--stable-241", type=Path, help="v2.4.1 release installer")
+    parser.add_argument("--stable-251", type=Path, help="v2.5.1 release installer, optionally next to support/")
     parser.add_argument("--stable-250", type=Path, help="v2.5.0 release installer")
     parser.add_argument("--stable-231", type=Path, help="v2.3.1 release installer")
     parser.add_argument("--stable-230", type=Path, help="v2.3.0 release installer")
@@ -598,9 +607,6 @@ def main():
             str(installer),
             "/installer",
         ]
-        support = installer.parent / "support"
-        if support.is_dir():
-            args += ["--ro-bind", str(support), "/support"]
         for tool, src in [("systemctl", SYSTEM), ("ip", IP), ("runuser", USER), ("setpriv", SESSION)]:
             file = tmp / tool
             file.write_text(src)
@@ -646,12 +652,15 @@ def main():
             (opts.stable_240, "v2.4.0"),
             (opts.stable_241, "v2.4.1"),
             (opts.stable_250, "v2.5.0"),
+            (opts.stable_251, "v2.5.1"),
         ):
             if path:
                 previous = path.resolve(strict=True)
+                support = previous.parent / "support"
+                legacy = ["--ro-bind", str(support), "/support"] if support.is_dir() else []
                 sp.run(
                     [
-                        *args,
+                        *args, *legacy,
                         "--ro-bind",
                         str(previous),
                         "/previous",

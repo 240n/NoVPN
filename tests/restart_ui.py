@@ -113,8 +113,8 @@ def exercise(bundle, case, resume):
                 if case == "dirty":
                     window.setProperty("dirty", True)
                 if case == "window":
-                    mgr.release = dict(available=True, newer=True, tag=target_tag, accountId=137)
-                    mgr.request("install", dict(tag=target_tag, accountId=137))
+                    mgr.release = dict(available=True, newer=True, tag=target_tag, revision="release-137")
+                    mgr.request("install", dict(tag=target_tag, revision="release-137"))
                 else:
                     mgr.request("install", dict(local=True))
                 for _ in range(160):

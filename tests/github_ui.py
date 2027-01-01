@@ -1,7 +1,6 @@
-"""Exercise GitHub login, denied access and a download via a fake gh, offline."""
+"""Exercise public release checks, signatures and downloads without network or gh."""
 
 import hashlib
-import json
 import os
 import subprocess as sp
 import sys
@@ -11,46 +10,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop_ui as ui
+from public_release import PublicRelease
 from PySide6.QtCore import QMetaObject
 from PySide6.QtQml import QQmlEngine
 from PySide6.QtTest import QTest
 
 home = ui.home
 mode = home / "mode"
-fake = home / "gh"
-fake.write_text("""#!/usr/bin/python3 -I
-import os, sys, time, shutil
-from pathlib import Path
-home = Path.home()
-args = sys.argv[1:]
-assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
-if args[:2] == ["auth","login"]:
-    assert "--web" in args and "github.com" in args
-    print("Device confirmation TEST-1234", file=sys.stderr, flush=True)
-    for i in range(500):
-        if (home/"mode").read_text() != "waiting":
-            break
-        time.sleep(0.01)
-    else:
-        sys.exit(1)
-elif args[:2] == ["api","graphql"]:
-    state=(home/"mode").read_text()
-    print((home/(state+".json")).read_text())
-    if state=="denied":
-        sys.exit(1)
-elif args[:2] == ["release","download"]:
-    dest=Path(args[args.index("--dir")+1])
-    assert dest.is_relative_to(home) or (dest.name.startswith("novpn-update-") and dest.stat().st_uid==os.getuid())
-    for i,flag in enumerate(args):
-        if flag=="--pattern":
-            name=args[i+1]
-            assert Path(name).name==name
-            shutil.copyfile(home/"kit"/name, dest/name)
-else:
-    sys.exit(1)
-""")
-fake.chmod(0o700)
-os.environ.update(PATH=str(home) + os.pathsep + os.environ["PATH"], GH_TOKEN="fake", GITHUB_TOKEN="fake")
+os.environ.update(GH_TOKEN="unused", GITHUB_TOKEN="unused")
 kit = home / "kit"
 kit.mkdir()
 filename = "NoVPN-v99.0.0-linux-x86_64.zip"
@@ -67,37 +34,22 @@ with zipfile.ZipFile(sample, "w") as archive:
 for entry, suffix in [(sample, "-zip"), (script, "")]:
     sp.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key, "-n", "novpn-linux-v99.0.0" + suffix, entry],
            check=True, capture_output=True)
-asset = {
-    "name": filename,
-    "id": "asset",
-    "digest": "sha256:" + hashlib.sha256(sample.read_bytes()).hexdigest(),
-    "size": sample.stat().st_size,
-}
-release = {
-    "id": "test-release",
-    "tagName": "v99.0.0",
-    "isDraft": False,
-    "isPrerelease": False,
-    "description": "Тестовый релиз",
-    "releaseAssets": {
-        "nodes": [asset] + [{"name": p.name, "size": p.stat().st_size} for p in kit.iterdir() if p != sample]
-    },
-}
-repository = {
-    "databaseId": ui.manager.updates.REPO_ID,
-    "nameWithOwner": ui.manager.updates.REPO,
-    "latestRelease": release,
-}
-for key in ("denied", "member", "other"):
-    denied = key == "denied"
-    data = {"viewer": {"id": "id-" + key, "login": key}, "repository": None if denied else repository}
-    (home / (key + ".json")).write_text(
-        json.dumps({"data": data, "errors": [{"type": "NOT_FOUND"}] if denied else []})
-    )
-unsigned = json.loads((home / "member.json").read_text())
-assets = unsigned["data"]["repository"]["latestRelease"]["releaseAssets"]
-assets["nodes"] = [node for node in assets["nodes"] if not node["name"].endswith(".sig")]
-(home / "unsigned.json").write_text(json.dumps(unsigned))
+remote = PublicRelease("v99.0.0")
+for entry in kit.iterdir():
+    remote.add(entry.name, entry.read_bytes())
+
+
+def metadata(path):
+    state = mode.read_text()
+    if state == "offline":
+        raise ValueError("Нет ответа GitHub.")
+    result = remote.metadata(path)
+    if "assets" in result:
+        if state == "unsigned":
+            result["assets"] = [obj for obj in result["assets"] if not obj["name"].endswith(".sig")]
+        if state == "replaced":
+            result["assets"][0]["id"] += 55
+    return result
 
 
 def exercise(w):
@@ -113,27 +65,20 @@ def exercise(w):
         value = w.property(name)
         return value.toVariant() if hasattr(value, "toVariant") else value
 
-    def login():
-        mode.write_text("waiting")
-        click("githubLogin")
-        click("dialogAction")
-        ui.wait(lambda: prop("login").get("code") == "TEST-1234")
-        assert not item("checkRelease").isEnabled() and not item("downloadZip")
-
     click("nav-7")
-    assert not item("downloadZip")
-    login()
-    click("githubLogin")
-    ui.wait(lambda: not prop("login")["active"])
-    assert not prop("login")["code"] and not item("downloadZip")
-    login()
-    mode.write_text("denied")
+    assert not item("downloadZip") and not item("githubLogin") and not item("githubAccount")
+    assert "Вход не требуется" in item("updateSource").property("text")
+    backend = QQmlEngine.contextForObject(w).contextProperty("backend")
+    assert not backend.periodic.isActive()
+    assert not item("periodicUpdates").isEnabled()
+    mode.write_text("offline")
+    click("checkRelease")
     ui.wait(lambda: item("releaseError"))
-    assert "@denied" in prop("release")["error"] and not item("downloadZip")
-    login()
-    mode.write_text("member")
+    assert "Нет ответа" in prop("release")["error"] and not item("downloadZip")
+    mode.write_text("public")
+    click("checkRelease")
     ui.wait(lambda: item("downloadZip"))
-    assert "@member" in item("githubAccount").property("text") and not prop("login")["code"]
+    assert "account" not in prop("release")
     assert not prop("signatureOk") and "подтверждена" not in item("signatureStatus").property("text")
     click("verifyInstaller")
     ui.wait(lambda: prop("signatureOk") or item("releaseError") or item("signatureError"))
@@ -142,35 +87,38 @@ def exercise(w):
     assert not item("dialogAction") and not prop("savedZip")
     proof = kit / (script.name + ".sig")
     good = proof.read_bytes()
-    proof.write_bytes(b"invalid")
+    remote.add(proof.name, b"invalid")
+    click("checkRelease")
+    ui.wait(lambda: not prop("checking"))
     click("verifyInstaller")
     ui.wait(lambda: item("signatureError"))
     assert "Подпись" in prop("release")["proofError"] and not prop("signatureOk")
-    assert "@member" in item("githubAccount").property("text") and not item("releaseError")
+    assert not item("releaseError")
     assert not item("installRelease") and not item("dialogAction")
-    proof.write_bytes(good)
+    remote.add(proof.name, good)
+    backend.notified = ""
     mode.write_text("unsigned")
     click("checkRelease")
     ui.wait(lambda: item("signatureStatus") and not prop("checking"))
     assert not item("verifyInstaller") and not item("installRelease") and not item("downloadZip")
     assert "заблокирована" in item("signatureStatus").property("text")
+    assert not backend.notified
     print("PASS signed installer checked without launching, invalid proof rejected, unsigned actions hidden")
-    mode.write_text("member")
+    mode.write_text("public")
     click("checkRelease")
     ui.wait(lambda: item("downloadZip"))
     click("downloadZip")
     ui.wait(lambda: prop("savedZip").get("path"))
     path = Path(prop("savedZip")["path"])
     assert path.is_relative_to(home) and path.name == filename and path.read_bytes() == sample.read_bytes()
-    mode.write_text("other")
+    mode.write_text("replaced")
     click("downloadZip")
     ui.wait(lambda: item("releaseError"))
-    assert "Аккаунт" in prop("release")["error"] and not item("downloadZip")
+    assert "изменился" in prop("release")["error"] and not item("downloadZip")
     assert not prop("savedZip") and not prop("signatureOk") and len(list(path.parent.iterdir())) == 1
     click("checkRelease")
-    ui.wait(lambda: prop("release").get("account") == "other")
+    ui.wait(lambda: item("downloadZip"))
     assert item("installRelease") and item("downloadZip")
-    backend = QQmlEngine.contextForObject(w).contextProperty("backend")
     queued = backend.release.copy()
     notices = []
     backend.notify.connect(notices.append)
@@ -206,16 +154,31 @@ def exercise(w):
     ui.wait(lambda: item("downloadZip") and item("installRelease"))
     assert notices == ["Доступно обновление NoVPN v99.0.0"]
     print("PASS external ZIP install, stale dialog, current, newer, RC to stable")
-    mode.write_text("denied")
+    mode.write_text("offline")
     click("checkRelease")
     ui.wait(lambda: item("releaseError"))
     assert not item("downloadZip") and not item("installRelease")
-    print("PASS login, cancellation, private access, ZIP, account switch, revoked access")
+    print("PASS public updates with no account, offline failure, ZIP and stale release")
+    mode.write_text("public")
+    with patch.object(ui.manager.joy, "INSTALLED", True):
+        backend.request("preference", dict(key="updates", value=True))
+        ui.wait(lambda: backend.periodic.isActive() and item("downloadZip"))
+        assert backend.periodic.interval() == 6 * 3600 * 1000
+        backend.check_periodic()
+        ui.wait(lambda: not prop("checking"))
+        assert notices == ["Доступно обновление NoVPN v99.0.0"]
+        backend.request("preference", dict(key="updates", value=False))
+        assert not backend.periodic.isActive()
+        backend.check_periodic()
+        assert not backend.jobs.intersection({"release", "periodic"})
+    print("PASS periodic update opt-in, no duplicates, portable and disabled stay idle")
 
 
 if __name__ == "__main__":
-    with patch.object(
-        ui.manager.updates, "install_release", side_effect=AssertionError("unexpected install")
-    ) as install:
+    with (
+        patch.object(ui.manager.updates, "install_release", side_effect=AssertionError("unexpected install")) as install,
+        patch.object(ui.manager.updates.release_http, "metadata", side_effect=metadata),
+        patch.object(ui.manager.updates.release_http, "download", side_effect=remote.download),
+    ):
         ui.main(exercise)
         install.assert_not_called()

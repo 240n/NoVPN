@@ -56,7 +56,7 @@ while (($#)); do
                 '  --reinstall   Восстановить файлы той же версии' \
                 '  --iface ИМЯ   Выбор физического сетевого интерфейса' \
             '  --with-desktop  Проверить зависимости Qt 6, PySide6 и OpenSSH' \
-                '  --with-github   Проверить GitHub CLI и OpenSSH' \
+                '  --with-github   Проверить HTTPS и OpenSSH для обновлений' \
                 '  --uninstall   Удалить службы NoVPN и сохранить настройки' \
                 '  --purge       С --uninstall также удалить системные настройки и копии' \
                 '  --rollback    Вернуть файлы подписанной 2.3.1' \
@@ -170,16 +170,12 @@ confirm_install() {
 }
 
 missing=()
-unset NOVPN_GITHUB_SUPPORT NOVPN_SIGNED_KIT
+unset NOVPN_SIGNED_KIT
 if [[ $mode != uninstall && ( -e "$self.sig" || -L "$self.sig" ) ]]; then
     export NOVPN_SIGNED_KIT="$self"
 fi
 if (( restore )) && [[ -z ${NOVPN_SIGNED_KIT:-} ]]; then fail 'Нет подписи комплекта восстановления.'; fi
 if [[ $mode != uninstall ]]; then
-    support="$(dirname -- "$self")/support"
-    if [[ -f "$support/gh" || -f "$support/GitHub-CLI-LICENSE.txt" ]]; then
-        export NOVPN_GITHUB_SUPPORT="$support"
-    fi
     for pair in python3:python ip:iproute2 ss:iproute2 nft:nftables dnsmasq:dnsmasq \
                 nmcli:networkmanager systemctl:systemd systemd-run:systemd runuser:util-linux; do
         if ! command -v "${pair%:*}" >/dev/null; then
@@ -201,11 +197,11 @@ if [[ $mode != uninstall ]]; then
             echo 'Для графического окна нужны PySide6 и Qt 6. Параметр установщика --with-desktop.' >&2
         fi
     fi
-    if (( github )); then
-        command -v gh >/dev/null || [[ -n ${NOVPN_GITHUB_SUPPORT:-} || -x /usr/local/lib/novpn/gh ]] || missing+=(github-cli)
-    fi
     if (( github || desktop )); then
         command -v ssh-keygen >/dev/null || missing+=(openssh)
+        if command -v python3 >/dev/null && ! python3 -I -c 'import ssl,sys; sys.exit(not ssl.create_default_context().get_ca_certs())' 2>/dev/null; then
+            missing+=(ca-certificates)
+        fi
     fi
 fi
 if (( ${#missing[@]} )); then

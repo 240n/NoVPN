@@ -323,10 +323,8 @@ ApplicationWindow {
     property var release: ({})
     property var savedZip: ({})
     property bool signatureOk: false
-    property var login: ({active:false,code:""})
     readonly property bool checking: !!(tasks.release || tasks.periodic)
-    readonly property bool githubBusy: checking || login.active || !!tasks.download || !!tasks.signature || busy
-    property bool gh: false
+    readonly property bool updateBusy: checking || !!tasks.download || !!tasks.signature || busy
     property bool localInstaller: false
     property var meter: ({items:[],history:[],source:"",rx:"—",tx:"—"})
     readonly property bool foreground: visible && visibility!==Window.Minimized
@@ -350,7 +348,7 @@ ApplicationWindow {
     property var removedResult: ({})
     property string serviceError: ""
     readonly property color danger: dark ? "#ff9ea9" : "#b22e42"
-    readonly property bool serviceReady: !githubBusy && !pending && !dirty && !tasks.connection && !tasks.compare && !tasks.removalPlan && !tasks.integrity
+    readonly property bool serviceReady: !updateBusy && !pending && !dirty && !tasks.connection && !tasks.compare && !tasks.removalPlan && !tasks.integrity
     property var connection: ({})
     property var privacyResult: ({})
     property var splitResult: ({})
@@ -654,7 +652,7 @@ ApplicationWindow {
                     strictProblem = data.strictProblem || ""
                     if (!categories.some(group=>group.key===category)) category=""
                     support = data.steam; advanced = data.advanced; prefs = data.prefs
-                    version = data.version; gh = data.gh
+                    version = data.version
                     if (nativeRules) Qt.callLater(offerShortcuts)
                     break
                 case "shortcutPreview":
@@ -737,7 +735,7 @@ ApplicationWindow {
                 case "browsers": browserRows=data.rows; browserUnavailable=!!data.unavailable; break
                 case "release":
                     signatureOk=false
-                    if (release.accountId!==data.accountId || release.releaseId!==data.releaseId ||
+                    if (release.revision!==data.revision || release.releaseId!==data.releaseId ||
                         release.tag!==data.tag || !data.newer || !data.archive ||
                         !release.archive || release.archive.digest!==data.archive.digest) savedZip=({})
                     if (!data.newer && install.visible) install.close()
@@ -748,13 +746,9 @@ ApplicationWindow {
                     if (page!==7) announce("ZIP проверен и сохранён в папке загрузок.",false)
                     break
                 case "signature":
-                    signatureOk=!!release.canVerify && release.tag===data.tag && release.accountId===data.accountId
+                    signatureOk=!!release.canVerify && release.tag===data.tag && release.revision===data.revision
                     break
                 case "install": release=({}); savedZip=({}); signatureOk=false; break
-                case "login":
-                    login=data
-                    if (login.active && page===7) note=""
-                    break
                 case "library": profiles=data.profiles; copies=data.backups; break
                 case "journal": systemLog=data.rows; entries=data.events; break
                 case "group": {
@@ -1203,7 +1197,7 @@ ApplicationWindow {
                 visible: !!review.purge; font.pixelSize: 12; maximumLineCount: 6
                 text: "/etc/novpn.conf   ·   /etc/novpn-dns.conf   ·   /var/backups/novpn\n"+(review.state || "")+"\n"+(review.games || "")+"\n/run/novpn   ·   Временные файлы NoVPN"
             }
-            Body { text: "Личные файлы других пользователей, экспортированные копии и аккаунт GitHub сохранятся." }
+            Body { text: "Личные файлы других пользователей и экспортированные копии сохранятся." }
             Field {
                 id: eraseWord; objectName: "eraseWord"; visible: !!review.purge
                 placeholderText: "Для подтверждения введите УДАЛИТЬ"; maximumLength: 7
@@ -1445,11 +1439,6 @@ ApplicationWindow {
         property var requested: ({})
         description: "Закройте игры, Steam и торрент-клиенты. NoVPN проверит подпись версии "+(requested.tag || "")+" и сохранит настройки. Установщик запросит права администратора. Подключение может прерваться. После обновления менеджер перезапустится на этой вкладке."
         onAccepted: send("install",requested)
-    }
-    Confirm {
-        id: auth; title: "Войти через GitHub?"; action: "Открыть вход"
-        description: "В браузере выберите аккаунт с доступом к 240n/NoVPN и проверьте разрешения. GitHub CLI запомнит активный аккаунт. Если системное хранилище недоступно, gh может сохранить токен в открытом виде в своём файле настроек."
-        onAccepted: send("login")
     }
     Dialog {
         id: confirm; objectName: "reviewDialog"
@@ -3314,42 +3303,23 @@ ApplicationWindow {
                         }
                         Btn {
                             objectName: "checkRelease"; text: checking ? "Проверка…" : "Проверить"
-                            primary: !release.newer || !release.archive; enabled: gh && !githubBusy
+                            primary: !release.newer || !release.archive; enabled: !updateBusy
                             onClicked: send("release")
                         }
                     }
                     Divider {}
-                    Heading { text: "Доступ к GitHub" }
-                    Body {
-                        objectName: "githubAccount"
-                        visible: !release.error || checking
-                        color: release.account && !checking ? win.mint : win.sub
-                        text: checking ? "Проверяю аккаунт и доступ к 240n/NoVPN…" :
-                              login.active ? "Подтвердите вход в браузере. NoVPN сам проверит доступ." :
-                              release.account ? "@"+release.account+"   ·   Доступ к 240n/NoVPN подтверждён" :
-                              gh ? "Войдите через браузер. Если вы уже вошли через GitHub CLI, нажмите «Проверить»." :
-                              "Для входа нужен пакет github-cli. После установки нажмите F5. Также можно открыть релизы в браузере."
-                    }
                     RowLayout {
-                        Btn {
-                            objectName: "githubLogin"
-                            text: login.active ? "Отменить вход" : release.account ? "Сменить аккаунт" : "Войти через GitHub"
-                            enabled: login.active || (gh && !githubBusy)
-                            onClicked: login.active ? send("cancel-login") : auth.open()
+                        Layout.fillWidth: true
+                        Body {
+                            objectName: "updateSource"
+                            text: checking ? "Проверяю последний стабильный выпуск…" :
+                                  "Публичные выпуски 240n/NoVPN на GitHub. Вход не требуется."
                         }
                         Btn {
-                            visible: !login.active
+                            objectName: "openReleases"
                             text: "Открыть релизы"; flatStyle: true
                             onClicked: Qt.openUrlExternally("https://github.com/240n/NoVPN/releases/latest")
                         }
-                        Btn {
-                            visible: login.active; text: "Страница входа"
-                            onClicked: Qt.openUrlExternally("https://github.com/login/device")
-                        }
-                    }
-                    Alert {
-                        visible: login.active && !!login.code
-                        message: "Введите код на github.com/login/device   "+(login.code || "")
                     }
                     Alert {
                         objectName: "releaseError"; visible: !!release.error && !checking
@@ -3362,7 +3332,7 @@ ApplicationWindow {
                     message: (release.proofError || "")+" Повторите проверку релиза кнопкой «Проверить»."
                 }
                 Box {
-                    visible: !!release.tag && !login.active
+                    visible: !!release.tag
                     Heading {
                         objectName: "releaseStatus"
                         text: release.newer ? "Доступна версия "+release.tag :
@@ -3387,8 +3357,8 @@ ApplicationWindow {
                             objectName: "downloadZip"; visible: !!release.newer && !!release.archive
                             text: tasks.download ? "Загрузка…" : savedZip.path ? "Скачать ещё раз" : "Скачать ZIP"
                             primary: !savedZip.path
-                            enabled: !githubBusy
-                            onClicked: send("download",{tag:release.tag,accountId:release.accountId})
+                            enabled: !updateBusy
+                            onClicked: send("download",{tag:release.tag,revision:release.revision})
                         }
                         Btn {
                             visible: !!savedZip.folder && !tasks.download; text: "Открыть папку"; primary: true
@@ -3399,7 +3369,7 @@ ApplicationWindow {
                             visible: !!release.newer && !!release.available
                             text: "Проверить и установить"; enabled: serviceReady
                             onClicked: {
-                                requestInstall({tag:release.tag,accountId:release.accountId})
+                                requestInstall({tag:release.tag,revision:release.revision})
                             }
                         }
                     }
@@ -3423,8 +3393,8 @@ ApplicationWindow {
                         Btn {
                             objectName: "verifyInstaller"; visible: !!release.canVerify
                             text: tasks.signature ? "Проверка…" : "Проверить подпись"
-                            enabled: !githubBusy
-                            onClicked: send("signature",{tag:release.tag,accountId:release.accountId})
+                            enabled: !updateBusy
+                            onClicked: send("signature",{tag:release.tag,revision:release.revision})
                         }
                     }
                     Btn {
@@ -3437,8 +3407,9 @@ ApplicationWindow {
                     Heading { text: "Уведомления" }
                     RowLayout {
                         Layout.fillWidth: true
-                        Body { text: "Проверять GitHub в установленном менеджере. В этой сборке проверка только вручную." }
-                        Switch { checked: !!prefs.updates; enabled: gh || checked; Accessible.name: "Проверять обновления"
+                        Body { text: integratedBuild ? "Проверять обновления при запуске и раз в шесть часов. Установка только с подтверждением." :
+                            "В переносном окне проверка доступна вручную." }
+                        Switch { objectName: "periodicUpdates"; checked: integratedBuild && !!prefs.updates; enabled: integratedBuild; Accessible.name: "Проверять обновления"
                             onClicked: send("preference",{key:"updates",value:checked}) }
                     }
                     Divider {}
@@ -3479,7 +3450,7 @@ ApplicationWindow {
                 Btn { visible: showProblem; text: "Подробнее"; onClicked: { page=2; launchView=false; browserView=true; send("browsers") } }
                 Btn { visible: !!note && !busy; symbol: cross; flatStyle: true; Accessible.name: "Закрыть сообщение"; onClicked: note="" }
                 Btn { visible: localInstaller && page===0 && !pending && !note && !dirty; text: installed ? "Обновить службы" : "Установить службы"
-                    enabled: !githubBusy; onClicked: requestInstall({local:true}) }
+                    enabled: !updateBusy; onClicked: requestInstall({local:true}) }
                 Btn { objectName: "cancelButton"; visible: pending; text: "Отменить"; enabled: !busy; onClicked: clearPending() }
                 Btn { objectName: "applyButton"; visible: rulePage || pending; text: "Применить"; enabled: pending && !busy; primary: true; onClicked: confirm.open() }
             }
