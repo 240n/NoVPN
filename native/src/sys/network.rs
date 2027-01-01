@@ -401,9 +401,15 @@ fn status() -> io::Result<()> {
     }
     session::status();
     println!("== nft table inet novpn");
+    // Do not disclose live TCP peer addresses in a diagnostic report.
     Command::new("/usr/bin/nft")
-        .args(["list", "table", "inet", "novpn"])
+        .args(["-t", "list", "table", "inet", "novpn"])
         .status()?;
+    for name in ["uplink", "via4", "via6"] {
+        Command::new("/usr/bin/nft")
+            .args(["list", "set", "inet", "novpn", name])
+            .status()?;
+    }
     Ok(())
 }
 fn happ_input() -> io::Result<String> {

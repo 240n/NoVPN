@@ -107,21 +107,44 @@ impl Table {
             && self.chains.contains("session")
             && self.sets.contains("via4")
             && self.sets.contains("via6")
+            && self.sets.contains("direct_dot")
+            && self.sets.contains("direct_tcp4")
+            && self.sets.contains("direct_tcp6")
             && !self.uplinks.is_empty()
             && [
                 ("output", 4),
                 ("local_classify", 2),
                 ("nat_post", 1),
-                ("mss_post", 3),
+                ("mss_post", 4),
                 ("direct_guard", 6),
-                ("direct_mss", 1),
+                ("direct_mss", 3),
+                ("remember_tcp", 3),
+                ("orphan_reset", 4),
             ]
             .iter()
             .all(|(chain, n)| self.count(chain) >= *n)
     }
     fn load(client: &Client) -> io::Result<Self> {
-        match client.json(&["list", "table", "inet", "novpn"]) {
-            Ok(doc) => Self::parse(&doc),
+        // Never transfer the dynamic per-connection sets into the service.
+        // Only three configuration sets need their contents checked.
+        match client.table_structure("novpn") {
+            Ok(doc) => {
+                let mut table = Self::parse(&doc)?;
+                table.ranges.clear();
+                table.uplinks.clear();
+                for name in ["uplink", "via4", "via6"] {
+                    if table.sets.contains(name) {
+                        let data = client.json(&["list", "set", "inet", "novpn", name])?;
+                        let entries = Self::parse(&data)?;
+                        if !entries.sets.contains(name) {
+                            return Err(invalid());
+                        }
+                        table.ranges.extend(entries.ranges);
+                        table.uplinks.extend(entries.uplinks);
+                    }
+                }
+                Ok(table)
+            }
             Err(error) => {
                 // Recreate only a genuinely missing table. A transient read
                 // failure must not discard live Steam chains and counters.
@@ -288,13 +311,28 @@ mod tests {
             ("output", 4),
             ("local_classify", 2),
             ("nat_post", 1),
-            ("mss_post", 3),
+            ("mss_post", 4),
             ("direct_guard", 6),
-            ("direct_mss", 1),
+            ("direct_mss", 3),
+            ("remember_tcp", 3),
+            ("orphan_reset", 4),
         ] {
             t.counts.insert(c.into(), n);
         }
+        for name in ["direct_dot", "direct_tcp4", "direct_tcp6"] {
+            assert!(!t.healthy());
+            t.sets.insert(name.into());
+        }
         assert!(t.healthy());
+        t.counts.insert("mss_post".into(), 3);
+        assert!(!t.healthy());
+        t.counts.insert("mss_post".into(), 4);
+        for (name, n) in [("direct_mss", 3), ("remember_tcp", 3), ("orphan_reset", 4)] {
+            t.counts.insert(name.into(), n - 1);
+            assert!(!t.healthy());
+            t.counts.insert(name.into(), n);
+            assert!(t.healthy());
+        }
         t.counts.insert("output".into(), 3);
         assert!(!t.healthy());
         t.counts.insert("output".into(), 4);

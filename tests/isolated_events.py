@@ -5,6 +5,8 @@ the production event loop runs in the same binary as in the offline installer.
 """
 
 import argparse
+from contextlib import ExitStack
+import json
 import os
 import select
 import socket
@@ -74,6 +76,61 @@ def quiet(seconds, notify=None):
         f"PASS idle {elapsed:.3f}s: 0 jobs; listener CPU {used / 1e6:.6f} ms ({used / elapsed / 1e7:.8f}% of one CPU), {beats} heartbeats",
         flush=True,
     )
+
+
+def check_reset_capacity():
+    """Test the rendered firewall with one slot per family, inside the lab only."""
+    assert __file__ == "/lab-events" and os.readlink("/proc/self/ns/net") != os.environ["ORIGINAL_NET"]
+    assert socket.if_nameindex() == [(1, "lo")]
+    run("ip", "link", "set", "lo", "up")
+    rules = sp.check_output(["/watch", "--firewall", "create", "8228", "lo"], text=True, input="")
+    assert rules.count("size 65536;") == 2
+    rules = rules.replace("size 65536;", "size 1;").replace("timeout 5m; gc-interval 30s;",
+                                                          "timeout 3s; gc-interval 100ms;")
+    # The only device in this lab is loopback. Never masquerade loopback traffic.
+    sp.run(["nft", "-f", "-"], input=rules + "flush chain inet novpn nat_post\n", text=True, check=True)
+
+    def entries(name):
+        doc = json.loads(sp.check_output(["nft", "-j", "list", "set", "inet", "novpn", name]))
+        return next(row["set"].get("elem", []) for row in doc["nftables"] if "set" in row)
+
+    with ExitStack() as sockets:
+        def connect(host, mark=8228, denied=False):
+            af = socket.AF_INET6 if ":" in host else socket.AF_INET
+            server = sockets.enter_context(socket.socket(af))
+            server.settimeout(1)
+            server.bind((host, 0))
+            server.listen()
+            client = sockets.enter_context(socket.socket(af))
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+            client.settimeout(.4)
+            try:
+                client.connect(server.getsockname())
+            except (TimeoutError, PermissionError):
+                assert denied
+                return
+            assert not denied, "untracked direct TCP connection admitted"
+            peer = sockets.enter_context(server.accept()[0])
+            peer.settimeout(1)
+            return client, peer
+
+        hosts = ("127.0.0.1", "::1")
+        live = [connect(host) for host in hosts]
+        for family in ("direct_tcp4", "direct_tcp6"):
+            assert len(entries(family)) == 1
+        for host in hosts:
+            connect(host, denied=True)
+            connect(host, mark=0)
+        for client, peer in live:
+            client.sendall(b"x")
+            assert peer.recv(1) == b"x"
+        deadline = time.monotonic() + 7
+        while entries("direct_tcp4") or entries("direct_tcp6"):
+            assert time.monotonic() < deadline, "TCP tracking entries did not expire"
+            time.sleep(.1)
+        for host in hosts:
+            connect(host)
+    print("PASS IPv4/IPv6 tracking capacity, active and unmarked traffic, expiry", flush=True)
 
 
 def check(idle, watchdog):
@@ -178,6 +235,7 @@ def check(idle, watchdog):
     run("/50-novpn", "labVpn", "vpn-up")
     assert len(log()) == 20 and log()[-1] == "novpn-maintain.service"
     print("PASS dispatcher fallback when listener is unavailable", flush=True)
+    check_reset_capacity()
 
 
 def main():

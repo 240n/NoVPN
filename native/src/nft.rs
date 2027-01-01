@@ -7,6 +7,9 @@ use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
 const NFT: &str = "/usr/bin/nft";
+// libnftables.so.1, nftables/libnftables.h
+const OUTPUT_JSON: u32 = 1 << 4;
+const OUTPUT_TERSE: u32 = 1 << 11;
 type Context = *mut c_void;
 type New = unsafe extern "C" fn(u32) -> Context;
 type Free = unsafe extern "C" fn(Context);
@@ -68,7 +71,7 @@ impl Api {
         }
     }
 
-    fn execute(&self, script: &str, list: bool, json: bool) -> io::Result<String> {
+    fn execute(&self, script: &str, list: bool, flags: u32) -> io::Result<String> {
         let input = CString::new(script)?;
         // SAFETY: one private context per transaction. Copy any buffered
         // output before freeing it. No context or netlink fd is cached.
@@ -77,9 +80,9 @@ impl Api {
             if ctx.is_null() {
                 return Err(io::Error::other("nftables context unavailable"));
             }
-            if json {
-                (self.flags)(ctx, 1 << 4);
-            } // NFT_CTX_OUTPUT_JSON
+            if flags != 0 {
+                (self.flags)(ctx, flags);
+            }
             let result = if (self.buffer)(ctx) != 0 || (list && (self.quiet)(ctx) != 0) {
                 Err(io::Error::other("nftables buffer unavailable"))
             } else if (self.run)(ctx, input.as_ptr()) != 0 {
@@ -127,7 +130,7 @@ impl Client {
     pub fn chain(&self, name: &str) -> Option<String> {
         if let Some(api) = self.api() {
             return api
-                .execute(&format!("list chain inet novpn {name}"), true, false)
+                .execute(&format!("list chain inet novpn {name}"), true, 0)
                 .ok();
         }
         let out = Command::new(NFT)
@@ -143,14 +146,24 @@ impl Client {
     // Only the system binary needs typed table and meter listings.
     #[allow(dead_code)]
     pub fn json(&self, args: &[&str]) -> io::Result<String> {
+        self.list_json(args, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn table_structure(&self, table: &str) -> io::Result<String> {
+        self.list_json(&["list", "table", "inet", table], true)
+    }
+
+    fn list_json(&self, args: &[&str], terse: bool) -> io::Result<String> {
         if let Some(api) = self.api() {
-            return api.execute(&args.join(" "), true, true);
+            let flags = OUTPUT_JSON | if terse { OUTPUT_TERSE } else { 0 };
+            return api.execute(&args.join(" "), true, flags);
         }
-        let out = Command::new(NFT)
-            .arg("-j")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
+        let mut cmd = Command::new(NFT);
+        if terse {
+            cmd.arg("-t");
+        }
+        let out = cmd.arg("-j").args(args).stdin(Stdio::null()).output()?;
         if !out.status.success() {
             return Err(io::Error::other("nft listing failed"));
         }
@@ -160,7 +173,7 @@ impl Client {
     pub fn send(&self, text: &str) -> io::Result<()> {
         if let Some(api) = self.api() {
             // Never replay an attempted transaction through a different backend.
-            return api.execute(text, false, false).map(|_| ());
+            return api.execute(text, false, 0).map(|_| ());
         }
         let mut child = Command::new(NFT)
             .args(["-f", "-"])

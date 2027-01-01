@@ -18,6 +18,7 @@ const GET_LINK: u16 = 18;
 const NEW_ROUTE: u16 = 24;
 const DEL_ROUTE: u16 = 25;
 const GET_ROUTE: u16 = 26;
+const RTM_F_CLONED: u32 = 0x200;
 const NEW_RULE: u16 = 32;
 const DEL_RULE: u16 = 33;
 const GET_RULE: u16 = 34;
@@ -100,6 +101,12 @@ impl Routes {
                     return Ok(());
                 }
                 let flags = u32::from_ne_bytes(data[8..12].try_into().unwrap());
+                // Linux can include per-destination cache entries (e.g. learned
+                // path MTUs) alongside configured routes. Only skip these in
+                // dumps. A direct RTM_GETROUTE lookup can itself be cloned.
+                if flags & RTM_F_CLONED != 0 {
+                    return Ok(());
+                }
                 let route = Route {
                     index: a.n(4).unwrap_or_default(),
                     via: a.addr(5, af),

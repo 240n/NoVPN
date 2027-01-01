@@ -403,7 +403,7 @@ fn script(mark: &str, iface: &str, uid: u32, secure: bool, happ: bool) -> String
         "127.0.0.53"
     };
     // The security-filtered pair is permitted only for encrypted upstreams.
-    let tls_peers = "1.1.1.1, 1.0.0.1, 1.1.1.2, 1.0.0.2";
+    let tls_peers = crate::route_guard::TLS_PEERS;
     let extra = if happ {
         // Marked TLS may leave only via the direct device. Only the
         // unmarked TLS socket bound to the selected, validated tunnel can use it.

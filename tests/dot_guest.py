@@ -43,6 +43,14 @@ def server():
                 # synthetic server FIN and the resulting TCP acknowledgments.
                 s.settimeout(12 if ip==SITE else 45)
                 mode=MODE.read_text().strip() if MODE.exists() else ""
+                if mode=="defer-fin" and ip==FILTERED[1]:
+                    # The client disappears while the cable is disconnected.
+                    # Delay the server FIN until the physical route returns.
+                    Path("/run/dot-accepted").touch()
+                    for _ in range(500):
+                        if MODE.read_text().strip()!=mode:return
+                        time.sleep(.02)
+                    raise AssertionError("deferred FIN never released")
                 if mode=="drop" or (mode=="fourth" and ip!=FILTERED[1]):return
                 wrong=mode=="wrong" or (mode=="secondary" and ip=="1.1.1.1")
                 label="https" if (ip==SITE or wrong) else ("security" if ip in FILTERED else "dns")
@@ -367,6 +375,10 @@ assert {r for r in rules.route_call("list").splitlines()} == {
         assert not Path("/run/answers").exists() or "private-leak" not in Path("/run/answers").read_text()
     def stopmode(mode):
         MODE.write_text(mode)
+    def blocked_resets():
+        rows=json.loads(run("nft-real","-j","list","chain","inet","novpn","orphan_reset"))["nftables"]
+        return sum(term["counter"]["packets"] for row in rows if "direct_dot" in json.dumps(row)
+                   for term in row["rule"]["expr"] if "counter" in term)
     def adapter_test():
         # No client-side NoVPN scope or launch options. Only DNS routed to
         # labWan must enter the TLS relay. The other end counts port 53.
@@ -631,6 +643,8 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             probe("strict",N,"--torrent")
             if file_rules:
                 migrate()
+                route_guest.cache_path_mtu(ip, wait)
+                assert "strict\t/usr/bin/qbittorrent" in run(*user(N, "--apps", "verify")).splitlines()
                 before = counts("lab")
                 unwrapped("file-direct")
                 unwrapped("file-strict")
@@ -762,7 +776,17 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             marker.unlink(missing_ok=True)
             ctl("start","novpn-mark@1000.service")
             probe("udp",N)
-            ip("link","set","labWan","down")
+            # A late FIN makes Linux reply without a live socket or a mark.
+            # Keep the ordinary path to the same resolver open via labVpn.
+            stopmode("defer-fin")
+            with socket.socket() as test:
+                test.settimeout(3)
+                test.setsockopt(socket.SOL_SOCKET,socket.SO_MARK,0x2024)
+                test.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b"labWan\x00")
+                test.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack("ii",1,0))
+                test.connect((FILTERED[1],853))
+                wait(lambda:Path("/run/dot-accepted").is_file())
+                ip("link","set","labWan","down")
             probe("closed",N)
             quiet("physical device disconnected")
             ip("link","set","labWan","up")
@@ -770,6 +794,12 @@ assert {r for r in rules.route_call("list").splitlines()} == {
             ip("route","replace","default","via","192.0.2.1","dev","labWan","metric","900")
             run(CORE,"network","force")
             print("RECOVERY",run("ip","-4","route","show","table","100"),run("ip","route","get","1.1.1.1","oif","labWan","mark","0x2024"),flush=True)
+            assert "dev labVpn" in run("ip","route","get",FILTERED[1])
+            before=blocked_resets()
+            stopmode("ok")
+            wait(lambda:blocked_resets()>before,5)
+            quiet("late DNS TCP reset")
+            print("PASS late reset for direct DNS did not follow the VPN default",flush=True)
             probe("udp",N)
             quiet("physical device restored")
             for _ in range(int(Path("/restart-tests").read_text()) if Path("/restart-tests").exists() else 0):
