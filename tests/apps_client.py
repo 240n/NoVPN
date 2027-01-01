@@ -227,6 +227,15 @@ def main():
         socket_check("via")
         for ty in (1, 2):
             dns("1.1.1.1", ty, V)
+    elif kind == "late-reset":
+        with socket.socket() as s:
+            assert info(s) == expect("strict")
+            s.settimeout(3)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.connect((D, 6000))
+            s.sendall(b"late-peer")
+            assert s.recv(9, socket.MSG_WAITALL) == b"late-peer"
+            assert s.getsockname()[0] == "192.0.2.2"
     elif kind == "tracker":
         runpy.run_path("/guest.py")["tracker"]()
     elif kind == "desktop":

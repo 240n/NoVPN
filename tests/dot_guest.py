@@ -376,7 +376,7 @@ assert {r for r in rules.route_call("list").splitlines()} == {
     def stopmode(mode):
         MODE.write_text(mode)
     def blocked_resets():
-        rows=json.loads(run("nft-real","-j","list","chain","inet","novpn","mss_post"))["nftables"]
+        rows=json.loads(run("nft-real","-j","list","chain","inet","novpn","orphan_reset"))["nftables"]
         return sum(term["counter"]["packets"] for row in rows if "direct_dot" in json.dumps(row)
                    for term in row["rule"]["expr"] if "counter" in term)
     def adapter_test():

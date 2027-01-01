@@ -80,6 +80,34 @@ def assert_clean(before, label, live=True):
     return count
 
 
+def late_tracker_reset(run, wait):
+    """Lose the client's reset. A delayed FIN then elicits a socketless RST."""
+    def blocked():
+        doc = json.loads(sp.check_output(
+            ["nft-real", "-j", "list", "chain", "inet", "novpn", "orphan_reset"]))
+        return sum(expr["counter"]["packets"] for row in doc["nftables"]
+                   if "direct_tcp4" in json.dumps(row)
+                   for expr in row["rule"]["expr"] if "counter" in expr)
+
+    before = blocked()
+    # Affect only the test socket's WAN reset. No filter on the VPN path.
+    nft("""table inet late_peer {
+ chain gap {
+  type filter hook output priority raw - 50; policy accept;
+  oifname "labWan" ip daddr 198.51.100.40 tcp dport 6000 tcp flags & rst == rst counter drop
+ }
+}
+""")
+    try:
+        run(STRICT, "late-reset")
+    finally:
+        nft("delete table inet late_peer\n")
+        Path("/run/late-fin").touch()
+    wait(lambda: blocked() > before, 5)
+    witness("late-tracker-reset")
+    print("PASS late strict TCP reset blocked before VPN egress", flush=True)
+
+
 def setup_counters():
     rules = []
     for device, tag in (("labWan", "wan"), ("labVpn", "vpn"), ("tunTest", "tun")):
@@ -281,6 +309,7 @@ def full(user_command, ip, wait, service, apps,split=False):
         with brokers():
             run(STRICT, "strict")
         assert assert_clean(start, "strict-sockets")["wan_tcp"] > 0
+        late_tracker_reset(run, wait)
         if Path("/has-libtorrent").is_file():
             start = counters()
             Path("/tmp/asked").unlink(missing_ok=True)

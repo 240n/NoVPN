@@ -110,6 +110,9 @@ def echo():
                 reply = data
             if stream:
                 c.sendall(reply)
+                if data == b"late-peer":
+                    # The client socket must be gone before this FIN is sent.
+                    wait(lambda: Path("/run/late-fin").exists(), 5)
                 c.close()
             else:
                 s.sendto(reply, peer)
